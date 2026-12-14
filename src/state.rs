@@ -36,6 +36,97 @@ pub(crate) struct NsCacheEntry {
     pub(crate) ts: std::time::Instant,
 }
 
+/// `/api/register` 的固定窗口限流（P2-2，2026-12-14）。
+///
+/// 局域网注册入口无鉴权，每请求都触发 Memoria `agent_list` 全表扫，故按对端 IP
+/// 计数：60 秒窗口内最多 10 次，另有全局 60 秒 120 次兜底。取不到对端地址时
+/// （未配 ConnectInfo 或单测直调 handler）统一落进 `None` 桶，同样计数，绝不放行。
+/// 固定窗口：跨窗口即清零重计。条目按最近活动清理，超过 10 分钟无活动的 IP
+/// 从表中移除，保证表有界。
+/// `now` 由调用方传入以便单测注入时钟；生产传 `Instant::now()`。
+pub(crate) struct RegisterLimiter {
+    /// 每个对端 IP 一个窗口；None = 未知来源（固定桶）。
+    per_ip: HashMap<Option<std::net::IpAddr>, FixedWindow>,
+    /// 全局兜底窗口。
+    global: FixedWindow,
+}
+
+/// 单个固定窗口：起始时刻 + 窗口内累计请求数。`start` 为 None 表示尚未使用。
+#[derive(Default)]
+struct FixedWindow {
+    start: Option<std::time::Instant>,
+    count: u64,
+}
+
+impl FixedWindow {
+    /// 计入一次请求，返回窗口内累计次数；窗口已过期则先清零。
+    fn bump(&mut self, now: std::time::Instant) -> u64 {
+        let expired = self
+            .start
+            .map(|s| now.saturating_duration_since(s) >= REGISTER_WINDOW)
+            .unwrap_or(true);
+        if expired {
+            self.start = Some(now);
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count
+    }
+
+    /// 距最近活动是否已超过清理阈值（从未使用视为可清理）。
+    fn stale(&self, now: std::time::Instant) -> bool {
+        self.start
+            .map(|s| now.saturating_duration_since(s) >= REGISTER_STALE)
+            .unwrap_or(true)
+    }
+}
+
+/// 注册限流：单个固定窗口长度。
+const REGISTER_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// 注册限流：单 IP 每窗口上限。
+const REGISTER_PER_IP_LIMIT: u64 = 10;
+/// 注册限流：全局每窗口上限（兜底）。
+const REGISTER_GLOBAL_LIMIT: u64 = 120;
+/// 注册限流：无活动条目清理阈值（10 分钟）。
+const REGISTER_STALE: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl RegisterLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            per_ip: HashMap::new(),
+            global: FixedWindow::default(),
+        }
+    }
+
+    /// 记一次注册请求并判定是否放行。`ip` 为 None 表示未知来源，
+    /// 落进同一个固定桶（绝不因取不到地址而放行）。
+    /// 每次调用顺手清掉超过 10 分钟没活动的条目，表保持有界。
+    pub(crate) fn allow(
+        &mut self,
+        now: std::time::Instant,
+        ip: Option<std::net::IpAddr>,
+    ) -> bool {
+        // 清理：只保留最近 10 分钟内活动过的 IP 桶。
+        self.per_ip.retain(|_, w| !w.stale(now));
+        let ip_count = self.per_ip.entry(ip).or_default().bump(now);
+        // P1-1：全局窗口只统计**通过 per-IP 闸**的请求。被拒流量若也计入
+        // 全局，单台主机 2 次/秒刷 121 次就能把唯一入职通道全时段打死
+        // （含另一台机器的首次入职与 127.0.0.1）。修后单 IP 每窗口最多向
+        // 全局贡献 10 次，打满 120 至少需要 12 个不同来源。
+        if ip_count > REGISTER_PER_IP_LIMIT {
+            return false;
+        }
+        let global_count = self.global.bump(now);
+        global_count <= REGISTER_GLOBAL_LIMIT
+    }
+
+    /// 当前表内条目数（单测：验证清理使表有界）。
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.per_ip.len()
+    }
+}
+
 pub(crate) struct AppState {
     pub(crate) config: Mutex<Config>,
     /// 用 Arc 包装：chat/consolidate 等 handler 克隆 Arc 后立即释放全局锁，
@@ -93,6 +184,9 @@ pub(crate) struct AppState {
     /// 进程内存计数（重启清零；超额事件另有持久审计可追责）。
     pub(crate) assistant_tool_quota:
         tokio::sync::Mutex<std::collections::HashMap<String, (String, usize)>>,
+    /// /api/register 固定窗口限流（每 IP 10 次/60s + 全局 120 次/60s；未知来源共桶）。
+    /// P2-2：未鉴权的局域网注册入口每请求触发 Memoria agent_list 全表扫。
+    pub(crate) register_limiter: tokio::sync::Mutex<RegisterLimiter>,
 }
 
 /// 白龙马 Phase B：多端唤醒 —— 后台活动事件（心跳自主产生的活动，供 PFAiX 拉取"唤醒"）
@@ -451,5 +545,78 @@ impl Consciousness {
         while q.len() > 200 {
             q.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod register_limiter_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::RegisterLimiter;
+
+    fn ip(a: u8, b: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, a, b))
+    }
+
+    /// 窗口内第 11 次被限，窗口过期后恢复（注入时钟，不等真实 60 秒）。
+    #[test]
+    fn window_resets_after_expiry() {
+        let mut lim = RegisterLimiter::new();
+        let t0 = std::time::Instant::now();
+        let src = Some(ip(1, 1));
+        for i in 0..10 {
+            assert!(lim.allow(t0, src), "窗口内第 {} 次应放行", i + 1);
+        }
+        assert!(!lim.allow(t0, src), "同窗口第 11 次应被限");
+        let t1 = t0 + std::time::Duration::from_secs(61);
+        assert!(lim.allow(t1, src), "窗口过期后应恢复放行");
+    }
+
+    /// 超过 10 分钟没活动的条目在下次调用时被清掉，表保持有界。
+    #[test]
+    fn stale_entries_are_evicted() {
+        let mut lim = RegisterLimiter::new();
+        let t0 = std::time::Instant::now();
+        assert!(lim.allow(t0, Some(ip(1, 1))));
+        assert!(lim.allow(t0, Some(ip(1, 2))));
+        let t1 = t0 + std::time::Duration::from_secs(11 * 60);
+        assert!(lim.allow(t1, Some(ip(1, 3))));
+        assert_eq!(lim.len(), 1, "超过 10 分钟无活动的条目应被清理");
+    }
+
+    /// 全局 120 次/60s 兜底：换 IP 绕不过全局窗口。
+    #[test]
+    fn global_limit_caps_across_many_ips() {
+        let mut lim = RegisterLimiter::new();
+        let t0 = std::time::Instant::now();
+        for i in 0..120u16 {
+            assert!(
+                lim.allow(t0, Some(ip(0, i as u8))),
+                "全局第 {} 次应放行",
+                i + 1
+            );
+        }
+        assert!(!lim.allow(t0, Some(ip(9, 9))), "全局第 121 次应被限");
+    }
+
+    /// P1-1：单 IP 洪水不得打满全局窗口。被 per-IP 拒绝的请求不进全局计数，
+    /// 否则同一来源刷 121 次就能让另一台机器的首次入职（含 127.0.0.1）429。
+    #[test]
+    fn single_ip_flood_does_not_exhaust_global_for_others() {
+        let mut lim = RegisterLimiter::new();
+        let t0 = std::time::Instant::now();
+        let flood = Some(ip(1, 10));
+        for _ in 0..120 {
+            // 前 10 次放行，其余全被 per-IP 拒；洪水源不得计入全局配额。
+            lim.allow(t0, flood);
+        }
+        assert!(
+            lim.allow(t0, Some(ip(2, 20))),
+            "单 IP 洪水后，另一 IP 的首次注册不得被全局窗口拒绝"
+        );
+        assert!(
+            lim.allow(t0, Some(ip(127, 0))),
+            "单 IP 洪水后，本机回环的首次注册不得被全局窗口拒绝"
+        );
     }
 }

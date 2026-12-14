@@ -41,7 +41,7 @@ pub(crate) struct RegisterRequest {
     #[serde(default)]
     department_display: String,
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct RegisterResponse {
     ok: bool,
     agent_id: String,
@@ -490,8 +490,9 @@ pub(crate) async fn handle_documents_archive(
 ///
 /// 不走 `crate::auth::dept_registry` 的缓存：其 TTL 为 300 秒且刷新失败会
 /// 退回旧快照，两样都会漏判刚注册的身份。每次预检直接调一次 agent_list。
-/// status 不是 ok，或取不到 agents 数组，或任一 agent 行形状不合法，
-/// 一律 Err（解析不了绝不算不存在）。
+/// status 不是 ok，或取不到 agents 数组，或任一 agent 行不是对象 /
+/// 缺字符串 `agent_id`，一律 Err（解析不了绝不算不存在）。任一行畸形即
+/// 整体 Err：代价是他人脏行会让入职通道整体 503，但宁可拦截，不可漏判。
 pub(crate) async fn memoria_agent_exists(
     st: &Arc<AppState>,
     agent_id: &str,
@@ -515,10 +516,17 @@ pub(crate) async fn memoria_agent_exists(
         .get("agents")
         .and_then(|a| a.as_array())
         .ok_or_else(|| "agent_list 响应缺少 agents 数组".to_string())?;
-    if agents.iter().any(|a| {
+    // 任一行不是对象、或缺字符串 agent_id，即整体 Err：宁可拦截，不可漏判。
+    // 空串 agent_id 仍算字符串，不在此处判空（目标 id 恒非空，永不匹配）。
+    if let Some(bad_idx) = agents.iter().position(|a| {
         !a.is_object() || a.get("agent_id").and_then(|x| x.as_str()).is_none()
     }) {
-        return Err("agent_list 响应含畸形 agent 行".to_string());
+        // 只进审计、不回客户端，带上规模与位置便于运维定位脏行。
+        return Err(format!(
+            "agent_list 响应含畸形 agent 行：总行数={}，首个不合法下标={}",
+            agents.len(),
+            bad_idx
+        ));
     }
     Ok(agents.iter().any(|a| {
         a.get("agent_id").and_then(|x| x.as_str()) == Some(agent_id)
@@ -527,8 +535,14 @@ pub(crate) async fn memoria_agent_exists(
 
 pub(crate) async fn handle_register(
     State(st): State<Arc<AppState>>,
+    // 对端地址：取不到时（未配 ConnectInfo / 单测直调）落「未知来源」桶。
+    // 用 Option<Extension<ConnectInfo<_>>>：axum 0.8 的 Option 提取器只认
+    // 实现了 OptionalFromRequestParts 的内层类型，ConnectInfo 没有、Extension 有。
+    connect: Option<
+        axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    >,
     Json(req): Json<RegisterRequest>,
-) -> Json<RegisterResponse> {
+) -> axum::response::Response {
     // 公司名为固定常量（部署时确定），禁止客户端篡改，避免命名空间 org/ 前缀漂移。
     // P0 修复：技术命名空间必须使用 ASCII（HTTP 头与 session_id 均不接受非 ASCII），
     // 中文名「常熟浦发第二热电能源有限公司」仅作 Jan UI 展示（OnboardingScreen），不进入 agent_id/namespace。
@@ -546,7 +560,7 @@ pub(crate) async fn handle_register(
             badge_token: String::new(),
             namespace: String::new(),
             error: Some("部门或姓名包含非法字符".to_string()),
-        });
+        }).into_response();
     }
     let agent_id = format!("{}_{}_{}", COMPANY, department, name);
     let display_name = if req.display_name.trim().is_empty() {
@@ -591,14 +605,44 @@ pub(crate) async fn handle_register(
     // 自举，另案。
     //
     // 残余风险 2：预检用的 agent_list 不含归档行，真实 SQL 在
-    // C:\services\memoria-open\src\mcp_server.rs 2948-2951。已归档的身份
-    // 会被预检判成不存在，memoria 的 register_agent 仍会回传它的凭据。该凭据
-    // 在 memoria 侧被 authenticate 以 agent archived 拒绝，见
-    // C:\services\memoria-open\src\auth.rs 336-337，身份恢复之前用不了。
-    // 这是残余风险，不是敞口。不在单元 C 里加注册后复核，因为新身份注册后
-    // get_allowed_ns 是否必然成功无法对线上验证，注册入口是同事入网的唯一
-    // 通道，不能拿它冒险。
+    // C:\services\memoria-open\src\mcp_server.rs 2948-2951。归档行不在
+    // agent_list 里，预检看不到，register_agent 会回传库内旧值（旧 badge）。
+    // 该值当前因归档被 authenticate 以 agent archived 拒绝，见
+    // C:\services\memoria-open\src\auth.rs 336-337；但它是持久化的真实凭据，
+    // 身份一旦恢复 active 即可直接使用，无需再取。所以这不是「当前不可用」，
+    // 而是延迟生效的凭据交出：恢复归档必须紧接着轮换徽章，规程与理由见
+    // docs/design/identity-recovery-runbook.md。不在单元 C 里加注册后复核，
+    // 因为新身份注册后 get_allowed_ns 是否必然成功无法对线上验证，注册入口
+    // 是同事入网的唯一通道，不能拿它冒险。
     //
+    // P2-2：限流先于预检，被限请求不再触碰 Memoria 的 agent_list 全表扫。
+    // 取不到对端地址（未配 ConnectInfo / 单测直调）时落进固定的「未知来源」
+    // 桶（ip = None），同样计数，绝不放行。
+    // Extension 与 ConnectInfo 都是单字段元组，连解两层取 SocketAddr。
+    let ip = match connect {
+        Some(axum::extract::Extension(axum::extract::ConnectInfo(addr))) => Some(addr.ip()),
+        None => None,
+    };
+    let allowed = {
+        let mut limiter = st.register_limiter.lock().await;
+        limiter.allow(std::time::Instant::now(), ip)
+    };
+    if !allowed {
+        // 审计只记身份与动作，不记 IP；AuditLogger 内部会脱敏。
+        let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+        audit
+            .log_identity(&agent_id, "register_rate_limited", "60 秒窗口内请求过多")
+            .await;
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "error": "请求过于频繁，请稍后再试"
+            })),
+        )
+            .into_response();
+    }
+
     // 存在性预检：admin_key 为空时不做预检，保持原路径，直接落到原有的
     // 失败响应。预检不走 dept_registry 缓存，每次直接调一次 agent_list。
     let preflight = if admin_key.is_empty() {
@@ -622,8 +666,8 @@ pub(crate) async fn handle_register(
                 agent_id: String::new(),
                 badge_token: String::new(),
                 namespace: String::new(),
-                error: Some("该身份已注册。请改用登录，或联系管理员修复档案".into()),
-            });
+                error: Some("该身份已注册。凭据丢失或重装后无法使用，请联系管理员重新签发凭据。".into()),
+            }).into_response();
         }
         Err(e) => {
             // fail-closed：上游错误只进审计（AuditLogger 内部会脱敏），
@@ -638,7 +682,7 @@ pub(crate) async fn handle_register(
                 badge_token: String::new(),
                 namespace: String::new(),
                 error: Some("Memoria 暂不可用，稍后再试".into()),
-            });
+            }).into_response();
         }
         Ok(false) => {}
     }
@@ -712,7 +756,7 @@ pub(crate) async fn handle_register(
                 "Memoria 注册失败：请确认 agent-core 已加载 MEMORIA_ADMIN_KEY，且 Memoria(:9003) 可用"
                     .into(),
             ),
-        });
+        }).into_response();
     }
 
     Json(RegisterResponse {
@@ -721,7 +765,7 @@ pub(crate) async fn handle_register(
         badge_token,
         namespace,
         error: None,
-    })
+    }).into_response()
 }
 
 #[derive(Deserialize)]
@@ -865,6 +909,408 @@ pub(crate) async fn handle_agent_repair(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RotateBadgeRequest {
+    agent_id: String,
+}
+
+/// 轮换 Agent 徽章（admin）：删行重建，返回一次性新凭据。
+///
+/// 与 `handle_agent_repair` 分工：repair 只改档案不换 badge，避免已分发
+/// 客户端凭证失效；本端点只换 badge，用于重装/丢凭据后的重新签发。
+/// 流程：agent_list 取现行档案 → agent_revoke 删行 → agent_register 重建
+/// （≤3 次，原样重试）→ 按需 agent_update 回补 permission → 删 auth_cache
+/// 旧条目。删行不级联，消息等数据不受影响；代价是 created_at 重置、
+/// expires_at 回到缺省 180 天。新 badge 只在本次响应里出现，
+/// 日志与审计绝不记录。
+pub(crate) async fn handle_agent_rotate_badge(
+    State(st): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<RotateBadgeRequest>,
+) -> axum::response::Response {
+    // 鉴权与 handle_agent_repair 相同：直查 authenticate，admin = admin
+    // 身份或 allowed_ns 含通配。
+    let (caller_id, allowed_ns, _) = match authenticate(&headers, &st).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let is_admin = caller_id == "admin" || allowed_ns.iter().any(|n| n == "*");
+    if !is_admin {
+        // P2-3：非管理员触达凭据签发端点必须留痕。审计含 operator（调用方
+        // 身份）与固定原因；detail 绝不放上游原文。
+        let (server, cfg_admin) = {
+            let cfg = st.config.lock().await;
+            (cfg.server.clone(), cfg.memoria_admin_key.clone())
+        };
+        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            .log_identity(&caller_id, "agent_badge_rotate_denied", "reason=not_admin")
+            .await;
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"error": "需要 admin 身份"})),
+        )
+            .into_response();
+    }
+
+    let agent_id = req.agent_id.trim().to_string();
+    if agent_id.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": "agent_id 必填"})),
+        )
+            .into_response();
+    }
+
+    let (server, cfg_admin) = {
+        let cfg = st.config.lock().await;
+        (cfg.server.clone(), cfg.memoria_admin_key.clone())
+    };
+    let admin_key = env_memoria_admin_key(&cfg_admin);
+    if admin_key.is_empty() {
+        // P3-A：端点整体不可用必须留痕，否则运维在审计里查不到「为什么轮换全挂」
+        // 的原因（503 不是调用方的错）。固定 reason，detail 不放任何密钥值。
+        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            .log_identity(
+                &agent_id,
+                "agent_badge_rotate_failed",
+                "reason=admin_key_unconfigured",
+            )
+            .await;
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": "MEMORIA_ADMIN_KEY 未配置"})),
+        )
+            .into_response();
+    }
+    let mcp = memoria_proxy_client(&server, &cfg_admin);
+
+    // 1) 取现行档案。agent_list 固定排除归档行，归档身份在此表现为
+    //    「不存在」，按运维手册走恢复 + 紧接轮换。
+    let list = match mcp
+        .call_json("agent_list", &serde_json::json!({"admin_key": &admin_key}))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // P2-3：agent_list 传输失败留痕（固定 reason；上游原文不进审计正文）。
+            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                .log_identity(
+                    &agent_id,
+                    "agent_badge_rotate_failed",
+                    "reason=agent_list_transport",
+                )
+                .await;
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({
+                    "error": format!("Memoria agent_list 不可用: {e}")
+                })),
+            )
+                .into_response()
+        }
+    };
+    if list.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            .log_identity(
+                &agent_id,
+                "agent_badge_rotate_failed",
+                "reason=agent_list_status",
+            )
+            .await;
+        return (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({"error": "Memoria agent_list 返回异常"})),
+        )
+            .into_response();
+    }
+    let row = list
+        .get("agents")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find(|a| {
+                a.get("agent_id").and_then(|x| x.as_str()) == Some(agent_id.as_str())
+            })
+        });
+    let Some(row) = row else {
+        // P2-3：目标不存在/已归档留痕（denied；detail 只放固定原因）。
+        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            .log_identity(
+                &agent_id,
+                "agent_badge_rotate_denied",
+                "reason=target_not_found",
+            )
+            .await;
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({
+                "error": "身份不存在或已归档；恢复归档身份按运维手册执行"
+            })),
+        )
+            .into_response();
+    };
+
+    // 2) 拒绝 admin：admin 行的徽章即 MEMORIA_ADMIN_KEY（启动时覆写），
+    //    轮换会把库内值换成随机值，破坏全服务鉴权。
+    if agent_id == "admin" {
+        // P2-3：轮换 admin 目标被拒是最该留痕的信号（denied + operator）。
+        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            .log_identity(
+                &agent_id,
+                "agent_badge_rotate_denied",
+                &format!("reason=admin_target operator={}", caller_id),
+            )
+            .await;
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": "admin 身份不允许轮换徽章"})),
+        )
+            .into_response();
+    }
+
+    // 真实 agent_list 恒返回这三个字符串字段；缺键视为上游形状异常。
+    let Some(display_name) = row.get("display_name").and_then(|x| x.as_str()) else {
+        return (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({"error": "Memoria agent_list 缺 display_name 字段"})),
+        )
+            .into_response();
+    };
+    let Some(namespace) = row.get("namespace").and_then(|x| x.as_str()) else {
+        return (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({"error": "Memoria agent_list 缺 namespace 字段"})),
+        )
+            .into_response();
+    };
+    let Some(permission) = row.get("permission").and_then(|x| x.as_str()) else {
+        return (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({"error": "Memoria agent_list 缺 permission 字段"})),
+        )
+            .into_response();
+    };
+
+    // 3) 删行。memoria agent_revoke 是物理 DELETE，其它表无外键指向
+    //    agent_registry，消息等数据不级联删除。
+    let revoked = mcp
+        .call_json(
+            "agent_revoke",
+            &serde_json::json!({
+                "agent_id": &agent_id,
+                "admin_key": &admin_key,
+            }),
+        )
+        .await;
+    match revoked {
+        Ok(v) if v.get("status").and_then(|s| s.as_str()) == Some("revoked") => {
+            // P1-2：真实 memoria 的 DELETE 把错误吞成 deleted:0（`.unwrap_or(0)`），
+            // 且无论删没删都回 status revoked（memoria-open/src/mcp_server.rs
+            // 2985-2994）。行没删掉时 register_agent 的 INSERT OR IGNORE + 无条件
+            // 回读会交回**旧**徽章——若把 deleted:0 当成功继续，端点会把旧凭据
+            // 当新凭据发出、审计记成轮换成功。故 deleted 必须 ≥ 1 才继续。
+            let deleted = v.get("deleted").and_then(|d| d.as_u64()).unwrap_or(0);
+            if deleted < 1 {
+                AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                    .log_identity(
+                        &agent_id,
+                        "agent_badge_rotate_failed",
+                        "reason=revoke_deleted_zero",
+                    )
+                    .await;
+                return (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({
+                        "error": "Memoria agent_revoke 删除未生效（deleted:0），未做任何替换；旧凭据状态未知，请排查上游后重试"
+                    })),
+                )
+                    .into_response();
+            }
+            // P2-A：revoke 一旦生效（deleted ≥ 1），旧徽章在上游已被物理删除，
+            // 本地缓存必须立刻失效，与后续 register 是否成功无关。放在这里而不是
+            // 成功分支末尾，是因为 partial / failed 两条失败终态都要 return——留在
+            // 末尾会让 ns_cache 条目撑到 60 秒 TTL 到期，旧徽章持有者在此期间发请求
+            // 命中 ns_cache_usable（key 指纹一致）直接采用缓存的 allowed_ns，不调
+            // get_allowed_ns，agent-core 侧鉴权照常通过。
+            // P2-1：ns_cache 同样以 agent_id 为键，两个监听器共用同一 AppState，
+            // 一并清才对称。
+            st.auth_cache.lock().await.remove(&agent_id);
+            st.ns_cache.lock().await.remove(&agent_id);
+        }
+        Ok(v) => {
+            let msg = v
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("agent_revoke 返回异常");
+            // P2-3：非 revoked 的异常形状留痕（固定 reason；上游原文不进审计正文）。
+            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                .log_identity(
+                    &agent_id,
+                    "agent_badge_rotate_failed",
+                    "reason=revoke_status_not_revoked",
+                )
+                .await;
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({"error": format!("Memoria agent_revoke: {msg}")})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                .log_identity(
+                    &agent_id,
+                    "agent_badge_rotate_failed",
+                    "reason=revoke_transport",
+                )
+                .await;
+            return (
+                axum::http::StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({
+                    "error": format!("Memoria agent_revoke 不可用: {e}")
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    // 4) 重建（≤3 次，原样重试）。memoria 的 register_agent 把 namespace
+    //    原样存逗号串（mcp_server.rs 2443-2447 读单个字符串传入单元素切片，
+    //    auth.rs 73-77 join 后回原串），所以多命名空间无需回补；但其
+    //    permission 在 mcp_server.rs 2447 硬编码 "user"，原值非 user 时
+    //    必须再调 agent_update 回补，否则 admin 权限身份被静默降级。
+    let needs_permission_restore = !permission.is_empty() && permission != "user";
+    let mut badge_token = String::new();
+    let mut rebuild_err = String::new();
+    let mut rotated = false;
+    // P1-3：区分两种终态的关键——register_agent 是否**曾经成功过**（拿到徽章）。
+    // 成功过但 agent_update 三次失败 → 行已重建（新徽章在库内、permission 可能
+    // 被硬编码降级），新徽章从未离开本函数；这与「register 从未成功、行已删」
+    // 是两种完全不同的现场，恢复指令也不同。
+    let mut registered_ok = false;
+    for _ in 0..3u32 {
+        match mcp
+            .call_json(
+                "register_agent",
+                &serde_json::json!({
+                    "agent_id": &agent_id,
+                    "display_name": display_name,
+                    "admin_key": &admin_key,
+                    "namespace": namespace,
+                    "permission": permission,
+                }),
+            )
+            .await
+        {
+            Ok(v) => {
+                let status_ok = v.get("status").and_then(|s| s.as_str()) == Some("registered");
+                let badge = extract_register_badge(&v);
+                if !status_ok || badge.is_none() {
+                    rebuild_err = v
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("register_agent 返回异常")
+                        .to_string();
+                    continue;
+                }
+                // 走到这里 register 成功（行已建、徽章已拿到手）。后续即便
+                // update 失败，也不能再说「身份已移除」。
+                registered_ok = true;
+                let mut attempt_ok = true;
+                if needs_permission_restore {
+                    match mcp
+                        .call_json(
+                            "agent_update",
+                            &serde_json::json!({
+                                "agent_id": &agent_id,
+                                "namespace": namespace,
+                                "permission": permission,
+                                "admin_key": &admin_key,
+                            }),
+                        )
+                        .await
+                    {
+                        Ok(u) if u.get("status").and_then(|s| s.as_str()) == Some("updated") => {}
+                        Ok(u) => {
+                            attempt_ok = false;
+                            rebuild_err = u
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("agent_update 返回异常")
+                                .to_string();
+                        }
+                        Err(e) => {
+                            attempt_ok = false;
+                            rebuild_err = format!("agent_update 调用失败: {e}");
+                        }
+                    }
+                }
+                if attempt_ok {
+                    badge_token = badge.expect("badge checked Some above");
+                    rotated = true;
+                    break;
+                }
+            }
+            Err(e) => {
+                rebuild_err = format!("register_agent 调用失败: {e}");
+            }
+        }
+    }
+    if !rotated {
+        let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+        if registered_ok {
+            // P1-3：register 成功过、update 失败 → 部分成功终态。行存在、
+            // 新徽章在库内但从未交出、permission 可能已被降级。绝不能指示
+            // 用户「重新走注册」——那条路会被预检以「该身份已注册」拒绝。
+            // 正确做法是再调本端点（旧凭据已随 revoke 失效）。
+            audit
+                .log_identity(
+                    &agent_id,
+                    "agent_badge_rotate_partial",
+                    &format!("reason=update_failed operator={}", caller_id),
+                )
+                .await;
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": "身份已重建但权限回补失败，请再次调用本端点（旧凭据已失效，新凭据未签发）"
+                })),
+            )
+                .into_response();
+        }
+        // register 从未成功：行确已随 revoke 删除，「重新走注册」成立。
+        audit
+            .log_identity(&agent_id, "agent_badge_rotate_failed", &rebuild_err)
+            .await;
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": "重签失败，身份已移除，请让本人重新走注册"
+            })),
+        )
+            .into_response();
+    }
+
+    // 5) 清缓存已在第 3 步 revoke 成功处完成（P2-A）：覆盖成功、partial、failed
+    //    三种终态。此处只记成功审计。
+    let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+    audit
+        .log_identity(
+            &agent_id,
+            "agent_badge_rotated",
+            &format!("operator={}", caller_id),
+        )
+        .await;
+
+    // 6) 新凭据只显示这一次。
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "agent_id": agent_id,
+        "badge_token": badge_token,
+        "notice": "新凭据只显示这一次，请通过安全渠道交给本人",
+    }))
+    .into_response()
 }
 
 /// 个人账号注册代理：转发到 Memoria `register_user`（以 admin 身份）。
@@ -1494,6 +1940,11 @@ mod register_preflight_tests {
     const NEW_BADGE: &str = "test-badge-minted-other";
     /// 用例 5 的目标身份名（COMPANY_department_name；与假服务畸形载荷首行 decoy 一致）。
     const TARGET_AGENT_ID: &str = "cs-pufa-2nd-thermal_engineering_zhaoliu";
+    /// 用例 6 的请求姓名；agent_id 由 handle_register 按
+    /// `{COMPANY}_engineering_{name}` 派生，派生结果见下一条常量。
+    const MALFORMED_CASE_NAME: &str = "sunqi";
+    /// 用例 6 派生出的身份名，必须与 `register_req("engineering", MALFORMED_CASE_NAME)` 一致。
+    const MALFORMED_CASE_AGENT_ID: &str = "cs-pufa-2nd-thermal_engineering_sunqi";
 
     /// 最小 RegisterRequest：handle_register 只消费 department / name 等清洗字段。
     fn register_req(department: &str, name: &str) -> RegisterRequest {
@@ -1508,6 +1959,43 @@ mod register_preflight_tests {
         }
     }
 
+    /// P2-4：断言每次 agent_list 都以 admin 身份发出。假服务只存布尔，
+    /// 这里看的不是请求头的值，而是配对判定；真实 memoria 下非 admin 恒
+    /// admin required，预检整体不可用。
+    fn assert_agent_list_used_admin(fake: &FakeMemoria) {
+        let flags = fake.shared.agent_list_admin_id.lock().unwrap().clone();
+        assert!(
+            !flags.is_empty(),
+            "agent_list must have been called at least once"
+        );
+        assert!(
+            flags.iter().all(|ok| *ok),
+            "every agent_list must be sent with X-Agent-Id=admin (flags={flags:?})"
+        );
+    }
+
+    /// 调 handle_register 并读回 (HTTP 状态码, 载荷)。
+    /// `ip` 为 None 等价于无 ConnectInfo（未知来源桶）。
+    async fn call_register(
+        st: &std::sync::Arc<crate::state::AppState>,
+        req: RegisterRequest,
+        ip: Option<std::net::IpAddr>,
+    ) -> (u16, RegisterResponse) {
+        let connect = ip.map(|ip| {
+            axum::extract::Extension(axum::extract::ConnectInfo(
+                std::net::SocketAddr::new(ip, 0),
+            ))
+        });
+        let resp = handle_register(State(st.clone()), connect, Json(req)).await;
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("register response body");
+        let body: RegisterResponse =
+            serde_json::from_slice(&bytes).expect("register response JSON");
+        (status, body)
+    }
+
     /// 用例 1（先红后绿）：已存在身份不得经 /api/register 领到凭据。
     /// badge_token 断言排在 ok 之前：修之前这条红在 badge_token 不为空上。
     #[tokio::test]
@@ -1516,12 +2004,8 @@ mod register_preflight_tests {
         fake.set_register_badge_override(EXISTING_BADGE);
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
-        let resp: RegisterResponse = handle_register(
-            State(env.st.clone()),
-            Json(register_req("engineering", "zhangsan")),
-        )
-        .await
-        .0;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", "zhangsan"), None).await;
 
         let badge_empty = resp.badge_token.is_empty();
         assert!(
@@ -1543,6 +2027,8 @@ mod register_preflight_tests {
             "fake memoria must not receive register_agent (saw={saw_register})"
         );
 
+        assert_agent_list_used_admin(&fake);
+
         let cached = env
             .st
             .auth_cache
@@ -1561,12 +2047,8 @@ mod register_preflight_tests {
         let fake = FakeMemoria::spawn();
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
-        let resp: RegisterResponse = handle_register(
-            State(env.st.clone()),
-            Json(register_req("engineering", "lisi")),
-        )
-        .await
-        .0;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", "lisi"), None).await;
         let ok = resp.ok;
         assert!(ok, "new identity registration must succeed (ok={ok})");
         let badge_ok = resp.badge_token == NEW_BADGE;
@@ -1582,12 +2064,8 @@ mod register_preflight_tests {
     async fn register_fails_closed_when_preflight_unreachable() {
         let env = build_state("http://127.0.0.1:1").await;
         assert_safe_server(&env.st).await;
-        let resp: RegisterResponse = handle_register(
-            State(env.st.clone()),
-            Json(register_req("engineering", "wangwu")),
-        )
-        .await
-        .0;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", "wangwu"), None).await;
         let ok = resp.ok;
         assert!(!ok, "unreachable preflight must fail closed (ok={ok})");
         let badge_empty = resp.badge_token.is_empty();
@@ -1641,12 +2119,8 @@ mod register_preflight_tests {
         fake.set_agent_list_fail(true);
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
-        let resp: RegisterResponse = handle_register(
-            State(env.st.clone()),
-            Json(register_req("engineering", "zhaoliu")),
-        )
-        .await
-        .0;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", "zhaoliu"), None).await;
 
         let ok = resp.ok;
         assert!(!ok, "agent_list error must fail closed (ok={ok})");
@@ -1667,6 +2141,8 @@ mod register_preflight_tests {
             !saw_register,
             "fake memoria must not receive register_agent (saw={saw_register})"
         );
+
+        assert_agent_list_used_admin(&fake);
 
         let cached = env
             .st
@@ -1689,12 +2165,8 @@ mod register_preflight_tests {
         fake.set_agent_list_malformed(true);
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
-        let resp: RegisterResponse = handle_register(
-            State(env.st.clone()),
-            Json(register_req("engineering", "sunqi")),
-        )
-        .await
-        .0;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", MALFORMED_CASE_NAME), None).await;
 
         let ok = resp.ok;
         assert!(!ok, "malformed agent_list must fail closed (ok={ok})");
@@ -1716,20 +2188,968 @@ mod register_preflight_tests {
             "fake memoria must not receive register_agent (saw={saw_register})"
         );
 
+        // P3-D：本端点只缓存**本次请求**的 agent_id（handle_register 只在
+        // memoria_ok 时写 auth_cache，键取自本地拼出的 agent_id）。所以 decoy
+        // 与本身份都不可能在缓存里。这是对「缓存写入范围」的正面断言：把
+        // insert 挪到预检之前、或改成按 agent_list 行写入，这里即红。
         let (cached_decoy, cached_new) = {
             let cache = env.st.auth_cache.lock().await;
             (
                 cache.contains_key(TARGET_AGENT_ID),
-                cache.contains_key("cs-pufa-2nd-thermal_engineering_sunqi"),
+                cache.contains_key(MALFORMED_CASE_AGENT_ID),
             )
         };
         assert!(
             !cached_decoy,
-            "auth_cache must not contain the decoy identity (contains={cached_decoy})"
+            "auth_cache must not contain the decoy identity — 本端点不按 agent_list 行写缓存 (contains={cached_decoy})"
         );
         assert!(
             !cached_new,
             "auth_cache must not contain the identity (contains={cached_new})"
+        );
+    }
+
+    /// P2-5 拒绝文案：公司身份无口令登录、repair 不换 badge，
+    /// 文案必须指向真实的「管理员重新签发」路径。
+    #[tokio::test]
+    async fn existing_identity_rejection_points_to_badge_rereissue() {
+        let fake = FakeMemoria::spawn_with_agents(&[EXISTING_AGENT_ID]);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (_status, resp) =
+            call_register(&env.st, register_req("engineering", "zhangsan"), None).await;
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("该身份已注册。凭据丢失或重装后无法使用，请联系管理员重新签发凭据。"),
+            "拒绝文案必须指向管理员重新签发凭据"
+        );
+    }
+}
+
+#[cfg(test)]
+mod register_rate_limit_tests {
+    use axum::extract::State;
+    use axum::Json;
+
+    use crate::state::AppState;
+    use crate::test_support::{assert_safe_server, build_state, FakeMemoria};
+
+    use super::{handle_register, RegisterRequest};
+
+    /// 超限响应的固定文案。
+    const LIMITED_ERROR: &str = "请求过于频繁，请稍后再试";
+
+    fn register_req(name: &str) -> RegisterRequest {
+        RegisterRequest {
+            name: name.to_string(),
+            department: "engineering".to_string(),
+            company: "cs-pufa-2nd-thermal".to_string(),
+            project: String::new(),
+            div: String::new(),
+            display_name: String::new(),
+            department_display: String::new(),
+        }
+    }
+
+    fn ip(a: u8, b: u8) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, a, b))
+    }
+
+    /// 调 handler 并读回 (状态码, 原始 JSON 载荷)。429 载荷不是
+    /// RegisterResponse 形状，保留原始体以便逐键断言。
+    async fn call_raw(
+        st: &std::sync::Arc<AppState>,
+        req: RegisterRequest,
+        src: Option<std::net::IpAddr>,
+    ) -> (u16, serde_json::Value) {
+        let connect = src.map(|ip| {
+            axum::extract::Extension(axum::extract::ConnectInfo(
+                std::net::SocketAddr::new(ip, 0),
+            ))
+        });
+        let resp = handle_register(State(st.clone()), connect, Json(req)).await;
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("register response body");
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("register response JSON");
+        (status, body)
+    }
+
+    fn method_count(fake: &FakeMemoria, name: &str) -> usize {
+        fake.shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == name)
+            .count()
+    }
+
+    /// 同一 IP 第 11 次：429，且不得新增预检/注册调用；审计有 register_rate_limited。
+    #[tokio::test]
+    async fn same_ip_eleventh_request_is_limited_before_preflight() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        for i in 0..10 {
+            let (status, body) =
+                call_raw(&env.st, register_req(&format!("u{i}")), Some(ip(1, 10))).await;
+            assert_eq!(status, 200, "窗口内第 {} 次应正常处理", i + 1);
+            assert_eq!(
+                body["ok"].as_bool(),
+                Some(true),
+                "窗口内第 {} 次应成功注册",
+                i + 1
+            );
+        }
+        let before = method_count(&fake, "agent_list");
+        assert_eq!(before, 10, "前 10 次各应触发一次预检 agent_list");
+        let (status, body) =
+            call_raw(&env.st, register_req("u10"), Some(ip(1, 10))).await;
+        assert_eq!(status, 429, "同 IP 第 11 次应被限");
+        assert_eq!(
+            body,
+            serde_json::json!({"ok": false, "error": LIMITED_ERROR}),
+            "超限响应体必须是固定形状与文案"
+        );
+        assert_eq!(
+            method_count(&fake, "agent_list"),
+            before,
+            "被限请求不得再触发 agent_list 预检"
+        );
+        assert_eq!(
+            method_count(&fake, "register_agent"),
+            10,
+            "被限请求不得再调 register_agent"
+        );
+        assert!(
+            *fake.shared.audit_rate_limited_seen.lock().unwrap(),
+            "超限必须写审计事件 register_rate_limited"
+        );
+    }
+
+    /// 不同 IP 各有独立窗口：A 被限后 B 仍可注册。
+    #[tokio::test]
+    async fn different_ips_have_independent_windows() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        for i in 0..10 {
+            let (status, _) =
+                call_raw(&env.st, register_req(&format!("a{i}")), Some(ip(1, 10))).await;
+            assert_eq!(status, 200, "IP A 窗口内第 {} 次应放行", i + 1);
+        }
+        let (status, _) =
+            call_raw(&env.st, register_req("a10"), Some(ip(1, 10))).await;
+        assert_eq!(status, 429, "IP A 第 11 次应被限");
+        let (status, body) =
+            call_raw(&env.st, register_req("b0"), Some(ip(2, 20))).await;
+        assert_eq!(status, 200, "IP B 首次请求不应受 IP A 影响");
+        assert_eq!(body["ok"].as_bool(), Some(true), "IP B 首次应成功");
+    }
+
+    /// 未知来源（单测直调 handler，无 ConnectInfo）同样落固定桶并被限。
+    #[tokio::test]
+    async fn unknown_source_bucket_is_also_limited() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        for i in 0..10 {
+            let (status, _) =
+                call_raw(&env.st, register_req(&format!("n{i}")), None).await;
+            assert_eq!(status, 200, "未知来源窗口内第 {} 次应放行", i + 1);
+        }
+        let (status, body) =
+            call_raw(&env.st, register_req("n10"), None).await;
+        assert_eq!(status, 429, "未知来源第 11 次应被限，不得放行");
+        assert_eq!(
+            body,
+            serde_json::json!({"ok": false, "error": LIMITED_ERROR}),
+            "未知来源超限响应体必须是固定形状"
+        );
+    }
+
+    /// 超限响应体与审计事件独立钉住，单列便于对账。
+    #[tokio::test]
+    async fn rate_limited_response_body_and_audit_event() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        for i in 0..10 {
+            let _ =
+                call_raw(&env.st, register_req(&format!("r{i}")), Some(ip(3, 30))).await;
+        }
+        let (status, body) =
+            call_raw(&env.st, register_req("r10"), Some(ip(3, 30))).await;
+        assert_eq!(status, 429);
+        assert_eq!(body["ok"].as_bool(), Some(false), "超限 ok 必须为 false");
+        assert_eq!(
+            body["error"].as_str(),
+            Some(LIMITED_ERROR),
+            "超限文案必须固定"
+        );
+        assert_eq!(
+            body.as_object().map(|o| o.len()),
+            Some(2),
+            "超限响应体应只有 ok/error 两键"
+        );
+        assert!(
+            *fake.shared.audit_rate_limited_seen.lock().unwrap(),
+            "必须写审计事件 register_rate_limited"
+        );
+    }
+
+    /// P1-1（行为面红灯）：单 IP 洪水不得把全局窗口打满、连累另一个来源的
+    /// 首次入职。同一来源刷 120 次（其中 110 次被 per-IP 拒）后，全新来源
+    /// 的首次注册必须仍是 200。修前被拒流量也计入全局 → 全局很快饱和 →
+    /// 本用例的红就落在另一来源收到 429 上。
+    #[tokio::test]
+    async fn single_ip_flood_does_not_429_other_source() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        for i in 0..120 {
+            let _ =
+                call_raw(&env.st, register_req(&format!("f{i}")), Some(ip(1, 10))).await;
+        }
+        let (status, body) =
+            call_raw(&env.st, register_req("victim"), Some(ip(9, 99))).await;
+        assert_eq!(
+            status, 200,
+            "单 IP 洪水后，另一来源的首次注册不得被全局窗口拒绝 (body={body})"
+        );
+        assert_eq!(
+            body["ok"].as_bool(),
+            Some(true),
+            "另一来源首次注册应成功 (body={body})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rotate_badge_tests {
+    use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::Json;
+
+    use crate::state::{AppState, NsCacheEntry};
+    use crate::test_support::{
+        assert_safe_server, assert_safe_server_without_admin_key, build_state,
+        build_state_with_admin_key, FakeMemoria, ADMIN_TAG, TEST_KEY,
+    };
+
+    use super::{handle_agent_rotate_badge, RotateBadgeRequest};
+
+    /// 轮换目标身份（COMPANY_department_name）。
+    const TARGET: &str = "cs-pufa-2nd-thermal_engineering_zhangsan";
+    /// 预置档案 display_name。
+    const DISPLAY: &str = "固废部张三";
+    /// 预置档案 namespace（逗号分隔两个 ns，验原样带回）。
+    const NAMESPACE: &str = "agent/cs-pufa-2nd-thermal_engineering_zhangsan,org/cs-pufa-2nd-thermal/dept/engineering";
+    /// 预置档案 permission。
+    const PERMISSION: &str = "user";
+    /// FakeMemoria 对新身份回传的假 badge。
+    const NEW_BADGE: &str = "test-badge-minted-other";
+    /// 轮换响应的固定提示。
+    const NOTICE: &str = "新凭据只显示这一次，请通过安全渠道交给本人";
+
+    /// admin 鉴权头：caller_id=admin 使 repair/rotate 口径判为管理员。
+    fn admin_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-agent-id", axum::http::HeaderValue::from_static(ADMIN_TAG));
+        h.insert("x-agent-key", axum::http::HeaderValue::from_static(TEST_KEY));
+        h
+    }
+
+    /// P2-C：`caller_id == "admin"` 这个半边**只有**本用例在守。
+    ///
+    /// 线上线格式与 admin_headers() 必须逐字相同（身份就是字面 admin）——判别力
+    /// 不来自请求头，而来自假服务侧：用例先调 `clear_admin_tag_star()`，让
+    /// get_allowed_ns 对 admin 回普通 ns，于是 `|| allowed_ns.iter().any(|n| n == "*")`
+    /// 半边必然为假，`is_admin` 只剩 caller_id 半边能成立。删掉那半边本用例即 403 红。
+    ///
+    /// 单独成一个命名夹具而不是直接复用 admin_headers()：让「只靠 caller_id 放行」
+    /// 这件事在读测试时一眼可见，也挡住日后有人把两条用例合并回同一套头。
+    fn admin_caller_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-agent-id", axum::http::HeaderValue::from_static(ADMIN_TAG));
+        h.insert("x-agent-key", axum::http::HeaderValue::from_static(TEST_KEY));
+        h
+    }
+
+    /// 普通同事鉴权头：无 admin 身份也无通配 ns。
+    fn caller_headers(agent_id: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-agent-id",
+            axum::http::HeaderValue::from_str(agent_id).expect("agent_id header"),
+        );
+        h.insert("x-agent-key", axum::http::HeaderValue::from_static(TEST_KEY));
+        h
+    }
+
+    fn req(agent_id: &str) -> RotateBadgeRequest {
+        RotateBadgeRequest {
+            agent_id: agent_id.to_string(),
+        }
+    }
+
+    /// 调 handler 并读回 (状态码, JSON 载荷)。
+    async fn call(
+        st: &std::sync::Arc<AppState>,
+        headers: HeaderMap,
+        agent_id: &str,
+    ) -> (u16, serde_json::Value) {
+        let resp =
+            handle_agent_rotate_badge(State(st.clone()), headers, Json(req(agent_id))).await;
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("rotate response body");
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("rotate response JSON");
+        (status, body)
+    }
+
+    /// 只取档案相关工具的调用序列（initialize/get_allowed_ns/memory_observe 不计）。
+    fn tool_sequence(fake: &FakeMemoria) -> Vec<String> {
+        fake.shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.as_str(),
+                    "agent_list" | "agent_revoke" | "register_agent" | "agent_update"
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 调用顺序恰为 agent_list → agent_revoke → agent_register，
+    /// 且重建参数带回原 display_name / namespace / permission。
+    #[tokio::test]
+    async fn rotate_calls_list_revoke_register_in_order_and_restores_fields() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200, "轮换应成功 (body={body})");
+        assert_eq!(body["ok"].as_bool(), Some(true), "响应 ok 必须为 true");
+        assert_eq!(
+            body["badge_token"].as_str(),
+            Some(NEW_BADGE),
+            "应返回新徽章"
+        );
+        assert_eq!(body["agent_id"].as_str(), Some(TARGET), "agent_id 应回显");
+        assert_eq!(body["notice"].as_str(), Some(NOTICE), "notice 文案固定");
+        assert_eq!(
+            body.as_object().map(|o| o.len()),
+            Some(4),
+            "响应应只有 ok/agent_id/badge_token/notice 四键"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            vec!["agent_list", "agent_revoke", "register_agent"],
+            "调用顺序必须恰为 list → revoke → register"
+        );
+        let args = fake.shared.rotate_register_args.lock().unwrap().clone();
+        assert_eq!(args.len(), 1, "register_agent 应只调用一次");
+        assert_eq!(
+            args[0],
+            (
+                DISPLAY.to_string(),
+                NAMESPACE.to_string(),
+                PERMISSION.to_string()
+            ),
+            "重建参数必须带回原档案字段"
+        );
+        // P2-6：成功审计必须有断言守护。把成功审计整段删掉，本用例应红。
+        assert!(
+            *fake.shared.audit_rotated_seen.lock().unwrap(),
+            "成功路径必须写审计 agent_badge_rotated"
+        );
+        assert!(
+            !*fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "成功路径不得写 agent_badge_rotate_failed"
+        );
+        assert!(
+            !*fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            "成功路径不得写 agent_badge_rotate_partial"
+        );
+    }
+
+    /// 身份不存在（或已归档）：404，且绝不调 revoke。
+    #[tokio::test]
+    async fn rotate_missing_identity_returns_404_without_revoke() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 404, "不存在的身份应 404 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("身份不存在或已归档；恢复归档身份按运维手册执行"),
+            "404 文案固定"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            vec!["agent_list"],
+            "只应调 agent_list，不得 revoke/register"
+        );
+        // P2-3：404 必须留痕（denied + reason=target_not_found）。
+        assert!(
+            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            "404 必须写审计 agent_badge_rotate_denied"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("target_not_found"),
+            "404 审计必须带 reason=target_not_found"
+        );
+    }
+
+    /// admin 目标被拒：400，不删行。
+    #[tokio::test]
+    async fn rotate_rejects_admin_target() {
+        let fake = FakeMemoria::spawn();
+        // agent_list 需先能看到 admin 行，才能走到 admin 拒绝分支。
+        fake.set_rotate_agent(
+            ADMIN_TAG,
+            "admin",
+            "org/cs-pufa-2nd-thermal",
+            "admin",
+        );
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), ADMIN_TAG).await;
+        assert_eq!(status, 400, "admin 不允许轮换 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("admin 身份不允许轮换徽章")
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            vec!["agent_list"],
+            "拒绝 admin 时不得删行"
+        );
+        // P2-3：轮换 admin 目标被拒必须留痕（denied + reason=admin_target）。
+        assert!(
+            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            "admin 目标拒绝必须写审计 agent_badge_rotate_denied"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("admin_target"),
+            "admin 目标拒绝审计必须带 reason=admin_target"
+        );
+    }
+
+    /// 重建失败两次，第三次成功。
+    #[tokio::test]
+    async fn rotate_succeeds_on_third_rebuild_attempt() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_register_fail_remaining(2);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200, "第三次应成功 (body={body})");
+        assert_eq!(body["badge_token"].as_str(), Some(NEW_BADGE));
+        let register_attempts = tool_sequence(&fake)
+            .iter()
+            .filter(|m| *m == "register_agent")
+            .count();
+        assert_eq!(register_attempts, 3, "应重试到第三次");
+        assert!(
+            !*fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "最终成功不得写失败审计"
+        );
+    }
+
+    /// 三次全失败：500 + 失败审计，身份已删。
+    #[tokio::test]
+    async fn rotate_all_rebuild_failures_returns_500_and_audits() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_register_fail_remaining(3);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 500, "三次失败应 500 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("重签失败，身份已移除，请让本人重新走注册")
+        );
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "必须写审计 agent_badge_rotate_failed"
+        );
+        assert!(
+            !*fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            "register 从未成功不得记 agent_badge_rotate_partial（两种终态互斥）"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            vec![
+                "agent_list",
+                "agent_revoke",
+                "register_agent",
+                "register_agent",
+                "register_agent"
+            ],
+            "应先 revoke 再重试 register 三次"
+        );
+    }
+
+    /// 成功后 auth_cache 里该身份的旧条目必须消失。
+    #[tokio::test]
+    async fn rotate_success_evicts_old_auth_cache_entry() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        env.st.auth_cache.lock().await.insert(
+            TARGET.to_string(),
+            ("old-badge-value".to_string(), std::time::Instant::now()),
+        );
+        let (status, _) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200);
+        let still_cached = env.st.auth_cache.lock().await.contains_key(TARGET);
+        assert!(!still_cached, "旧凭据条目必须从 auth_cache 删除");
+    }
+
+    /// 非管理员：403，不得触碰 memoria 档案。
+    #[tokio::test]
+    async fn rotate_forbidden_for_non_admin() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = caller_headers("cs-pufa-2nd-thermal_engineering_lisi");
+        let (status, body) = call(&env.st, headers, TARGET).await;
+        assert_eq!(status, 403, "非 admin 应 403 (body={body})");
+        assert_eq!(body["error"].as_str(), Some("需要 admin 身份"));
+        assert_eq!(
+            tool_sequence(&fake),
+            Vec::<String>::new(),
+            "403 不得调 agent_list/revoke/register"
+        );
+        // P2-3：403 必须留痕（denied + reason=not_admin）。
+        assert!(
+            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            "403 必须写审计 agent_badge_rotate_denied"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("not_admin"),
+            "403 审计必须带 reason=not_admin"
+        );
+    }
+
+    /// permission 非 user 时必须 agent_update 回补，否则 admin 被降级。
+    #[tokio::test]
+    async fn rotate_restores_non_user_permission_via_agent_update() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, "admin");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200, "轮换应成功 (body={body})");
+        assert_eq!(
+            tool_sequence(&fake),
+            vec![
+                "agent_list",
+                "agent_revoke",
+                "register_agent",
+                "agent_update"
+            ],
+            "permission 回补必须紧跟 register"
+        );
+        let updates = fake.shared.rotate_update_args.lock().unwrap().clone();
+        assert_eq!(
+            updates.last(),
+            Some(&(NAMESPACE.to_string(), "admin".to_string())),
+            "agent_update 必须带回原 namespace 与 permission"
+        );
+    }
+
+    /// P1-2（红灯）：agent_revoke 回 deleted:0（DELETE 被吞错 / 行没删掉）时，
+    /// 端点必须 502、不得交出任何徽章、不得继续 register，并写失败审计。
+    #[tokio::test]
+    async fn rotate_revoke_deleted_zero_returns_502_without_badge() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        // 行状态：目标在库内持有旧徽章；revoke 删除未生效（deleted:0）。
+        fake.set_live_badge(TARGET, "test-badge-stale-existing");
+        fake.set_revoke_deleted_zero_remaining(1);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 502, "deleted:0 应 502 (body={body})");
+        assert!(
+            body.get("badge_token").is_none(),
+            "deleted:0 的响应不得携带任何徽章 (body={body})"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            vec!["agent_list", "agent_revoke"],
+            "deleted:0 后不得继续 register_agent"
+        );
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "deleted:0 必须写 agent_badge_rotate_failed 审计"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("revoke_deleted_zero"),
+            "失败审计必须带 reason=revoke_deleted_zero"
+        );
+    }
+
+    /// P1-2 配套（P2-5 行状态建模）：正常删行后返回的徽章必须与轮换前不同，
+    /// 钉住「新凭据确实取代旧凭据」这条核心保证。
+    #[tokio::test]
+    async fn rotate_success_returns_badge_different_from_pre_rotation() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_live_badge(TARGET, "test-badge-stale-existing");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200, "轮换应成功 (body={body})");
+        let new_badge = body["badge_token"].as_str().unwrap_or("");
+        assert!(!new_badge.is_empty(), "成功必须返回新徽章 (body={body})");
+        assert_ne!(
+            new_badge, "test-badge-stale-existing",
+            "返回的徽章必须与轮换前不同（旧凭据已随删行失效）"
+        );
+    }
+
+    /// P1-3（红灯）：register 成功而 agent_update 三次失败时，终态是「部分成功」——
+    /// 文案必须指示再调本端点（重新注册会被预检拒绝），审计记 partial。
+    #[tokio::test]
+    async fn rotate_partial_update_failure_returns_500_with_retry_hint_and_audit() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, "read_write");
+        fake.set_update_fail_remaining(3);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        // P3-E：partial 文案向运维承诺「旧凭据已失效」。该承诺由第 3 步 revoke
+        // 生效处的清缓存兑现（P2-A），此处预置两份旧缓存并断言终态已清，
+        // 使文案与实际行为在同一用例里对上。
+        env.st.auth_cache.lock().await.insert(
+            TARGET.to_string(),
+            ("old-badge-value".to_string(), std::time::Instant::now()),
+        );
+        env.st.ns_cache.lock().await.insert(
+            TARGET.to_string(),
+            NsCacheEntry {
+                key_fp: 1,
+                raw_ns: vec!["agent/office-agent".to_string()],
+                enriched_ns: vec!["agent/office-agent".to_string()],
+                ts: std::time::Instant::now(),
+            },
+        );
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 500, "部分成功终态应 500 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("身份已重建但权限回补失败，请再次调用本端点（旧凭据已失效，新凭据未签发）"),
+            "文案必须指向再调本端点，而非重新注册"
+        );
+        let (auth_cached, ns_cached) = {
+            let auth = env.st.auth_cache.lock().await;
+            let ns = env.st.ns_cache.lock().await;
+            (auth.contains_key(TARGET), ns.contains_key(TARGET))
+        };
+        assert!(
+            !auth_cached && !ns_cached,
+            "partial 终态也必须清缓存，文案「旧凭据已失效」才成立 \
+             (auth_cached={auth_cached}, ns_cached={ns_cached})"
+        );
+        assert!(
+            *fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            "必须写审计 agent_badge_rotate_partial"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("update_failed"),
+            "partial 审计必须带 reason=update_failed"
+        );
+        assert!(
+            !*fake.shared.audit_rotated_seen.lock().unwrap(),
+            "未轮换成功不得写 agent_badge_rotated"
+        );
+    }
+
+    /// P1-3 配套：register 从未成功时保留「身份已移除、重新走注册」文案，
+    /// 且不得记 partial 审计（两种终态互斥）。该分支由既有用例
+    /// `rotate_all_rebuild_failures_returns_500_and_audits` 钉住（本轮已给
+    /// 它补上 partial 反向断言），此处不重复建用例。
+    /// P2-1：成功轮换必须同时清 ns_cache 里该身份的条目。
+    #[tokio::test]
+    async fn rotate_success_evicts_ns_cache_entry() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        env.st.ns_cache.lock().await.insert(
+            TARGET.to_string(),
+            NsCacheEntry {
+                key_fp: 1,
+                raw_ns: vec!["agent/office-agent".to_string()],
+                enriched_ns: vec!["agent/office-agent".to_string()],
+                ts: std::time::Instant::now(),
+            },
+        );
+        let (status, _) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 200);
+        let still_cached = env.st.ns_cache.lock().await.contains_key(TARGET);
+        assert!(!still_cached, "旧凭据条目必须从 ns_cache 删除");
+    }
+
+    /// P2-4：agent_id 不是字面 admin、但 allowed_ns 含 "*" 的调用方可以轮换
+    /// （生产里 permission=admin 的真实身份就是这一类）。
+    #[tokio::test]
+    async fn rotate_star_ns_identity_can_rotate() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let star_caller = "cs-pufa-2nd-thermal_engineering_lisi";
+        fake.mark_star_identity(star_caller);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, caller_headers(star_caller), TARGET).await;
+        assert_eq!(status, 200, "通配 ns 调用方应可轮换 (body={body})");
+        assert_eq!(body["ok"].as_bool(), Some(true), "轮换应成功 (body={body})");
+    }
+
+    /// P2-C：只命中 `caller_id == "admin"` 这半条闸门也必须能轮换。
+    ///
+    /// 关掉假服务对字面 admin 的 ["*"] 后，allowed_ns 只剩普通 ns，
+    /// `is_admin` 的 `|| allowed_ns.iter().any(|n| n == "*")` 半边不成立。
+    /// 删掉 `caller_id == "admin" ||` 这半边，本用例即 403 红——这正是上一轮
+    /// 假服务改造后净丢失的那份守护。
+    #[tokio::test]
+    async fn rotate_admin_caller_without_star_ns_can_rotate() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        // 关键：admin 不再拿 "*"，allowed_ns 不含通配。
+        fake.clear_admin_tag_star();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_caller_headers(), TARGET).await;
+        assert_eq!(
+            status, 200,
+            "caller_id=admin 且 allowed_ns 不含 * 的调用方应可轮换 (body={body})"
+        );
+        assert_eq!(body["ok"].as_bool(), Some(true), "轮换应成功 (body={body})");
+        assert_eq!(
+            body["badge_token"].as_str(),
+            Some(NEW_BADGE),
+            "应返回新徽章 (body={body})"
+        );
+    }
+
+    /// P2-A：revoke 已生效（deleted ≥ 1）后 register 三次全失败，端点回 500，
+    /// 但本地两份缓存必须已清空——旧徽章在上游已物理删除，本地不能再凭
+    /// 60 秒 TTL 内的 ns_cache 条目通过 agent-core 鉴权。
+    /// 修前清缓存只在成功分支：本用例两条断言都会红。
+    #[tokio::test]
+    async fn rotate_all_rebuild_failures_evicts_caches() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_register_fail_remaining(3);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        env.st.auth_cache.lock().await.insert(
+            TARGET.to_string(),
+            ("old-badge-value".to_string(), std::time::Instant::now()),
+        );
+        env.st.ns_cache.lock().await.insert(
+            TARGET.to_string(),
+            NsCacheEntry {
+                key_fp: 1,
+                raw_ns: vec!["agent/office-agent".to_string()],
+                enriched_ns: vec!["agent/office-agent".to_string()],
+                ts: std::time::Instant::now(),
+            },
+        );
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 500, "三次重建失败应 500 (body={body})");
+        let (auth_cached, ns_cached) = {
+            let auth = env.st.auth_cache.lock().await;
+            let ns = env.st.ns_cache.lock().await;
+            (auth.contains_key(TARGET), ns.contains_key(TARGET))
+        };
+        assert!(
+            !auth_cached,
+            "revoke 已生效时 auth_cache 必须已清（contains={auth_cached}）"
+        );
+        assert!(
+            !ns_cached,
+            "revoke 已生效时 ns_cache 必须已清（否则旧徽章还能凭缓存通过鉴权）(contains={ns_cached})"
+        );
+    }
+
+    /// P3-A：MEMORIA_ADMIN_KEY 未配置 → 503，且必须留痕
+    /// （agent_badge_rotate_failed, reason=admin_key_unconfigured）。
+    #[tokio::test]
+    async fn rotate_missing_admin_key_returns_503_and_audits() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state_with_admin_key(&fake.addr, "").await;
+        assert_safe_server_without_admin_key(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 503, "未配置管理密钥应 503 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("MEMORIA_ADMIN_KEY 未配置"),
+            "503 文案固定"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            Vec::<String>::new(),
+            "503 不得调 agent_list/revoke/register"
+        );
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "503 必须写 agent_badge_rotate_failed 审计"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("admin_key_unconfigured"),
+            "审计必须带 reason=admin_key_unconfigured"
+        );
+    }
+
+    /// P2-3：agent_list 传输失败 → 502 且留痕。
+    #[tokio::test]
+    async fn rotate_agent_list_transport_failure_returns_502_and_audits() {
+        let fake = FakeMemoria::spawn();
+        fake.set_transport_fail("agent_list");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 502, "agent_list 不可用应 502 (body={body})");
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "agent_list 传输失败必须写 agent_badge_rotate_failed"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("agent_list_transport"),
+            "审计必须带 reason=agent_list_transport"
+        );
+    }
+
+    /// P2-3：agent_list 回非 ok 状态 → 502 且留痕。
+    #[tokio::test]
+    async fn rotate_agent_list_status_error_returns_502_and_audits() {
+        let fake = FakeMemoria::spawn();
+        fake.set_agent_list_fail(true);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 502, "agent_list 异常应 502 (body={body})");
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "agent_list 状态异常必须写 agent_badge_rotate_failed"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("agent_list_status"),
+            "审计必须带 reason=agent_list_status"
+        );
+    }
+
+    /// P2-3：agent_revoke 传输失败 → 502 且留痕。
+    #[tokio::test]
+    async fn rotate_revoke_transport_failure_returns_502_and_audits() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_transport_fail("agent_revoke");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 502, "agent_revoke 不可用应 502 (body={body})");
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "agent_revoke 传输失败必须写 agent_badge_rotate_failed"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("revoke_transport"),
+            "审计必须带 reason=revoke_transport"
+        );
+    }
+
+    /// P2-3：agent_revoke 回非 revoked 状态 → 502 且留痕。
+    #[tokio::test]
+    async fn rotate_revoke_status_not_revoked_returns_502_and_audits() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_revoke_status_override("error");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(status, 502, "非 revoked 形状应 502 (body={body})");
+        assert!(
+            body.get("badge_token").is_none(),
+            "异常形状不得携带徽章 (body={body})"
+        );
+        assert!(
+            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            "非 revoked 形状必须写 agent_badge_rotate_failed"
+        );
+        assert!(
+            fake
+                .shared
+                .audit_reasons
+                .lock()
+                .unwrap()
+                .contains("revoke_status_not_revoked"),
+            "审计必须带 reason=revoke_status_not_revoked"
         );
     }
 }
