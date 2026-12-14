@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 
 use serde::Deserialize;
 
+use agent_core::agent::CollabDeleteOutcome;
 use agent_core::approval::ApprovalResponse;
 use crate::auth::authenticate;
 use crate::config::org_company;
@@ -190,9 +191,11 @@ pub(crate) fn peer_in_company(namespace: &str) -> bool {
 
 /// 上游错误归一化特征词（匹配不区分大小写）。来源是 mcp_client.rs 里
 /// 各错误模板的真实输出与底层类型的 Display，非凭印象拟定。
-/// 超时：`reqwest::error::TimedOut` 的 Display "operation timed out"、
-/// `format!("HTTP {}", status)` 的原因短语 "Request Timeout"/"Gateway Timeout"、
-/// 以及 stdio 路径的 "MCP stdio 通信超时" 一类文案。
+/// 超时：`format!("HTTP {}", status)` 的原因短语 "Request Timeout"/
+/// "Gateway Timeout"，以及 stdio 路径的 "MCP stdio 通信超时" 一类文案。
+/// 申报：reqwest 的 Display 不写 source 链，HTTP 传输层超时的输出与拒连同为
+/// "error sending request"，本模板下落 upstream_unavailable（与同文件测试
+/// 注释一致），故不列 TimedOut 的 Display。
 const SANITIZE_TIMEOUT_WORDS: &[&str] = &["timed out", "timeout", "超时"];
 
 /// 连接/不可用：reqwest Display 的 "error sending request"、原因短语
@@ -223,6 +226,11 @@ const SANITIZE_REJECT_WORDS: &[&str] = &[
     "拒绝",
 ];
 
+/// 主收件箱无此消息、但别名侧确认不了时的固定重试文案。
+/// agent 层 collab_delete_message、handler 的 Err 臂与 delete_response
+/// 第四分支共用同一字符串，保证对外 502 + code retry 的形状唯一。
+const DELETE_RETRY_MSG: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
+
 /// 把上游错误原文归一为 (类别码, 对外文案)。按序判定、先中先得：
 /// 1. 本地固定重试文案原样透传（retry）
 /// 2. 超时特征 → upstream_timeout
@@ -232,9 +240,8 @@ const SANITIZE_REJECT_WORDS: &[&str] = &[
 ///
 /// 返回值只含固定类别码与固定文案，绝不携带原始错误片段；原文只应进日志。
 pub(crate) fn sanitize_upstream_error(raw: &str) -> (&'static str, &'static str) {
-    const RETRY: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
-    if raw == RETRY {
-        return ("retry", RETRY);
+    if raw == DELETE_RETRY_MSG {
+        return ("retry", DELETE_RETRY_MSG);
     }
     let lower = raw.to_ascii_lowercase();
     if SANITIZE_TIMEOUT_WORDS.iter().any(|w| lower.contains(w)) {
@@ -248,16 +255,33 @@ pub(crate) fn sanitize_upstream_error(raw: &str) -> (&'static str, &'static str)
     }
 }
 
+/// 首次失败后最多再试次数；`retry_after_ms` 为相邻两次尝试的最小间隔。
+/// 语义：收到 `retryable: true` 的响应后，客户端最多再试 2 次，且两次
+/// 尝试间隔不少于 1000ms；仍失败就提示用户稍后再试，不得无限重试。
+const COLLAB_RETRY_LIMIT: u64 = 2;
+const COLLAB_RETRY_AFTER_MS: u64 = 1000;
+
 /// 上游失败的统一 502 响应：先打一条 target=collab 的 warn，字段 `err = ?raw`
 /// 保留原文供诊断；回给调用方的只有归一化文案与类别码。
+/// 重试契约：瞬态类别（retry / 超时 / 不可用）带 `retryable: true` 与
+/// `retry_limit`/`retry_after_ms`；被拒与兜底类别为 `retryable: false`，
+/// 客户端不得自动重试，避免确定性失败被打成循环。
 fn upstream_error_response(raw: &str) -> axum::response::Response {
     tracing::warn!(target: "collab", err = ?raw, "上游调用失败，返回归一化 502");
     let (code, text) = sanitize_upstream_error(raw);
-    (
-        axum::http::StatusCode::BAD_GATEWAY,
-        axum::Json(serde_json::json!({"error": text, "code": code})),
-    )
-        .into_response()
+    let retryable = matches!(code, "retry" | "upstream_timeout" | "upstream_unavailable");
+    let body = if retryable {
+        serde_json::json!({
+            "error": text,
+            "code": code,
+            "retryable": true,
+            "retry_limit": COLLAB_RETRY_LIMIT,
+            "retry_after_ms": COLLAB_RETRY_AFTER_MS,
+        })
+    } else {
+        serde_json::json!({"error": text, "code": code, "retryable": false})
+    };
+    (axum::http::StatusCode::BAD_GATEWAY, axum::Json(body)).into_response()
 }
 
 /// 解析调用者访问 Memoria 所用的 key：优先取 authenticate 校验后写入 auth_cache 的 badge，
@@ -318,11 +342,7 @@ pub(crate) async fn handle_collab_inbox(
             match agent.collab_inbox_merged(&agent_id, &agent_key, limit).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response(&e);
                 }
             }
         } else {
@@ -675,11 +695,7 @@ pub(crate) async fn handle_collab_send(
             match agent.collab_send_raw(&to, &envelope).await {
                 Ok(s) => serde_json::json!({"sent": 1, "targets": [to], "detail": s}),
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response(&e);
                 }
             }
         } else {
@@ -714,18 +730,24 @@ pub(crate) async fn handle_collab_send(
                             );
                             match agent.collab_send_raw(t, &envelope).await {
                                 Ok(_) => count += 1,
-                                Err(e) => failed.push(serde_json::json!({"to": t, "error": e})),
+                                Err(e) => {
+                                    // P2-1：200 响应体里的失败明细不得携带原始错误
+                                    // （内部地址 / 上游原文 / DB 文本）；归一化后只留
+                                    // 固定类别码与固定文案，原文仅进日志。
+                                    let (code, text) = sanitize_upstream_error(&e);
+                                    tracing::warn!(target: "collab", err = ?e,
+                                        "collab fan-out 单目标投递失败，计入 failed");
+                                    failed.push(
+                                        serde_json::json!({"to": t, "code": code, "error": text}),
+                                    );
+                                }
                             }
                         }
                         serde_json::json!({"sent": count, "targets": targets, "failed": failed})
                     }
                 }
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response(&e);
                 }
             }
         }
@@ -849,11 +871,7 @@ pub(crate) async fn handle_collab_approval(
                 }
             }
             Err(e) => {
-                return (
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    upstream_error_response(&e),
-                )
-                    .into_response();
+                return upstream_error_response(&e);
             }
         }
     } else {
@@ -944,11 +962,7 @@ pub(crate) async fn handle_collab_approval(
             }))
             .into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Err(e) => upstream_error_response(&e),
     }
 }
 
@@ -1023,11 +1037,7 @@ pub(crate) async fn handle_collab_peers(
                 .collect();
             axum::Json(serde_json::json!({ "agents": filtered })).into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Err(e) => upstream_error_response(&e),
     }
 }
 
@@ -1063,11 +1073,7 @@ pub(crate) async fn handle_collab_profile(
     let peers = match agent.collab_list_peers().await {
         Ok(p) => p,
         Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_GATEWAY,
-                upstream_error_response(&e),
-            )
-                .into_response()
+            return upstream_error_response(&e)
         }
     };
     let visible: Vec<&serde_json::Value> = peers
@@ -1194,26 +1200,41 @@ pub(crate) async fn handle_collab_delete(
     };
     drop(agent_guard);
     match res {
-        Ok(outcome) if outcome.deleted > 0 && outcome.alias_failed => {
-            axum::Json(
-                serde_json::json!({"status": "ok", "deleted": outcome.deleted, "partial": true}),
-            )
-            .into_response()
-        }
-        Ok(outcome) if outcome.deleted > 0 => {
-            axum::Json(serde_json::json!({"status": "ok", "deleted": outcome.deleted})).into_response()
-        }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({"error": "消息不存在或不属于当前账号"})),
-        )
-            .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Ok(outcome) => delete_response(outcome),
+        Err(e) => upstream_error_response(&e),
     }
+}
+
+/// 删除结果 → HTTP 响应（纯函数，四个分支各有一条行为单测）。
+///
+/// 第四分支（主收件箱无此消息 + 别名侧确认不了）今天到不了 handler：
+/// agent 层 collab_delete_message 会先把它转成 Err（total==0 且
+/// alias_failed 的早返回）。此处仍显式表达同一状态，处置与 agent 层对
+/// 同一状态的处理一致——502 + code retry——不静默落到 404 终态。
+fn delete_response(outcome: CollabDeleteOutcome) -> axum::response::Response {
+    let CollabDeleteOutcome { deleted, alias_failed } = outcome;
+    if deleted > 0 && alias_failed {
+        // 分支 2：删到部分，但别名侧有失败 → 200 + partial（副本可能留着）
+        return axum::Json(
+            serde_json::json!({"status": "ok", "deleted": deleted, "partial": true}),
+        )
+        .into_response();
+    }
+    if deleted > 0 {
+        // 分支 1：全部成功 → 200
+        return axum::Json(serde_json::json!({"status": "ok", "deleted": deleted})).into_response();
+    }
+    if alias_failed {
+        // 分支 4：deleted==0 且别名侧确认不了 → 复用与 agent 层 Err 臂相同的
+        // helper，保证 502 + code retry + 重试契约字段完全一致
+        return upstream_error_response(DELETE_RETRY_MSG);
+    }
+    // 分支 3：确认不存在 → 404 终态
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"error": "消息不存在或不属于当前账号"})),
+    )
+        .into_response()
 }
 
 
@@ -1411,13 +1432,15 @@ pub(crate) mod collab_policy_tests {
     }
 
 
-    /// 单元二回归锁（2026-12-14，十四条裁定第 10 条：做）：主收件箱删除成功、
-    /// 别名副本删除失败时，响应体必须带 `partial` 标记——否则调用方看不出还有
-    /// 副本可能留着，下轮轮询该消息会「复活」且无从知道。
+    /// 单元二回归锁（2026-12-14，十四条裁定第 10 条；第九轮 P2-2/P3-3）：
+    /// 删除结果 → HTTP 的映射必须是纯函数 delete_response，且 partial 分支
+    /// 的条件必须显式依赖 alias_failed 并写全条件——否则「全部成功却标
+    /// partial」或「真 partial 却不标」都无人能发现。四个分支另各有一条
+    /// 行为单测（delete_response_*）锁定完整状态码与响应体。
     #[test]
     fn collab_delete_partial_marker_requires_alias_failed() {
         const SOURCE: &str = include_str!("collab.rs");
-        const START_ANCHOR: &str = "pub(crate) async fn handle_collab_delete(";
+        const START_ANCHOR: &str = "fn delete_response(";
         const END_ANCHOR: &str = "#[cfg(test)]";
         // 2 处：函数定义 + 本测试的锚点常量字面量（与同模块既有源锚定用例同口径）
         assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
@@ -1427,37 +1450,238 @@ pub(crate) mod collab_policy_tests {
             .split(START_ANCHOR)
             .nth(1)
             .and_then(|s| s.split(END_ANCHOR).next())
-            .expect("delete handler body")
+            .expect("delete_response body")
             .replace("\r\n", "\n");
         assert!(!body.is_empty());
         // 部分失败分支必须回 partial 标记
         assert!(
             body.contains("\"partial\": true"),
-            "delete handler must emit partial marker when alias delete failed:\n{}",
+            "delete_response must emit partial marker when alias delete failed:\n{}",
             body
         );
-        // 且该分支条件必须依赖 alias_failed（否则任意成功都会标 partial）
+        // 分支条件必须写全（锁死「alias_failed 取反」与「两 Ok 分支顺序对调」
+        // 两种变异；只断言出现 alias_failed 一词锁不住它们）
         assert!(
-            body.contains("alias_failed"),
-            "partial branch must be gated on alias_failed:\n{}",
+            body.contains("deleted > 0 && alias_failed"),
+            "partial branch must be gated on the full condition:\n{}",
             body
         );
     }
 
-    /// 单元三回归锁（2026-12-14，十四条裁定第 6 条：统一）：八处把上游错误
-    /// 原样塞进 502 响应的写法必须全部换成 `upstream_error_response`，否则内部
-    /// 地址、上游原始文案、DB 错误文本会直接回给调用方。`handle_memory_feedback`
-    /// 一处按规格（§3「不动的两处」与 §5「不动 handle_memory_feedback」）保留，
-    /// 故全文恰剩 1 处；变 0 说明 feedback 被误改，变 >1 说明有漏网。
+    /// P2-2/P3-3：delete_response 四分支行为单测。四种 (deleted, alias_failed)
+    /// 组合各一条，断言完整状态码与响应体。第四分支（主收件箱无此消息 +
+    /// 别名侧确认不了）今天由 agent 层先转成 Err，但纯函数必须显式表达，且与
+    /// agent 层对同一状态的处置一致（502 + code retry），不得静默落到 404。
+    #[tokio::test]
+    async fn delete_response_ok_when_deleted_without_alias_failure() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 2,
+            alias_failed: false,
+        }))
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "ok", "deleted": 2}),
+            "全部成功应原样回 200 + deleted，不得多出 partial"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_partial_when_deleted_with_alias_failure() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 2,
+            alias_failed: true,
+        }))
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "ok", "deleted": 2, "partial": true}),
+            "别名侧有失败必须带 partial，否则副本留着也无人知"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_not_found_when_nothing_deleted() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 0,
+            alias_failed: false,
+        }))
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "消息不存在或不属于当前账号"}),
+            "确认不存在才是 404 终态"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_retryable_when_nothing_deleted_and_alias_failed() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 0,
+            alias_failed: true,
+        }))
+        .await;
+        assert_eq!(status, 502, "无法确认别名侧时不得降级成 404 终态");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "主收件箱无此消息，别名副本删除未成功，请重试",
+                "code": "retry",
+                "retryable": true,
+                "retry_limit": 2,
+                "retry_after_ms": 1000,
+            }),
+            "与 agent 层对同一状态返回的 Err 走同一 helper，形状必须一致"
+        );
+    }
+
+
+
+    /// 单元三回归锁（2026-12-14，十四条裁定第 6 条：统一；第九轮 P3-2）：
+    /// 上游错误原文不得塞进 502 响应体，必须全部换成统一 helper，否则内部
+    /// 地址、上游原始文案、DB 错误文本会直接回给调用方。两项计数：
+    /// 1) 裸的 error 原样回显形态，去掉全部空白后恰剩 1 处
+    ///    （handle_memory_feedback，按规格保留；变 0 说明被误改，变 >1 说明
+    ///    有漏网）。逐字匹配会漏掉紧凑写法与「error 后再带一个字段」的
+    ///    等价写法，故先压空白再计数。
+    /// 2) 统一 helper 的调用点恰为 8 处：inbox / send 点对点 / send 群发
+    ///    列表 / approval 定位 / approval 回写 / peers / profile / delete
+    ///    的 Err 臂。fan-out 的逐目标失败改走 sanitize_upstream_error 后
+    ///    不经 helper（它在 200 体内，不是 502），delete_response 第四
+    ///    分支传的是固定文案常量而非变量 e，两者都不计入，故是 8 而非 10。
     #[test]
     fn collab_502_upstream_errors_are_sanitized() {
         const SOURCE: &str = include_str!("collab.rs");
         // concat! 拼接，避免测试自身字面量自匹配（与同模块既有守护用例同口径）
-        const RAW_ECHO: &str = concat!("json!({\"error\": ", "e})");
+        const RAW_ECHO: &str = concat!("json!({\"error\":", "e})");
+        const CALL: &str = concat!("upstream_error_response(", "&e)");
+        // 压掉全部空白后再计数：等价排版（有无空格、error 后是否还有别的
+        // 字段）都应命中；只影响计数，不改动被检源码
+        let compact: String = SOURCE.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(
-            SOURCE.matches(RAW_ECHO).count(),
+            compact.matches(RAW_ECHO).count(),
             1,
             "expected exactly the handle_memory_feedback site to remain"
+        );
+        assert_eq!(
+            compact.matches(CALL).count(),
+            8,
+            "helper call sites must stay at 8 (see doc comment for the list)"
+        );
+    }
+
+    /// 读取 handler 返回体：断言完整状态码与响应体时复用（纯读，无副作用）。
+    async fn response_json(resp: axum::response::Response) -> (u16, serde_json::Value) {
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read response body");
+        let body = serde_json::from_slice(&bytes).expect("response body must be JSON");
+        (status, body)
+    }
+
+    /// P2-3：502 归一化响应体的重试契约。`retryable` 必须显式给出；
+    /// 只有瞬态类别（retry / 超时 / 不可用）附 `retry_limit`（首次失败后
+    /// 最多再试 2 次）与 `retry_after_ms`；非瞬态类别不得带这两个字段，
+    /// 否则客户端会把确定性失败打成重试循环。
+    #[tokio::test]
+    async fn collab_502_body_carries_retry_contract() {
+        for (raw, code, retryable) in [
+            ("主收件箱无此消息，别名副本删除未成功，请重试", "retry", true),
+            ("HTTP 504 Gateway Timeout", "upstream_timeout", true),
+            (
+                "MCP transport error: error sending request for url (http://127.0.0.1:19999/mcp)",
+                "upstream_unavailable",
+                true,
+            ),
+            (
+                "MCP error: {\"code\":-32000,\"message\":\"not authorized\"}",
+                "upstream_rejected",
+                false,
+            ),
+            (
+                "parse result: expected value at line 1 column 1",
+                "upstream_failed",
+                false,
+            ),
+        ] {
+            let resp = upstream_error_response(raw);
+            let (status, body) = response_json(resp).await;
+            assert_eq!(status, 502, "raw={:?}", raw);
+            assert_eq!(body["code"].as_str(), Some(code), "raw={:?} body={}", raw, body);
+            assert_eq!(
+                body["retryable"].as_bool(),
+                Some(retryable),
+                "retryable 字段缺失或取值错误: raw={:?} body={}",
+                raw,
+                body
+            );
+            if retryable {
+                assert_eq!(body["retry_limit"].as_u64(), Some(2), "raw={:?} body={}", raw, body);
+                assert_eq!(
+                    body["retry_after_ms"].as_u64(),
+                    Some(1000),
+                    "raw={:?} body={}",
+                    raw,
+                    body
+                );
+            } else {
+                assert!(
+                    body.get("retry_limit").is_none() && body.get("retry_after_ms").is_none(),
+                    "非瞬态类别不得带重试参数: raw={:?} body={}",
+                    raw,
+                    body
+                );
+            }
+        }
+    }
+
+    /// P2-1：群发 fan-out 的失败明细必须走统一归一。200 响应体里的
+    /// `failed` 项只能含 `to`（目标）与归一化后的 `code`/`error`；原始
+    /// 错误（内部地址 / 上游原文 / DB 文本）只进 target=collab 的 warn，
+    /// 字段用 Debug（`err = ?e`）防换行伪造。
+    #[test]
+    fn collab_fanout_failure_detail_is_sanitized() {
+        const SOURCE: &str = include_str!("collab.rs");
+        // concat! 拼接锚点：避免与既有源锚定用例的字面量重复（否则其
+        // 「恰好 2 处」断言会被本用例的锚点常量顶成 3 而误红）
+        const START_ANCHOR: &str = concat!("pub(crate) async fn handle_collab_", "send(");
+        const END_ANCHOR: &str = concat!("pub(crate) fn peers_ns", "_of(");
+        assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
+        assert_eq!(SOURCE.matches(END_ANCHOR).count(), 2);
+        // 归一 CRLF → LF，后续断言不依赖行尾风格
+        let body: String = SOURCE
+            .split(START_ANCHOR)
+            .nth(1)
+            .and_then(|s| s.split(END_ANCHOR).next())
+            .expect("handle_collab_send body")
+            .replace("\r\n", "\n");
+        assert!(!body.is_empty());
+        // 失败明细走归一化
+        assert!(
+            body.contains("sanitize_upstream_error(&e)"),
+            "fan-out failure detail must be sanitized before it enters the 200 body:\n{}",
+            body
+        );
+        assert!(
+            body.contains("\"error\": text") && body.contains("\"code\": code"),
+            "failed item must be {{to, code, error}} with sanitized text:\n{}",
+            body
+        );
+        // 原始错误不得进响应体
+        assert!(
+            !body.contains("\"error\": e"),
+            "raw upstream error must not be echoed into the 200 body:\n{}",
+            body
+        );
+        // 原文只进日志，且用 Debug 防换行伪造
+        assert!(
+            body.contains("target: \"collab\", err = ?e"),
+            "raw error must be logged once with Debug rendering:\n{}",
+            body
         );
     }
 
