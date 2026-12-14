@@ -1634,6 +1634,10 @@ struct AgentRunContext {
     tool_schemas: HashMap<String, serde_json::Value>,
 }
 
+/// 主收件箱无此消息、别名副本删除未成功时的固定重试文案。
+/// handler 与 agent 层共用同一常量，保证对外 502 + code retry 的形状唯一。
+pub const DELETE_RETRY_MSG: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
+
 // 模块级定义：Rust 不允许 struct 声明在 impl 块内；`collab_delete_message`
 // 是 `impl AgentCore` 的方法，故结构体置于该 impl 起始行之前（上方）。
 /// 删除结果。`deleted` 是主身份与别名副本的合计删除数。
@@ -11695,7 +11699,7 @@ let content = format!(
         // P3-2：主收件箱无此消息但别名侧失败时，返回可重试的业务错误，
         // 不再让 handler 把故障映射成 404「消息不存在」。
         if total == 0 && alias_failed {
-            return Err("主收件箱无此消息，别名副本删除未成功，请重试".to_string());
+            return Err(DELETE_RETRY_MSG.to_string());
         }
         Ok(CollabDeleteOutcome { deleted: total, alias_failed })
     }

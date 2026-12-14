@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 
 use serde::Deserialize;
 
+use agent_core::agent::{CollabDeleteOutcome, DELETE_RETRY_MSG};
 use agent_core::approval::ApprovalResponse;
 use crate::auth::authenticate;
 use crate::config::org_company;
@@ -190,15 +191,17 @@ pub(crate) fn peer_in_company(namespace: &str) -> bool {
 
 /// 上游错误归一化特征词（匹配不区分大小写）。来源是 mcp_client.rs 里
 /// 各错误模板的真实输出与底层类型的 Display，非凭印象拟定。
-/// 超时：`reqwest::error::TimedOut` 的 Display "operation timed out"、
-/// `format!("HTTP {}", status)` 的原因短语 "Request Timeout"/"Gateway Timeout"、
-/// 以及 stdio 路径的 "MCP stdio 通信超时" 一类文案。
+/// 超时：`format!("HTTP {}", status)` 的原因短语 "Request Timeout"/
+/// "Gateway Timeout"，以及 stdio 路径的 "MCP stdio 通信超时" 一类文案。
+/// 申报：reqwest 的 Display 不写 source 链，HTTP 传输层超时的输出与拒连同为
+/// "error sending request"，本模板下落 upstream_unavailable（与同文件测试
+/// 注释一致），故不列 TimedOut 的 Display。
 const SANITIZE_TIMEOUT_WORDS: &[&str] = &["timed out", "timeout", "超时"];
 
 /// 连接/不可用：reqwest Display 的 "error sending request"、原因短语
-/// "Service Unavailable"、以及 io::Error 的拒连/重置文案。注意 reqwest 的
-/// Display 不含源链，HTTP 传输层的超时与拒连同为 "error sending request"，
-/// 无法再细分，统一归入 unavailable；显式超时由 timeout 词与 408/504 承载。
+/// "Service Unavailable"、以及 io::Error 的拒连/重置文案。HTTP 传输层超时
+/// 的输出同为 "error sending request"（reqwest 的 Display 不写 source 链，
+/// 见上方说明），因此传输层超时也落这一类；显式超时由 408/504 与超时词承载。
 const SANITIZE_CONNECT_WORDS: &[&str] = &[
     "error sending request",
     "unavailable",
@@ -232,9 +235,8 @@ const SANITIZE_REJECT_WORDS: &[&str] = &[
 ///
 /// 返回值只含固定类别码与固定文案，绝不携带原始错误片段；原文只应进日志。
 pub(crate) fn sanitize_upstream_error(raw: &str) -> (&'static str, &'static str) {
-    const RETRY: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
-    if raw == RETRY {
-        return ("retry", RETRY);
+    if raw == DELETE_RETRY_MSG {
+        return ("retry", DELETE_RETRY_MSG);
     }
     let lower = raw.to_ascii_lowercase();
     if SANITIZE_TIMEOUT_WORDS.iter().any(|w| lower.contains(w)) {
@@ -248,16 +250,60 @@ pub(crate) fn sanitize_upstream_error(raw: &str) -> (&'static str, &'static str)
     }
 }
 
+/// 首次失败后最多再试次数；`retry_after_ms` 为客户端等待下限（相邻两次
+/// 尝试的最小间隔），与 HTTP `Retry-After` 头语义相同——本响应不带该头。
+/// 依据：collab_fetch_badge 的凭据缓存只缓存成功（TTL 10 分钟），取失败
+/// 不入缓存。所以失败后的重试会重新取一次 badge；若上一次已成功则命中
+/// 缓存、10 分钟内不再打 memoria。缓存语义只影响耗时，不影响重试是否
+/// 有意义。两个数是经验值、没有实测数据。
+/// 语义：收到 `retryable: true` 的响应后，客户端最多再试 2 次，且两次
+/// 尝试间隔不少于 1000ms；仍失败就提示用户稍后再试，不得无限重试。
+const COLLAB_RETRY_LIMIT: u64 = 2;
+const COLLAB_RETRY_AFTER_MS: u64 = 1000;
+
 /// 上游失败的统一 502 响应：先打一条 target=collab 的 warn，字段 `err = ?raw`
 /// 保留原文供诊断；回给调用方的只有归一化文案与类别码。
+///
+/// 按入口划分重试安全性，而非按单次上游调用划分：
+/// - 幂等入口（inbox / peers / profile / delete）：重试安全，走本函数。
+/// - 非幂等入口（send / approval）：重试不安全（send 重试会发新 msg_id 的消息、
+///   approval 重试会重复回写审批），走 `upstream_error_response_no_retry`。
+/// 客户端只需看入口即可判断是否可重试，无需理解内部调用链。
 fn upstream_error_response(raw: &str) -> axum::response::Response {
+    upstream_error_response_with(raw, true)
+}
+
+/// 非幂等入口的重试契约变体：`allow_retry=false` 使 `retryable` 恒为 false，
+/// 响应体固定为 `{error, code, retryable:false}` 三字段——含 retryable（显式
+/// 告知客户端不可自动重试），不含 retry_limit 与 retry_after_ms。适用于
+/// send / approval。
+fn upstream_error_response_no_retry(raw: &str) -> axum::response::Response {
+    upstream_error_response_with(raw, false)
+}
+
+/// 响应体构造的唯一实现。`retryable` 字段为 `allow_retry && 瞬态类别`，
+/// 非重试分支的体只有 error、code、retryable:false 三个字段。
+/// warn 日志照旧打，原文仅进日志。
+fn upstream_error_response_with(
+    raw: &str,
+    allow_retry: bool,
+) -> axum::response::Response {
     tracing::warn!(target: "collab", err = ?raw, "上游调用失败，返回归一化 502");
     let (code, text) = sanitize_upstream_error(raw);
-    (
-        axum::http::StatusCode::BAD_GATEWAY,
-        axum::Json(serde_json::json!({"error": text, "code": code})),
-    )
-        .into_response()
+    let retryable = allow_retry
+        && matches!(code, "retry" | "upstream_timeout" | "upstream_unavailable");
+    let body = if retryable {
+        serde_json::json!({
+            "error": text,
+            "code": code,
+            "retryable": true,
+            "retry_limit": COLLAB_RETRY_LIMIT,
+            "retry_after_ms": COLLAB_RETRY_AFTER_MS,
+        })
+    } else {
+        serde_json::json!({"error": text, "code": code, "retryable": false})
+    };
+    (axum::http::StatusCode::BAD_GATEWAY, axum::Json(body)).into_response()
 }
 
 /// 解析调用者访问 Memoria 所用的 key：优先取 authenticate 校验后写入 auth_cache 的 badge，
@@ -318,11 +364,7 @@ pub(crate) async fn handle_collab_inbox(
             match agent.collab_inbox_merged(&agent_id, &agent_key, limit).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response(&e);
                 }
             }
         } else {
@@ -675,11 +717,7 @@ pub(crate) async fn handle_collab_send(
             match agent.collab_send_raw(&to, &envelope).await {
                 Ok(s) => serde_json::json!({"sent": 1, "targets": [to], "detail": s}),
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response_no_retry(&e);
                 }
             }
         } else {
@@ -714,18 +752,24 @@ pub(crate) async fn handle_collab_send(
                             );
                             match agent.collab_send_raw(t, &envelope).await {
                                 Ok(_) => count += 1,
-                                Err(e) => failed.push(serde_json::json!({"to": t, "error": e})),
+                                Err(e) => {
+                                    // P2-1：200 响应体里的失败明细不得携带原始错误
+                                    // （内部地址 / 上游原文 / DB 文本）；归一化后只留
+                                    // 固定类别码与固定文案，原文仅进日志。
+                                    let (code, text) = sanitize_upstream_error(&e);
+                                    tracing::warn!(target: "collab", err = ?e,
+                                        "collab fan-out 单目标投递失败，计入 failed");
+                                    failed.push(
+                                        serde_json::json!({"to": t, "code": code, "error": text}),
+                                    );
+                                }
                             }
                         }
                         serde_json::json!({"sent": count, "targets": targets, "failed": failed})
                     }
                 }
                 Err(e) => {
-                    return (
-                        axum::http::StatusCode::BAD_GATEWAY,
-                        upstream_error_response(&e),
-                    )
-                        .into_response();
+                    return upstream_error_response_no_retry(&e);
                 }
             }
         }
@@ -849,11 +893,7 @@ pub(crate) async fn handle_collab_approval(
                 }
             }
             Err(e) => {
-                return (
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    upstream_error_response(&e),
-                )
-                    .into_response();
+                return upstream_error_response_no_retry(&e);
             }
         }
     } else {
@@ -944,11 +984,7 @@ pub(crate) async fn handle_collab_approval(
             }))
             .into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Err(e) => upstream_error_response_no_retry(&e),
     }
 }
 
@@ -1023,11 +1059,7 @@ pub(crate) async fn handle_collab_peers(
                 .collect();
             axum::Json(serde_json::json!({ "agents": filtered })).into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Err(e) => upstream_error_response(&e),
     }
 }
 
@@ -1063,11 +1095,7 @@ pub(crate) async fn handle_collab_profile(
     let peers = match agent.collab_list_peers().await {
         Ok(p) => p,
         Err(e) => {
-            return (
-                axum::http::StatusCode::BAD_GATEWAY,
-                upstream_error_response(&e),
-            )
-                .into_response()
+            return upstream_error_response(&e)
         }
     };
     let visible: Vec<&serde_json::Value> = peers
@@ -1194,26 +1222,41 @@ pub(crate) async fn handle_collab_delete(
     };
     drop(agent_guard);
     match res {
-        Ok(outcome) if outcome.deleted > 0 && outcome.alias_failed => {
-            axum::Json(
-                serde_json::json!({"status": "ok", "deleted": outcome.deleted, "partial": true}),
-            )
-            .into_response()
-        }
-        Ok(outcome) if outcome.deleted > 0 => {
-            axum::Json(serde_json::json!({"status": "ok", "deleted": outcome.deleted})).into_response()
-        }
-        Ok(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({"error": "消息不存在或不属于当前账号"})),
-        )
-            .into_response(),
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            upstream_error_response(&e),
-        )
-            .into_response(),
+        Ok(outcome) => delete_response(outcome),
+        Err(e) => upstream_error_response(&e),
     }
+}
+
+/// 删除结果 → HTTP 响应（纯函数，四个分支各有一条行为单测）。
+///
+/// 第四分支（主收件箱无此消息 + 别名侧确认不了）今天到不了 handler：
+/// agent 层 collab_delete_message 会先把它转成 Err（total==0 且
+/// alias_failed 的早返回）。此处仍显式表达同一状态，处置与 agent 层对
+/// 同一状态的处理一致——502 + code retry——不静默落到 404 终态。
+fn delete_response(outcome: CollabDeleteOutcome) -> axum::response::Response {
+    let CollabDeleteOutcome { deleted, alias_failed } = outcome;
+    if deleted > 0 && alias_failed {
+        // 分支 2：删到部分，但别名侧有失败 → 200 + partial（副本可能留着）
+        return axum::Json(
+            serde_json::json!({"status": "ok", "deleted": deleted, "partial": true}),
+        )
+        .into_response();
+    }
+    if deleted > 0 {
+        // 分支 1：全部成功 → 200
+        return axum::Json(serde_json::json!({"status": "ok", "deleted": deleted})).into_response();
+    }
+    if alias_failed {
+        // 分支 4：deleted==0 且别名侧确认不了 → 复用与 agent 层 Err 臂相同的
+        // helper，保证 502 + code retry + 重试契约字段完全一致
+        return upstream_error_response(DELETE_RETRY_MSG);
+    }
+    // 分支 3：确认不存在 → 404 终态
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"error": "消息不存在或不属于当前账号"})),
+    )
+        .into_response()
 }
 
 
@@ -1233,6 +1276,238 @@ pub(crate) mod collab_policy_tests {
             allowed_ns,
             explicit,
         )
+    }
+
+    // ── 守护计数器（纯函数，供源锚定用例复用；本轮 P3-1）──
+
+    /// 被检源码只取第一个 `#[cfg(test)]` 之前的生产部分——测试模块里的
+    /// 样例字符串（锚点常量、合成源码）不得参与计数自匹配。
+    fn production_part(full: &str) -> &str {
+        match full.find("#[cfg(test)]") {
+            Some(i) => &full[..i],
+            None => full,
+        }
+    }
+
+    /// 裸错误回显检测：列出 JSON 字段名（error/detail/message/msg/reason/err）
+    /// 后面直接跟一个标识符的全部 (字段名, 标识符) 对，排序后整体比对。
+    /// 匹配分两段：先找带引号的字段名，再单独跳过空白与 `:`——`"error": e`
+    /// 与 `"error" : e` 因此同判。取值前跳过 `&` / `(` / `*`，`&e`、`(&e)`、
+    /// `*e` 与裸 `e` 同计（`&e` 是 Rust 里最可能的回归写法）。
+    /// 唯一豁免：标识符 `text`——它是 sanitize_upstream_error 归一化后的固定
+    /// 文案变量（helper 两分支与 fan-out 共 3 处），按构造不含原文；把归一化
+    /// 写法计入清单会让每处合法站点都要登记理由，淹没真正的回显。
+    /// 能力边界（按实际写，不夸大）：计数器只辨「字段名后是不是标识符」，
+    /// 不辨标识符里包裹了什么——`e.to_string()` 只数到 `e`、`format!(..)` 只
+    /// 数到 `format`，看不出里面格式化了什么。同理，把原文改名成 `text` 再
+    /// 回显这种 laundering 计数器按名字豁免会漏掉，由行为单测与评审兜底。
+    fn json_field_identifier_pairs(src: &str) -> Vec<(&'static str, String)> {
+        const FIELDS: &[&'static str] = &["error", "detail", "message", "msg", "reason", "err"];
+        let mut out: Vec<(&'static str, String)> = Vec::new();
+        for field in FIELDS {
+            let key = format!("\"{}\"", field);
+            let mut cursor = 0usize;
+            while let Some(pos) = src[cursor..].find(&key) {
+                let abs = cursor + pos;
+                let after_key = src[abs + key.len()..].trim_start();
+                if !after_key.starts_with(':') {
+                    cursor = abs + key.len();
+                    continue;
+                }
+                let mut rest = after_key[1..].trim_start();
+                while matches!(rest.chars().next(), Some('&' | '(' | '*')) {
+                    rest = rest[1..].trim_start();
+                }
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() && ident != "text" {
+                    out.push((*field, ident));
+                }
+                cursor = abs + key.len();
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// helper 调用点检测：列出两个变体的全部调用，记为
+    /// (是否 no_retry, 实参原文)。实参取到匹配右括号、去掉尾随逗号、
+    /// 压掉换行与多余空白（多行排版与 rustfmt 尾逗号都归一到同一形态，
+    /// 变量改名会体现在实参原文里）；函数定义行（前一非空白词是 `fn`）跳过。
+    fn upstream_helper_calls(src: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for (name, no_retry) in [
+            ("upstream_error_response_no_retry(", true),
+            ("upstream_error_response(", false),
+        ] {
+            let mut cursor = 0usize;
+            while let Some(pos) = src[cursor..].find(name) {
+                let abs = cursor + pos;
+                if src[..abs].trim_end().ends_with("fn") {
+                    cursor = abs + name.len();
+                    continue;
+                }
+                let rest = &src[abs + name.len()..];
+                let mut depth = 1i32;
+                let mut arg_end = rest.len();
+                for (i, ch) in rest.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                arg_end = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let arg = rest[..arg_end]
+                    .trim()
+                    .trim_end_matches(',')
+                    .trim()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push((no_retry, arg));
+                cursor = abs + name.len() + arg_end;
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// 按函数签名切区段：起点 start、终点 end（仿同文件既有做法，不写死行号）。
+    fn fn_region(src: &str, start: &str, end: &str) -> String {
+        src.split(start)
+            .nth(1)
+            .and_then(|s| s.split(end).next())
+            .unwrap_or("")
+            .replace("\r\n", "\n")
+    }
+
+    /// 自证计数器有判别力（本轮 P3-1/P3-6）：用人工构造的小源码证明
+    /// json_field_identifier_pairs 与 upstream_helper_calls 能数到该数的、
+    /// 不数不该数的。若哪天计数器本身退化，本用例先红。
+    #[test]
+    fn source_counters_have_discriminating_power() {
+        let synthetic = [
+            // 1) 字段后面还有别的字段：error: e 后跟 code → 数到 ("error","e")
+            "let a = json!({\"error\": e, \"code\": code});",
+            // 2) 其它字段名：detail: d → 数到 ("detail","d")
+            "let b = json!({\"detail\": d});",
+            // 3) e.to_string()：只数到 e（看不出包裹），按实际能力登记
+            "let c = json!({\"error\": e.to_string()});",
+            // 4) format!：只数到 format（看不出格式化了什么）
+            "let d = json!({\"msg\": format!(\"x {}\", y)});",
+            // 5) 干净写法不数：字符串字面量 / 归一化后的 text
+            "let e = json!({\"error\": \"固定文案\"});",
+            "let f = json!({\"error\": text, \"code\": code});",
+            // 6) 参数后带尾逗号的多行调用：no_retry(&e,) → 归一到 (true,\"&e\")
+            "fn upstream_error_response(raw: &str) {}",
+            "fn upstream_error_response_no_retry(raw: &str) {}",
+            "return upstream_error_response_no_retry(",
+            "    &e,",
+            ");",
+            // 7) 幂等变体单行调用 → (false,\"&e\")
+            "return upstream_error_response(&e);",
+        ]
+        .join("\n");
+        // 回显清单：人工源码 4 对（("detail","d") / ("error","e")×2 /
+        // ("msg","format")），干净写法 0 对。
+        let echoes = json_field_identifier_pairs(&synthetic);
+        let mut echo_str: Vec<(&str, &str)> =
+            echoes.iter().map(|(f, i)| (*f, i.as_str())).collect();
+        echo_str.sort();
+        // 逐项 contains 已被下面的精确清单整体比对完全覆盖，删去以免读者误以为
+        // 它们各自独立提供判别力。
+        // 干净写法与「多行裸 e 不误计」合起来用精确清单钉住（有判别力）：
+        // 合成源码只声明 4 对，清单必须逐元素相等。字符串字面量若被误计会多出
+        // 第 5 对；多行调用里那个单独的 `&e` 行若被误计也会多出第 5 对。
+        // 旧写法 `!any(|i| i == "\"固定文案\"")` 恒真（ident 只可能由字母数字
+        // 下划线组成），等于没断言，故改为整体比对。
+        assert_eq!(
+            echo_str,
+            vec![
+                ("detail", "d"),
+                ("error", "e"),
+                ("error", "e"),
+                ("msg", "format"),
+            ],
+            "合成源码的清单必须恰好是这 4 对（字面量与多行裸 e 都不得多计），实得 {:?}",
+            echo_str
+        );
+        assert!(
+            !echo_str.contains(&("error", "text")),
+            "归一化 text 不得计入（豁免），实得 {:?}",
+            echo_str
+        );
+        // 多行调用里那一行单独的 `&e` 没有字段名，单跑必须是空清单——直接证明
+        // 「多行裸 e 不误计」，不依赖上面整体比对的口径。
+        assert!(
+            json_field_identifier_pairs("    &e,").is_empty(),
+            "没有 JSON 字段名的裸 &e 不得被计数"
+        );
+
+        // helper 调用：定义行跳过；幂等 1 处 &e、no_retry 1 处 &e（尾逗号归一）
+        let calls = upstream_helper_calls(&synthetic);
+        assert_eq!(
+            calls,
+            vec![
+                (false, "&e".to_string()),
+                (true, "&e".to_string()),
+            ],
+            "helper 计数必须跳过定义、归一多行尾逗号，实得 {:?}",
+            calls
+        );
+    }
+
+    /// 自证计数器认得出三种等价回显写法（本轮 P2-1）：`&e` 引用取值（Rust 里
+    /// 最可能的回归写法）、冒号前带空白、字段名 `err`。三种都必须进清单；
+    /// 干净写法（字符串字面量、归一化后的 text）仍不进。
+    #[test]
+    fn source_counters_catch_reference_and_spaced_echo() {
+        let synthetic = [
+            // 1) 引用取值：`json!({"error": &e})`
+            "let a = json!({\"error\": &e});",
+            // 2) 冒号前带空白：`json!({"error" : e})`
+            "let b = json!({\"error\" : e});",
+            // 3) 字段名 err：`json!({"err": e})`
+            "let c = json!({\"err\": e});",
+            // 4) 引用取值 + 同行其它字段
+            "let d = json!({\"error\": &e, \"code\": code});",
+        ]
+        .join("\n");
+        let pairs = json_field_identifier_pairs(&synthetic);
+        let got: Vec<(&str, &str)> = pairs.iter().map(|(f, i)| (*f, i.as_str())).collect();
+        // 期望：err/e 一处 + error/&e 三处（1、2、4）；`err` 是 `error` 的前缀，
+        // 字典序在前，故 ("err",..) 排第一。
+        assert_eq!(
+            got,
+            vec![
+                ("err", "e"),
+                ("error", "e"),
+                ("error", "e"),
+                ("error", "e"),
+            ],
+            "&e / 冒号前空白 / err 字段三种写法都必须进清单，实得 {:?}",
+            got
+        );
+        // 干净写法仍不进：只含干净写法的独立片段，清单必须全空。
+        let clean_only = [
+            "let a = json!({\"error\": \"固定文案\"});",
+            "let b = json!({\"error\": text, \"code\": code});",
+        ]
+        .join("\n");
+        let clean_pairs = json_field_identifier_pairs(&clean_only);
+        assert!(
+            clean_pairs.is_empty(),
+            "字符串字面量与归一化 text 都不得计入，实得 {:?}",
+            clean_pairs
+        );
     }
 
     #[test]
@@ -1411,13 +1686,16 @@ pub(crate) mod collab_policy_tests {
     }
 
 
-    /// 单元二回归锁（2026-12-14，十四条裁定第 10 条：做）：主收件箱删除成功、
-    /// 别名副本删除失败时，响应体必须带 `partial` 标记——否则调用方看不出还有
-    /// 副本可能留着，下轮轮询该消息会「复活」且无从知道。
+    /// 单元二回归锁（2026-12-14，十四条裁定第 10 条；第九轮 P2-2/P3-3）：
+    /// 删除结果 → HTTP 的映射必须是纯函数 delete_response，且 partial 分支
+    /// 的条件必须显式依赖 alias_failed 并写全条件。源码断言锁得住
+    /// 「alias_failed 取反」这类变异（完整条件串不再出现即红）；分支顺序
+    /// 对调它锁不住，由 delete_response_* 四条行为单测负责（它们断言完整
+    /// 状态码与响应体）。
     #[test]
     fn collab_delete_partial_marker_requires_alias_failed() {
         const SOURCE: &str = include_str!("collab.rs");
-        const START_ANCHOR: &str = "pub(crate) async fn handle_collab_delete(";
+        const START_ANCHOR: &str = "fn delete_response(";
         const END_ANCHOR: &str = "#[cfg(test)]";
         // 2 处：函数定义 + 本测试的锚点常量字面量（与同模块既有源锚定用例同口径）
         assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
@@ -1427,37 +1705,372 @@ pub(crate) mod collab_policy_tests {
             .split(START_ANCHOR)
             .nth(1)
             .and_then(|s| s.split(END_ANCHOR).next())
-            .expect("delete handler body")
+            .expect("delete_response body")
             .replace("\r\n", "\n");
         assert!(!body.is_empty());
         // 部分失败分支必须回 partial 标记
         assert!(
             body.contains("\"partial\": true"),
-            "delete handler must emit partial marker when alias delete failed:\n{}",
+            "delete_response must emit partial marker when alias delete failed:\n{}",
             body
         );
-        // 且该分支条件必须依赖 alias_failed（否则任意成功都会标 partial）
+        // 分支条件必须写全（锁死「alias_failed 取反」：条件串一旦被改动，
+        // 该字面量不再出现即红。「两 Ok 分支顺序对调」由下方四条
+        // delete_response_* 行为单测负责，本断言不覆盖）
         assert!(
-            body.contains("alias_failed"),
-            "partial branch must be gated on alias_failed:\n{}",
+            body.contains("deleted > 0 && alias_failed"),
+            "partial branch must be gated on the full condition:\n{}",
             body
         );
     }
 
-    /// 单元三回归锁（2026-12-14，十四条裁定第 6 条：统一）：八处把上游错误
-    /// 原样塞进 502 响应的写法必须全部换成 `upstream_error_response`，否则内部
-    /// 地址、上游原始文案、DB 错误文本会直接回给调用方。`handle_memory_feedback`
-    /// 一处按规格（§3「不动的两处」与 §5「不动 handle_memory_feedback」）保留，
-    /// 故全文恰剩 1 处；变 0 说明 feedback 被误改，变 >1 说明有漏网。
+    /// P2-2/P3-3：delete_response 四分支行为单测。四种 (deleted, alias_failed)
+    /// 组合各一条，断言完整状态码与响应体。第四分支（主收件箱无此消息 +
+    /// 别名侧确认不了）今天由 agent 层先转成 Err，但纯函数必须显式表达，且与
+    /// agent 层对同一状态的处置一致（502 + code retry），不得静默落到 404。
+    #[tokio::test]
+    async fn delete_response_ok_when_deleted_without_alias_failure() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 2,
+            alias_failed: false,
+        }))
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "ok", "deleted": 2}),
+            "全部成功应原样回 200 + deleted，不得多出 partial"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_partial_when_deleted_with_alias_failure() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 2,
+            alias_failed: true,
+        }))
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            serde_json::json!({"status": "ok", "deleted": 2, "partial": true}),
+            "别名侧有失败必须带 partial，否则副本留着也无人知"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_not_found_when_nothing_deleted() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 0,
+            alias_failed: false,
+        }))
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            serde_json::json!({"error": "消息不存在或不属于当前账号"}),
+            "确认不存在才是 404 终态"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_response_retryable_when_nothing_deleted_and_alias_failed() {
+        let (status, body) = response_json(delete_response(agent_core::agent::CollabDeleteOutcome {
+            deleted: 0,
+            alias_failed: true,
+        }))
+        .await;
+        assert_eq!(status, 502, "无法确认别名侧时不得降级成 404 终态");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "主收件箱无此消息，别名副本删除未成功，请重试",
+                "code": "retry",
+                "retryable": true,
+                "retry_limit": 2,
+                "retry_after_ms": 1000,
+            }),
+            "与 agent 层对同一状态返回的 Err 走同一 helper，形状必须一致"
+        );
+    }
+
+
+
+    /// 单元三回归锁（2026-12-14，十四条裁定第 6 条：统一；第九轮 P3-2）：
+    /// 上游错误原文不得塞进 502 响应体，必须全部换成统一 helper，否则内部
+    /// 地址、上游原始文案、DB 错误文本会直接回给调用方。三项检查：
+    /// 1) 裸错误回显：生产部分（第一个 `#[cfg(test)]` 之前）里「JSON 字段名
+    ///    后直接跟标识符」的全部 (字段名, 标识符) 对，逐对登记后整体比对。
+    ///    登记清单见下方 `EXPECTED_ECHO_PAIRS` 的注释——每一处写明为什么可以
+    ///    留。计数函数只辨「字段名后是不是标识符」，不辨标识符里包裹了什么
+    ///    （`e.to_string()` 数到 `e`、`format!(..)` 数到 `format`），所以
+    ///    逐对登记是判定手段，不是装饰。
+    /// 2) 统一 helper 的调用点：生产部分里两个变体的全部调用，逐条登记为
+    ///    (是否 no_retry, 实参原文)。现状：幂等变体 `&e` 4 处（inbox /
+    ///    peers / profile / delete 的 Err 臂）+ `DELETE_RETRY_MSG` 1 处
+    ///    （delete_response 第四分支固定文案）；no_retry 变体 `&e` 4 处
+    ///    （send 点对点 / send 群发列表 / approval 定位 / approval 回写）。
+    /// 3) 按入口钉住本轮修复：send 与 approval 两个区段内幂等变体对 `&e`
+    ///    的调用必须为 0，no_retry 变体各 2 处。区段用函数签名锚点动态切分，
+    ///    不写死行号。
     #[test]
     fn collab_502_upstream_errors_are_sanitized() {
-        const SOURCE: &str = include_str!("collab.rs");
-        // concat! 拼接，避免测试自身字面量自匹配（与同模块既有守护用例同口径）
-        const RAW_ECHO: &str = concat!("json!({\"error\": ", "e})");
+        let src = production_part(include_str!("collab.rs")).to_string();
+        // (字段名, 标识符) 逐对登记清单（计数器已豁免干净写法：字符串字面量
+        // 与归一化后的 text，见 json_field_identifier_pairs）。每一处的理由：
+        // - ("detail", "s") ×1：send 点对点成功响应的 detail 字段，透传
+        //   collab_send_raw 的成功返回（不是错误）；属既有观察项，本轮不改。
+        // - ("error", "e") ×1：handle_memory_feedback 的 502 Err 臂，按规格
+        //   保留（记忆反馈失败回显是既定行为，非本轮收口范围）。
+        // - ("error", "format") ×3：全部是本地输入校验文案，不是上游错误回显——
+        //   handle_memory_feedback 的 kind 校验、namespace 不可写（本地
+        //   NsError::Display）、handle_collab_send 的 unsupported 信封类型。
+        // - ("error", "msg") ×1：send 的 403 本地可达性策略文案。
+        // - ("reason", "body") ×1：审批回写信封的 reason 字段（调用方提交的
+        //   审批理由，协议字段回显，非错误）。
+        // - ("reason", "p") ×1：inbox 注入 admin 待审批项的 payload reason
+        //   （本地 ApprovalManager 的 description，非错误）。
+        // 计数器收紧后的核对（r11_collab/round2c，2026-12-14）：清单与收紧前
+        // 完全一致，无新增对——生产源码里没有引用形态、冒号前空白、`err` 字段
+        // 这三类裸回显。核对方式是 Python 复刻计数器算法对生产源码跑，不是
+        // 跑 Rust 计数器本身；结论对，但不等于实跑验证。收紧只提升
+        // 「未来新增时能否数到」，不改现状。清单若变多，多出的每处都要逐个
+        // 查清是不是上游错误回显。
+        const EXPECTED_ECHO_PAIRS: &[(&str, &str)] = &[
+            ("detail", "s"),
+            ("error", "e"),
+            ("error", "format"),
+            ("error", "format"),
+            ("error", "format"),
+            ("error", "msg"),
+            ("reason", "body"),
+            ("reason", "p"),
+        ];
+        let pairs: Vec<(&'static str, String)> = json_field_identifier_pairs(&src);
+        let got: Vec<(&str, &str)> = pairs.iter().map(|(f, i)| (*f, i.as_str())).collect();
         assert_eq!(
-            SOURCE.matches(RAW_ECHO).count(),
-            1,
-            "expected exactly the handle_memory_feedback site to remain"
+            got,
+            EXPECTED_ECHO_PAIRS.to_vec(),
+            "裸回显 (字段, 标识符) 对与登记清单不一致，多出的每处都要逐个查清并登记理由"
+        );
+        // helper 调用点逐条登记。
+        let calls = upstream_helper_calls(&src);
+        let mut expected_calls: Vec<(bool, String)> = Vec::new();
+        for _ in 0..4 {
+            expected_calls.push((false, "&e".to_string()));
+        }
+        expected_calls.push((false, "DELETE_RETRY_MSG".to_string()));
+        for _ in 0..4 {
+            expected_calls.push((true, "&e".to_string()));
+        }
+        expected_calls.sort();
+        assert_eq!(
+            calls, expected_calls,
+            "helper 调用点与登记清单不一致（幂等 4×&e + DELETE_RETRY_MSG；no_retry 4×&e）"
+        );
+        // 按入口钉住：send / approval 区段内幂等变体对 &e 必须 0 处，no_retry 各 2 处。
+        let send = fn_region(
+            &src,
+            concat!("pub(crate) async fn handle_collab_", "send("),
+            concat!("pub(crate) fn peers_ns", "_of("),
+        );
+        let approval = fn_region(
+            &src,
+            concat!("pub(crate) async fn handle_collab_", "approval("),
+            concat!("pub(crate) async fn handle_collab_", "peers("),
+        );
+        for (region, label) in [(&send, "handle_collab_send"), (&approval, "handle_collab_approval")] {
+            let rc = upstream_helper_calls(region);
+            assert_eq!(
+                rc.iter().filter(|(nr, arg)| !*nr && arg == "&e").count(),
+                0,
+                "{} 区段内不得残留幂等变体对 &e 的调用（非幂等入口必须 no_retry）",
+                label
+            );
+            assert_eq!(
+                rc.iter().filter(|(nr, arg)| *nr && arg == "&e").count(),
+                2,
+                "{} 区段内 no_retry 变体对 &e 的调用必须是 2 处",
+                label
+            );
+        }
+    }
+
+    /// 读取 handler 返回体：断言完整状态码与响应体时复用（纯读，无副作用）。
+    async fn response_json(resp: axum::response::Response) -> (u16, serde_json::Value) {
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read response body");
+        let body = serde_json::from_slice(&bytes).expect("response body must be JSON");
+        (status, body)
+    }
+
+    /// P2-3：502 归一化响应体的重试契约。`retryable` 必须显式给出；
+    /// 只有瞬态类别（retry / 超时 / 不可用）附 `retry_limit`（首次失败后
+    /// 最多再试 2 次）与 `retry_after_ms`；非瞬态类别不得带这两个字段，
+    /// 否则客户端会把确定性失败打成重试循环。
+    #[tokio::test]
+    async fn collab_502_body_carries_retry_contract() {
+        for (raw, code, retryable) in [
+            ("主收件箱无此消息，别名副本删除未成功，请重试", "retry", true),
+            ("HTTP 504 Gateway Timeout", "upstream_timeout", true),
+            (
+                "MCP transport error: error sending request for url (http://127.0.0.1:19999/mcp)",
+                "upstream_unavailable",
+                true,
+            ),
+            (
+                "MCP error: {\"code\":-32000,\"message\":\"not authorized\"}",
+                "upstream_rejected",
+                false,
+            ),
+            (
+                "parse result: expected value at line 1 column 1",
+                "upstream_failed",
+                false,
+            ),
+        ] {
+            let resp = upstream_error_response(raw);
+            let (status, body) = response_json(resp).await;
+            assert_eq!(status, 502, "raw={:?}", raw);
+            assert_eq!(body["code"].as_str(), Some(code), "raw={:?} body={}", raw, body);
+            assert_eq!(
+                body["retryable"].as_bool(),
+                Some(retryable),
+                "retryable 字段缺失或取值错误: raw={:?} body={}",
+                raw,
+                body
+            );
+            if retryable {
+                assert_eq!(body["retry_limit"].as_u64(), Some(2), "raw={:?} body={}", raw, body);
+                assert_eq!(
+                    body["retry_after_ms"].as_u64(),
+                    Some(1000),
+                    "raw={:?} body={}",
+                    raw,
+                    body
+                );
+            } else {
+                assert!(
+                    body.get("retry_limit").is_none() && body.get("retry_after_ms").is_none(),
+                    "非瞬态类别不得带重试参数: raw={:?} body={}",
+                    raw,
+                    body
+                );
+            }
+        }
+    }
+
+    /// 本轮新增：非幂等入口的 no_retry 变体永不宣告重试。五个类别样本各跑
+    /// 一次，断言 502、`retryable` 为 false、不带 `retry_limit`/`retry_after_ms`、
+    /// 类别码与文案不变；再断言它与幂等变体的响应体逐字段相等（只有 retryable
+    /// 及两个重试参数这「那三个字段的差别」）。retry 类别样本用生产常量
+    /// `agent_core::agent::DELETE_RETRY_MSG`，与 agent 层删侧失败同源。
+    #[tokio::test]
+    async fn collab_502_no_retry_variant_never_advertises_retry() {
+        for raw in [
+            agent_core::agent::DELETE_RETRY_MSG,
+            "HTTP 504 Gateway Timeout",
+            "MCP transport error: error sending request for url (http://127.0.0.1:19999/mcp)",
+            "MCP error: {\"code\":-32000,\"message\":\"not authorized\"}",
+            "parse result: expected value at line 1 column 1",
+        ] {
+            let (status, body) = response_json(upstream_error_response_no_retry(raw)).await;
+            assert_eq!(status, 502, "raw={:?}", raw);
+            assert_eq!(
+                body["retryable"].as_bool(),
+                Some(false),
+                "no_retry 变体必须显式回 retryable:false: raw={:?} body={}",
+                raw,
+                body
+            );
+            assert!(
+                body.get("retry_limit").is_none() && body.get("retry_after_ms").is_none(),
+                "no_retry 变体不得带重试参数: raw={:?} body={}",
+                raw,
+                body
+            );
+            // 类别码与文案不变：与幂等变体同 raw 的 error/code 一致
+            let (_istatus, ibody) = response_json(upstream_error_response(raw)).await;
+            assert_eq!(body["code"], ibody["code"], "类别码不得因变体改变: raw={:?}", raw);
+            assert_eq!(body["error"], ibody["error"], "文案不得因变体改变: raw={:?}", raw);
+            // 两变体的体逐字段比对：幂等变体若宣告重试，差异恰是
+            // retryable/retry_limit/retry_after_ms 三个字段；若它本就不宣告，
+            // 两体必须完全相等。
+            let mut diff: Vec<&str> = Vec::new();
+            for key in ["error", "code", "retryable", "retry_limit", "retry_after_ms"] {
+                if body.get(key) != ibody.get(key) {
+                    diff.push(key);
+                }
+            }
+            let ibody_retryable = ibody["retryable"].as_bool().unwrap_or(false);
+            if ibody_retryable {
+                assert_eq!(
+                    diff,
+                    vec!["retryable", "retry_limit", "retry_after_ms"],
+                    "幂等变体宣告重试时，no_retry 体只应差这三个字段: raw={:?} ibody={}",
+                    raw,
+                    ibody
+                );
+            } else {
+                assert!(
+                    diff.is_empty(),
+                    "幂等变体也未宣告重试时两体应完全相等: raw={:?} diff={:?} ibody={}",
+                    raw,
+                    diff,
+                    ibody
+                );
+            }
+        }
+    }
+
+    /// P2-1：群发 fan-out 的失败明细必须走统一归一。200 响应体里的
+    /// `failed` 项只能含 `to`（目标）与归一化后的 `code`/`error`；原始
+    /// 错误（内部地址 / 上游原文 / DB 文本）只进 target=collab 的 warn，
+    /// 字段用 Debug（`err = ?e`）防换行伪造。
+    #[test]
+    fn collab_fanout_failure_detail_is_sanitized() {
+        const SOURCE: &str = include_str!("collab.rs");
+        // concat! 拼接锚点：避免与既有源锚定用例的字面量重复（否则其
+        // 「恰好 2 处」断言会被本用例的锚点常量顶成 3 而误红）
+        const START_ANCHOR: &str = concat!("pub(crate) async fn handle_collab_", "send(");
+        const END_ANCHOR: &str = concat!("pub(crate) fn peers_ns", "_of(");
+        assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
+        assert_eq!(SOURCE.matches(END_ANCHOR).count(), 2);
+        // 归一 CRLF → LF，后续断言不依赖行尾风格
+        let body: String = SOURCE
+            .split(START_ANCHOR)
+            .nth(1)
+            .and_then(|s| s.split(END_ANCHOR).next())
+            .expect("handle_collab_send body")
+            .replace("\r\n", "\n");
+        assert!(!body.is_empty());
+        // 失败明细走归一化
+        assert!(
+            body.contains("sanitize_upstream_error(&e)"),
+            "fan-out failure detail must be sanitized before it enters the 200 body:\n{}",
+            body
+        );
+        assert!(
+            body.contains("\"error\": text") && body.contains("\"code\": code"),
+            "failed item must be {{to, code, error}} with sanitized text:\n{}",
+            body
+        );
+        // 原始错误不得进响应体：用裸回显计数器（替代逐字匹配，紧凑写法与
+        // 「error 后再带别的字段」同样能数到）。计数器已豁免干净写法 text，
+        // 所以这里只需断言区段内没有任何 error 字段直接跟变量 e。
+        let echo_in_send = json_field_identifier_pairs(&body);
+        assert!(
+            !echo_in_send.iter().any(|(f, i)| *f == "error" && i == "e"),
+            "handle_collab_send 区段内不得直接回显 error 原文（e）: {:?}",
+            echo_in_send
+        );
+        // 原文只进日志，且用 Debug 防换行伪造
+        assert!(
+            body.contains("target: \"collab\", err = ?e"),
+            "raw error must be logged once with Debug rendering:\n{}",
+            body
         );
     }
 
@@ -1608,5 +2221,48 @@ pub(crate) mod collab_policy_tests {
         let (code, text) = sanitize_upstream_error(MSG);
         assert_eq!(code, "retry");
         assert_eq!(text, MSG);
+    }
+
+    /// 本轮新增（组合用例）：agent 侧删除重试错误 → retry 类别的完整映射链。
+    /// 三步：
+    /// 1) 用不引用常量的独立字面量钉住文案——常量若被改动，这里与
+    ///    delete_response_retryable_*（同样持独立字面量）都会红；
+    /// 2) 断言常量与该字面量相等、sanitize_upstream_error(字面量) 得
+    ///    ("retry", 字面量)——文案与类别码的绑定不依赖常量；
+    /// 3) 用 include_str! 读 agent.rs 生产源码，断言 `return Err(DELETE_RETRY_MSG
+    ///    .to_string());` 恰 1 处、旧的裸字面量 return 0 处——agent 层的删侧
+    ///    失败确实经常量回传，不会再出现「同一文案两处独立维护」。
+    ///    能力边界：这两条是逐字串匹配，只锁「用常量构造 return」这一种写法。
+    ///    换成措辞不同的裸字面量、或把它包进别的表达式，本断言不覆盖；反过来
+    ///    rustfmt 把 `return Err(DELETE_RETRY_MSG.to_string());` 拆行会误红。
+    ///    属 fail-closed（误红不误绿），但不要理解成「所有裸字面量写法都被锁死」。
+    ///    文案本身的值由上面的常量等值断言锁定，两者互补。
+    /// 与既有独立字面量用例（delete_response_retryable_when_nothing_deleted_and_
+    /// alias_failed 等）互不替换：那些锁的是 handler 侧映射，本条锁的是
+    /// agent→handler 的常量链。
+    #[test]
+    fn collab_agent_delete_retry_error_maps_to_retry_category() {
+        const INDEPENDENT_MSG: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
+        assert_eq!(
+            agent_core::agent::DELETE_RETRY_MSG,
+            INDEPENDENT_MSG,
+            "agent 侧常量与独立字面量不一致：文案被改动而守护未同步"
+        );
+        let (code, text) = sanitize_upstream_error(INDEPENDENT_MSG);
+        assert_eq!(code, "retry", "固定文案必须归 retry 类别");
+        assert_eq!(text, INDEPENDENT_MSG, "retry 类别必须原样透传文案");
+        let agent_src = include_str!("../agent.rs");
+        assert_eq!(
+            agent_src.matches("return Err(DELETE_RETRY_MSG.to_string());").count(),
+            1,
+            "agent.rs 删侧失败必须经 DELETE_RETRY_MSG 常量返回，且恰好 1 处"
+        );
+        assert_eq!(
+            agent_src
+                .matches("return Err(\"主收件箱无此消息，别名副本删除未成功，请重试\".to_string());")
+                .count(),
+            0,
+            "agent.rs 不得残留旧的裸字面量 return（否则文案两处独立维护）"
+        );
     }
 }
