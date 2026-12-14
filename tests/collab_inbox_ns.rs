@@ -2954,10 +2954,21 @@ async fn delete_log_escapes_control_chars_in_msg_id() {
     );
 }
 
-/// 单元一守护（2026-12-14，十四条裁定第 14 条）：collab 路径 warn 的外部输入
-/// 字段必须用 Debug（?），不得用 Display（%）——消息 id / 别名 id 里的换行与
-/// 控制字符会伪造日志行。锚定 src/agent.rs 全文：四个片段经开工核查仅出现在
-/// collab_ 函数体内（9574-11680 区段），文件内无其他合法用处。
+/// 单元一守护（2026-12-14，十四条裁定第 14 条；第九轮 P3-6）：collab 路径
+/// warn 的外部输入字段必须用 Debug（?），不得用 Display（%）——消息 id /
+/// 别名 id / agent id 里的换行与控制字符会伪造日志行。
+/// 全文片段（开工核查仅出现在 collab_ 函数体内，文件内无其他合法用处）：
+///   aid = % / id = %msg_id / caller = %caller_agent_id / skipped_ids = %
+///   msg = %（第九轮补）
+///   agent_id = %caller_agent_id（第九轮补；裸前缀 agent_id = % 在
+///   agent.rs 的 #[tracing::instrument]（run_idle_tick，config identity，
+///   非外部输入）里有 1 处合法用法，按字面做全文计数会永久红，故用三处
+///   注入点的精确回退串锁死）
+/// 区段片段：
+///   err = %e —— 函数外（fastpath / orchestration.summary 等）确有多处
+///   合法用法，故只对 collab_ 函数体区段计数 0。区段由 collab_fn_region
+///   按函数定义行锚点动态切分，不写死行号；中间夹着的 summarize/reflect
+///   等非 collab 函数自动排除。
 #[test]
 fn collab_log_fields_do_not_use_display_for_external_input() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2965,11 +2976,14 @@ fn collab_log_fields_do_not_use_display_for_external_input() {
         .join("agent.rs");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read src/agent.rs: {}", e));
+    // 全文计数
     for frag in [
         "aid = %",
         "id = %msg_id",
         "caller = %caller_agent_id",
         "skipped_ids = %",
+        "msg = %",
+        "agent_id = %caller_agent_id",
     ] {
         let n = text.matches(frag).count();
         assert_eq!(
@@ -2978,6 +2992,55 @@ fn collab_log_fields_do_not_use_display_for_external_input() {
             frag, n
         );
     }
+    // 区段计数：err = %e 仅允许出现在 collab_ 函数体之外
+    let region = collab_fn_region(&text);
+    let n = region.matches("err = %e").count();
+    assert_eq!(
+        n, 0,
+        "collab_ 函数体内仍有 Display 渲染的 err 字段（外部输入）:\n{}",
+        region
+    );
+}
+
+/// 取 src/agent.rs 中所有 collab_ 函数体拼接。按函数定义行切分：起点是
+/// collab_ 函数签名行，终点是下一个 impl 级函数定义行（恰好 4 空格缩进）；
+/// 中间夹着的 summarize/reflect/execute_tool_calls 等非 collab 函数被排除，
+/// 它们有合法的 err = %e。锚点是函数签名前缀，不写死行号。
+fn collab_fn_region(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let is_collab = t.starts_with("fn collab_")
+            || t.starts_with("async fn collab_")
+            || t.starts_with("pub fn collab_")
+            || t.starts_with("pub async fn collab_")
+            || t.starts_with("pub(crate) fn collab_")
+            || t.starts_with("pub(crate) async fn collab_");
+        if !is_collab {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        for l in lines.iter().skip(i + 1) {
+            // impl 级函数定义：恰好 4 空格缩进，且 trim 后以 fn 开头
+            let t2 = l.trim_start();
+            let is_fn = l.starts_with("    ")
+                && !l.starts_with("     ")
+                && (t2.starts_with("fn ")
+                    || t2.starts_with("pub fn ")
+                    || t2.starts_with("pub(crate) fn ")
+                    || t2.starts_with("async fn ")
+                    || t2.starts_with("pub async fn ")
+                    || t2.starts_with("pub(crate) async fn "));
+            if is_fn {
+                break;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// 单元二（2026-12-14，十四条裁定第 10 条）：主收件箱删除成功、别名 1 副本
