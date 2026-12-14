@@ -1,18 +1,22 @@
 # 协作收件箱错误与重试契约
 
 - **状态**：已实施（2026-12-14，第九轮审查 P2-1 / P2-2 / P2-3 落地）
-- **范围**：`POST /api/collab/*` 的 502 归一化响应、fan-out 失败明细、删除接口
-- **实现**：`src/handlers/collab.rs`（`sanitize_upstream_error` / `upstream_error_response` / `delete_response`）
+- **范围**：`/api/collab/*`（GET 的 inbox / peers / profile 与 POST 的 send / approval / delete）的 502 归一化响应、fan-out 失败明细、删除接口
+- **实现**：`src/handlers/collab.rs`（`sanitize_upstream_error` / `upstream_error_response` / `upstream_error_response_no_retry` / `upstream_error_response_with` / `delete_response`）
 
 ## 1. 类别码对照
 
 | code | HTTP | retryable | 客户端动作 |
 | --- | --- | --- | --- |
-| `retry` | 502 | 是 | 按第 2 节规则重试；仍失败提示用户稍后再试 |
-| `upstream_timeout` | 502 | 是 | 同上 |
-| `upstream_unavailable` | 502 | 是 | 同上 |
+| `retry` | 502 | 是（幂等入口；send/approval 恒 false，见下表） | 按第 2 节规则重试；仍失败提示用户稍后再试 |
+| `upstream_timeout` | 502 | 是（幂等入口；send/approval 恒 false，见下表） | 同上 |
+| `upstream_unavailable` | 502 | 是（幂等入口；send/approval 恒 false，见下表） | 同上 |
 | `upstream_rejected` | 502 | 否 | 直接提示用户；鉴权/授权类失败，重试不会改变结果 |
 | `upstream_failed` | 502 | 否 | 直接提示用户；兜底类别，未证明瞬态，不自动重试 |
+
+上表的 `retryable` 是「该类别在幂等入口上的取值」。非幂等入口
+（`send` / `approval`）对任何类别都回 `retryable: false`，逐入口结论见
+「按入口的重试安全性」一节。
 
 统一 helper 固定回 502，类别由 `sanitize_upstream_error` 的特征词序判定，本轮不改分类。
 归一化响应体（`retry_limit` / `retry_after_ms` 仅在 `retryable` 为真时出现）：
@@ -30,6 +34,17 @@ fan-out（`scope=org/dept/proj`）在 200 响应体的 `failed` 项为
 2. 最多重试 `retry_limit` 次（= 2），即首次失败之后最多再试 2 次。
 3. 相邻两次尝试间隔不少于 `retry_after_ms`（= 1000ms）。
 4. 用尽次数仍失败：提示用户稍后再试并停止。禁止无限重试。
+
+## 按入口的重试安全性
+
+| 入口 | retryable | 说明 |
+| --- | --- | --- |
+| `POST /api/collab/send` | 永远 false | 非幂等：重试会发新 msg_id 的消息，收件人看到两条。超时或不可用时结果未知，客户端提示用户先核实、不得自动重发 |
+| `POST /api/collab/approval` | 永远 false | 非幂等：重试会重复回写审批或拿 404 假终态。超时或不可用时结果未知，提示用户先核实 |
+| `GET /api/collab/inbox` | 瞬态类可 true | 幂等：安全重试 |
+| `GET /api/collab/peers` | 瞬态类可 true | 幂等：安全重试 |
+| `GET /api/collab/profile` | 瞬态类可 true | 幂等：安全重试 |
+| `POST /api/collab/delete` | 瞬态类可 true | 幂等：重试后收到 404 应视为已删除 |
 
 ## 3. 删除接口四种结果
 
