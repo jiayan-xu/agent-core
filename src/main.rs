@@ -36,6 +36,8 @@ mod handlers;
 mod routes;
 mod state;
 mod windows_service; // P2 阶段3：SCM 托管（install/uninstall/dispatcher）
+#[cfg(test)]
+mod test_support;
 
 use bootstrap::*;
 use config::*;
