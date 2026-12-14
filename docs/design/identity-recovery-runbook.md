@@ -41,17 +41,28 @@
 `REGISTER_GLOBAL_LIMIT` / `REGISTER_WINDOW`）。全局窗口只统计通过 per-IP 闸的
 请求，单台主机刷不动全局配额。取不到对端地址（未配 ConnectInfo）落进统一的
 「未知来源」桶，同样计数、绝不放行。两个监听器共用同一进程内计数器。
-出现 429 时的处置：等 60 秒窗口自然过期；若持续 429，先查是否有单一来源在刷
-（审计事件 `register_rate_limited`，60 秒窗口内请求过多）。阈值硬编码，
-调整需改码重编，属有意为之——这是未鉴权入口的唯一护栏。
+
+被拒审计按来源**每窗口一条**：同一来源在同一个 60 秒窗口内无论被拒多少次，
+只写一条 `register_rate_limited` 审计，明细带 `source=<IP>`（取不到地址时
+`source=unknown`），且不区分是 per-IP 闸还是全局闸拒的。这样被刷时写放大
+与请求量脱钩，但每个窗口仍留下可定位的线索。
+
+出现 429 时的处置：等 60 秒窗口自然过期；若持续 429，用审计事件
+`register_rate_limited` 的 `source=` 字段定位是哪台/哪段地址在刷（每来源
+每窗口一条，按 source 聚合只能得到各来源被拒的窗口数与起止时间，看不到
+窗口内被拒了多少次）；`source=unknown` 指向未带
+ConnectInfo 的入口，需要先查监听器是否挂了 `into_make_service_with_connect_info`。
+阈值硬编码，调整需改码重编，属有意为之——这是未鉴权入口的唯一护栏。
 
 ## 3. 失败口径与退化处理
 
 | 状态码 | 含义 | 处理 |
 | --- | --- | --- |
 | 404 | 身份不存在或已归档 | 先确认是否被归档；归档行按第 4 节恢复 |
-| 400 | agent_id 为空或为 admin | admin 行徽章即 MEMORIA_ADMIN_KEY，禁止轮换 |
+| 400 | agent_id 为空或超过 200 字符 | 核对传入的身份名；上限只挡已通过 admin 鉴权的调用方 |
+| 400 | agent_id 为 admin | admin 行徽章即 MEMORIA_ADMIN_KEY，禁止轮换 |
 | 403 | 调用方非 admin | 换 admin 凭据重试 |
+| 409（`agent_badge_rotate_denied` / `in_progress`） | 另一次轮换正在进行（全局互斥，一段时刻只允许一次轮换） | 等前一次结束后重试；本请求未触达任何上游，行未动 |
 | 503（`agent_badge_rotate_failed` / `admin_key_unconfigured`） | agent-core 未加载 MEMORIA_ADMIN_KEY，端点整体不可用 | 按托盘 `Load-Env` 口径注入管理密钥后重启 agent-core；未做任何上游调用，行未动 |
 | 502 | agent_list / agent_revoke 不可用 | 重试；行未删，无破坏 |
 | 502 | agent_revoke 返回 `deleted:0` | 删除未生效，端点**未做任何替换**；旧凭据状态未知，排查上游（memoria DELETE 失败被吞成 0）后重试 |
