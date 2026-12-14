@@ -261,13 +261,12 @@ pub(crate) async fn handle_sessions(
 /// 读操作，沿用 authenticate 中间件（x-agent-id / x-agent-key）。
 /// 解析转发给 Memoria 的有效调用者密钥。
 ///
-/// PFAiX legacy 模式仅发 `x-user-tag`（随机安装ID），不携带 `x-agent-key`；
-/// 若此处直接读 `x-agent-key` 头会得到空串，导致 Memoria `a2a_recv` 返回 -32001
-/// （协作收件箱 502）。三级兜底：
-///   1) `auth_cache` 中 `authenticate` 已校验/注册的 badge（legacy 自动注册 / 登录态自愈写入）；
-///   2) 请求头 `x-agent-key`（登录态正常携带，且 `authenticate` 已据此成功鉴权）；
-///   3) 兜底：以 admin 身份确保该 agent 在 Memoria 注册并取回 badge，再缓存复用。
-/// 这样无论 `authenticate` 的注册 badge 是否成功落入 cache，调用方都能拿到可鉴权的密钥。
+/// PFAiX legacy 模式只发 `x-user-tag`（随机安装ID）。2026-12-14 鉴权修复之后，
+/// 缺省开关下安装态请求同样必须携带有效 `x-agent-key`，否则在 `authenticate` 即 401，
+/// 不会再触发自动开户（仅 `XTAG_REQUIRE_KEY=0` 紧急回滚时恢复旧自动开户）。此处两级解析：
+///   1) `auth_cache` 中已校验身份的 badge（登录成功或 `/api/register` 新注册后写入）；
+///   2) 请求头 `x-agent-key`（`authenticate` 已据此成功鉴权）。
+/// 原第三级「以 admin 身份代注册并取回 badge」已删，见 `resolve_caller_memoria_key`。
 pub(crate) async fn handle_session_load(
     State(_st): State<Arc<AppState>>,
     Extension(ctx): Extension<AuthContext>,
@@ -777,17 +776,20 @@ pub(crate) async fn handle_v1_chat(
 
 /// v1.2 P2-⑥（2026-11-07）：Memoria Web 自助凭证——返回调用者自己的 badge，
 /// 供 PFAiX 设置页「Memoria 知识库」展示地址与 KEY（粘贴到 memoria 页面凭证栏，
-/// 查看个人记忆与知识图谱）。登录态回显其 x-agent-key；legacy 安装身份取
-/// auth_cache 中注册返回的 badge（作用域=其个人 NS，与代理路径同权，无越权放大）。
-/// 无凭证时提示先完成一次对话（首次请求会自注册并缓存）。
+/// 查看个人记忆与知识图谱）。登录态回显其 x-agent-key；安装态（2026-12-14 起）
+/// 同样必须携带有效 x-agent-key 才能过 authenticate，这里回显的就是它，或登录后
+/// 写入 auth_cache 的 badge（作用域=其个人 NS，与代理路径同权，无越权放大）。
+/// 缺省开关下不再自动开户：安装态只带 x-user-tag 的请求在中间件即 401
+/// （仅 `XTAG_REQUIRE_KEY=0` 紧急回滚时恢复旧自动开户）。
 pub(crate) async fn handle_memoria_info(
     State(st): State<Arc<AppState>>,
     Extension(ctx): Extension<AuthContext>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    // OCR v1.2 security·high 修复：不回显请求头里的裸 x-agent-key——legacy PFAiX
-    // 历史上会在该头携带 jarvis/admin badge（middleware 同样弃用之），回显即跨身份。
-    // 复用 collab 既有 cache-first 解析（cache 校验过 > 头 > admin 兜底注册）。
+    // 复用 collab 既有两级解析（auth_cache 里的 badge > 请求头 x-agent-key）。
+    // 2026-12-14：原第三级「admin 兜底注册」已删；缺省开关下 auth_cache
+    // 也不再混入自动开户回传的 badge，所以此处拿到的只会是调用者已通过
+    // authenticate 校验的自身凭证。
     let key = crate::handlers::collab::resolve_caller_memoria_key(&st, &ctx.agent_id, &headers).await;
     let hint = if key.is_empty() {
         "尚未取得凭证——先在对话里发一条消息完成注册，再回来点「获取 KEY」"

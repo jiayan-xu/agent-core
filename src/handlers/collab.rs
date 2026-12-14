@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use agent_core::approval::ApprovalResponse;
 use crate::auth::authenticate;
-use crate::config::{env_memoria_admin_key, extract_register_badge, memoria_proxy_client, org_company};
+use crate::config::org_company;
 use crate::handlers::approval::is_admin_by_admin_key;
 use crate::state::AppState;
 
@@ -188,7 +188,10 @@ pub(crate) fn peer_in_company(namespace: &str) -> bool {
 
 
 
-/// Phase 6 增强：列出调用者可见的圆桌会议（私有仅拥有者 / admin 可见；scope 会议同级成员可见）
+/// 解析调用者访问 Memoria 所用的 key：优先取 authenticate 校验后写入 auth_cache 的 badge，
+/// 否则取请求头 `x-agent-key`；两者都没有返回空串。不再用管理密钥代为注册并取回 badge
+/// （单元 B，2026-12-14，十四条裁定第 4 条：修）——凭调用者自称的名字发凭据，
+/// 会让只带 `x-user-tag` 的请求拿到其自称身份的真实 badge。
 pub(crate) async fn resolve_caller_memoria_key(
     st: &Arc<AppState>,
     agent_id: &str,
@@ -208,34 +211,6 @@ pub(crate) async fn resolve_caller_memoria_key(
     {
         if !hk.is_empty() {
             return hk.to_string();
-        }
-    }
-    // 3) 兜底：admin 身份确保 agent 已在 Memoria 注册并取回 badge
-    let cfg_admin = st.config.lock().await.memoria_admin_key.clone();
-    let admin_key = env_memoria_admin_key(&cfg_admin);
-    if !admin_key.is_empty() {
-        let server = st.config.lock().await.server.clone();
-        let install_ns = format!("agent/{},org/cs-pufa-2nd-thermal", agent_id);
-        let reg = memoria_proxy_client(&server, &cfg_admin);
-        if let Ok(text) = reg
-            .call_json(
-                "register_agent",
-                &serde_json::json!({
-                    "agent_id": agent_id,
-                    "display_name": agent_id,
-                    "admin_key": &admin_key,
-                    "namespace": &install_ns,
-                }),
-            )
-            .await
-        {
-            if let Some(b) = extract_register_badge(&text) {
-                st.auth_cache
-                    .lock()
-                    .await
-                    .insert(agent_id.to_string(), (b.clone(), std::time::Instant::now()));
-                return b;
-            }
         }
     }
     String::new()
@@ -1320,5 +1295,40 @@ pub(crate) mod collab_policy_tests {
         // enrich 后列表：会误放行（这正是 handler 不得传它的原因）
         assert!(collab_reachability("u1", &enriched, "dept", "engineering", "notify").is_ok());
         assert!(collab_reachability("u1", &enriched, "proj", "gufei", "notify").is_ok());
+    }
+
+    /// 单元 B 回归锁（2026-12-14，十四条裁定第 4 条：修）：resolve_caller_memoria_key
+    /// 只允许从 auth_cache 或请求头 x-agent-key 取 key，不得再用管理密钥代为注册并
+    /// 取回 badge——那是「凭名字发凭据」的原语，会让只带 x-user-tag 的调用者拿到
+    /// 其自称身份的真实凭据。
+    #[test]
+    fn collab_resolve_key_does_not_mint_badge() {
+        const SOURCE: &str = include_str!("collab.rs");
+        const START_ANCHOR: &str = "pub(crate) async fn resolve_caller_memoria_key(";
+        const END_ANCHOR: &str = "pub(crate) async fn handle_collab_inbox(";
+        // 2 处：函数定义 + 本测试的锚点常量字面量（与同模块既有源锚定用例同口径）
+        assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
+        assert_eq!(SOURCE.matches(END_ANCHOR).count(), 2);
+        // 归一 CRLF → LF，后续断言不依赖行尾风格
+        let body: String = SOURCE
+            .split(START_ANCHOR)
+            .nth(1)
+            .and_then(|s| s.split(END_ANCHOR).next())
+            .expect("resolve_caller_memoria_key body")
+            .replace("\r\n", "\n");
+        assert!(!body.is_empty());
+        // 三个兜底锚点词用 concat! 拼接，避免测试自身字面量自匹配
+        for word in [
+            concat!("register", "_agent"),
+            concat!("memoria_proxy", "_client"),
+            concat!("env_memoria", "_admin_key"),
+        ] {
+            assert_eq!(
+                body.matches(word).count(),
+                0,
+                "third-level minting primitive still present in resolve_caller_memoria_key: {}",
+                word
+            );
+        }
     }
 }
