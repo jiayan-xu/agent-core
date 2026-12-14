@@ -51,11 +51,15 @@ pub(crate) struct RegisterLimiter {
     global: FixedWindow,
 }
 
-/// 单个固定窗口：起始时刻 + 窗口内累计请求数。`start` 为 None 表示尚未使用。
+/// 单个固定窗口：起始时刻 + 窗口内累计请求数 + 本窗口是否已记过拒绝。
+/// `start` 为 None 表示尚未使用；`denial_flagged` 每个窗口重置一次。
 #[derive(Default)]
 struct FixedWindow {
     start: Option<std::time::Instant>,
     count: u64,
+    /// 本窗口内是否已经标记过「首次被拒」。P2-B：被拒审计按来源每窗口
+    /// 只写一次，靠这个位判断；窗口过期时随 count 一起清零。
+    denial_flagged: bool,
 }
 
 impl FixedWindow {
@@ -68,9 +72,21 @@ impl FixedWindow {
         if expired {
             self.start = Some(now);
             self.count = 0;
+            self.denial_flagged = false;
         }
         self.count += 1;
         self.count
+    }
+
+    /// 取走本窗口的「首次被拒」标记：窗口内第一次返回 true，之后一律 false。
+    /// 只有窗口过期（`bump` 清位）才会重新置位。
+    fn take_denial_flag(&mut self) -> bool {
+        if self.denial_flagged {
+            false
+        } else {
+            self.denial_flagged = true;
+            true
+        }
     }
 
     /// 距最近活动是否已超过清理阈值（从未使用视为可清理）。
@@ -101,11 +117,14 @@ impl RegisterLimiter {
     /// 记一次注册请求并判定是否放行。`ip` 为 None 表示未知来源，
     /// 落进同一个固定桶（绝不因取不到地址而放行）。
     /// 每次调用顺手清掉超过 10 分钟没活动的条目，表保持有界。
+    ///
+    /// 返回 `(allowed, first_denial)`：第二项只在「本次被拒且是该来源本窗口
+    /// 第一次被拒」时为 true，调用方据此把被拒审计压到每窗口一条（P2-B）。
     pub(crate) fn allow(
         &mut self,
         now: std::time::Instant,
         ip: Option<std::net::IpAddr>,
-    ) -> bool {
+    ) -> (bool, bool) {
         // 清理：只保留最近 10 分钟内活动过的 IP 桶。
         self.per_ip.retain(|_, w| !w.stale(now));
         let ip_count = self.per_ip.entry(ip).or_default().bump(now);
@@ -114,10 +133,26 @@ impl RegisterLimiter {
         // （含另一台机器的首次入职与 127.0.0.1）。修后单 IP 每窗口最多向
         // 全局贡献 10 次，打满 120 至少需要 12 个不同来源。
         if ip_count > REGISTER_PER_IP_LIMIT {
-            return false;
+            // P2-B：per-IP 闸拒了，仍按该来源的窗口记一次「首次被拒」。
+            let first_denial = self
+                .per_ip
+                .get_mut(&ip)
+                .map(|w| w.take_denial_flag())
+                .unwrap_or(false);
+            return (false, first_denial);
         }
         let global_count = self.global.bump(now);
-        global_count <= REGISTER_GLOBAL_LIMIT
+        if global_count > REGISTER_GLOBAL_LIMIT {
+            // 全局闸的拒绝同样只在该来源本窗口首次被拒时要求审计，
+            // 单 IP 每窗口最多贡献一条被拒审计。
+            let first_denial = self
+                .per_ip
+                .get_mut(&ip)
+                .map(|w| w.take_denial_flag())
+                .unwrap_or(false);
+            return (false, first_denial);
+        }
+        (true, false)
     }
 
     /// 当前表内条目数（单测：验证清理使表有界）。
@@ -187,6 +222,13 @@ pub(crate) struct AppState {
     /// /api/register 固定窗口限流（每 IP 10 次/60s + 全局 120 次/60s；未知来源共桶）。
     /// P2-2：未鉴权的局域网注册入口每请求触发 Memoria agent_list 全表扫。
     pub(crate) register_limiter: tokio::sync::Mutex<RegisterLimiter>,
+    /// 凭据轮换端点的并发互斥（P2-7）。
+    ///
+    /// 两次并发轮换同一身份时，后到者的 agent_revoke 会删掉先到者刚重建的行，
+    /// 让先返回给操作者的徽章变成死凭据。用一把全局锁而不是按身份加锁：
+    /// 这是低频管理操作，全局锁足够，且不需要维护「哪些身份在轮换」的集合并
+    /// 保证每条返回路径都清理。守卫在 handler 作用域结束时自动释放。
+    pub(crate) rotate_lock: Mutex<()>,
 }
 
 /// 白龙马 Phase B：多端唤醒 —— 后台活动事件（心跳自主产生的活动，供 PFAiX 拉取"唤醒"）
@@ -565,11 +607,43 @@ mod register_limiter_tests {
         let t0 = std::time::Instant::now();
         let src = Some(ip(1, 1));
         for i in 0..10 {
-            assert!(lim.allow(t0, src), "窗口内第 {} 次应放行", i + 1);
+            assert!(lim.allow(t0, src).0, "窗口内第 {} 次应放行", i + 1);
         }
-        assert!(!lim.allow(t0, src), "同窗口第 11 次应被限");
+        assert!(!lim.allow(t0, src).0, "同窗口第 11 次应被限");
         let t1 = t0 + std::time::Duration::from_secs(61);
-        assert!(lim.allow(t1, src), "窗口过期后应恢复放行");
+        assert!(lim.allow(t1, src).0, "窗口过期后应恢复放行");
+    }
+
+    /// P2-B：同一来源同一窗口内，只有第一次被拒带首次标记；
+    /// 窗口过期后再次被拒必须重新标记（否则审计退化成每进程一次）。
+    #[test]
+    fn first_denial_flag_is_per_source_per_window() {
+        let mut lim = RegisterLimiter::new();
+        let t0 = std::time::Instant::now();
+        let src = Some(ip(1, 7));
+        let other = Some(ip(2, 8));
+        for _ in 0..10 {
+            assert!(lim.allow(t0, src).0, "窗口内前 10 次应放行");
+            assert!(lim.allow(t0, other).0, "另一来源窗口内前 10 次应放行");
+        }
+        let (allowed, first) = lim.allow(t0, src);
+        assert!(!allowed, "同窗口第 11 次应被拒");
+        assert!(first, "本窗口首次被拒必须置首次标记");
+        let (allowed, first) = lim.allow(t0, src);
+        assert!(!allowed, "同窗口第 12 次应被拒");
+        assert!(!first, "同窗口第二次被拒不得再置首次标记");
+        // 另一来源有自己的首次标记，不被 src 的标记影响。
+        let (allowed, first) = lim.allow(t0, other);
+        assert!(!allowed, "另一来源第 11 次应被拒");
+        assert!(first, "首次标记按来源独立，不能共用同一窗口位");
+        // 窗口过期：重新获得 10 次额度，随后再次被拒应重新置位。
+        let t1 = t0 + std::time::Duration::from_secs(61);
+        for _ in 0..10 {
+            assert!(lim.allow(t1, src).0, "新窗口前 10 次应放行");
+        }
+        let (allowed, first) = lim.allow(t1, src);
+        assert!(!allowed, "新窗口第 11 次应被拒");
+        assert!(first, "窗口过期后再次被拒必须重新置首次标记");
     }
 
     /// 超过 10 分钟没活动的条目在下次调用时被清掉，表保持有界。
@@ -577,10 +651,10 @@ mod register_limiter_tests {
     fn stale_entries_are_evicted() {
         let mut lim = RegisterLimiter::new();
         let t0 = std::time::Instant::now();
-        assert!(lim.allow(t0, Some(ip(1, 1))));
-        assert!(lim.allow(t0, Some(ip(1, 2))));
+        assert!(lim.allow(t0, Some(ip(1, 1))).0);
+        assert!(lim.allow(t0, Some(ip(1, 2))).0);
         let t1 = t0 + std::time::Duration::from_secs(11 * 60);
-        assert!(lim.allow(t1, Some(ip(1, 3))));
+        assert!(lim.allow(t1, Some(ip(1, 3))).0);
         assert_eq!(lim.len(), 1, "超过 10 分钟无活动的条目应被清理");
     }
 
@@ -591,12 +665,14 @@ mod register_limiter_tests {
         let t0 = std::time::Instant::now();
         for i in 0..120u16 {
             assert!(
-                lim.allow(t0, Some(ip(0, i as u8))),
+                lim.allow(t0, Some(ip(0, i as u8))).0,
                 "全局第 {} 次应放行",
                 i + 1
             );
         }
-        assert!(!lim.allow(t0, Some(ip(9, 9))), "全局第 121 次应被限");
+        let (allowed, first) = lim.allow(t0, Some(ip(9, 9)));
+        assert!(!allowed, "全局第 121 次应被限");
+        assert!(first, "全局闸拒绝同样按该来源本窗口首次置标记");
     }
 
     /// P1-1：单 IP 洪水不得打满全局窗口。被 per-IP 拒绝的请求不进全局计数，
@@ -611,11 +687,11 @@ mod register_limiter_tests {
             lim.allow(t0, flood);
         }
         assert!(
-            lim.allow(t0, Some(ip(2, 20))),
+            lim.allow(t0, Some(ip(2, 20))).0,
             "单 IP 洪水后，另一 IP 的首次注册不得被全局窗口拒绝"
         );
         assert!(
-            lim.allow(t0, Some(ip(127, 0))),
+            lim.allow(t0, Some(ip(127, 0))).0,
             "单 IP 洪水后，本机回环的首次注册不得被全局窗口拒绝"
         );
     }
