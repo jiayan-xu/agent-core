@@ -2954,22 +2954,61 @@ async fn delete_log_escapes_control_chars_in_msg_id() {
     );
 }
 
-/// 单元一守护（2026-12-14，十四条裁定第 14 条）：collab 路径 warn 的外部输入
-/// 字段必须用 Debug（?），不得用 Display（%）——消息 id / 别名 id 里的换行与
-/// 控制字符会伪造日志行。锚定 src/agent.rs 全文：四个片段经开工核查仅出现在
-/// collab_ 函数体内（9574-11680 区段），文件内无其他合法用处。
+/// 单元一守护（2026-12-14，十四条裁定第 14 条；第九轮 P3-6）：collab 路径
+/// warn 的外部输入字段必须用 Debug（?），不得用 Display（%）——消息 id /
+/// 别名 id / agent id 里的换行与控制字符会伪造日志行。
+/// 全文片段（开工核查仅出现在 collab_ 函数体内，文件内无其他合法用处）：
+///   aid = % / id = %msg_id / caller = %caller_agent_id / skipped_ids = %
+///   msg = %（第九轮补）
+///   agent_id = %caller_agent_id（第九轮补；裸前缀 agent_id = % 在
+///   agent.rs 的 #[tracing::instrument]（run_idle_tick，config identity，
+///   非外部输入）里有 1 处合法用法，按字面做全文计数会永久红，故用三处
+///   注入点的精确回退串锁死）
+/// 区段片段：
+///   `err`/`error` 后可选空白、`=`、可选空白、值以 `%` 开头的 Display 渲染
+///   ——任何变量名的 Display 渲染都算，区段计数 0。匹配走
+///   display_render_of_err，覆盖 `err = %e` / `err=%e` / `error = %e` /
+///   `error=%e` 四种写法，且不把允许的 `err = ?e`（Debug 渲染）数进去。
+///   区段由 collab_fn_region 按函数定义行锚点动态切分，不写死行号；中间
+///   夹着的 summarize/reflect 等非 collab 函数自动排除。
 #[test]
 fn collab_log_fields_do_not_use_display_for_external_input() {
+    // 先自证 strip_fn_prefix 的判别力（人工构造文本，不依赖 agent.rs）：
+    // 七种可见性写法都要归一到 fn collab_ 开头。重点覆盖
+    // `pub(in crate) fn` ——旧实现只剥 `pub(in ` 前缀，剩下 `crate) fn …`
+    // 必然判不出（本轮缺陷二）；新实现按第一个 `)` 收尾后归一。
+    for src in [
+        "fn collab_x(&self) {}",
+        "pub fn collab_x(&self) {}",
+        "pub(crate) fn collab_x(&self) {}",
+        "pub(super) fn collab_x(&self) {}",
+        "pub(in crate) fn collab_x(&self) {}",
+        "pub(in crate::agent) async fn collab_x(&self) {}",
+        "async fn collab_x(&self) {}",
+    ] {
+        assert!(
+            strip_fn_prefix(src.trim_start()).starts_with("fn collab_"),
+            "strip_fn_prefix 未归一到 fn collab_: {:?}",
+            src
+        );
+    }
+    // 反例：非函数定义行不得被误剥成 fn 开头
+    assert!(!strip_fn_prefix("// 注释里的 pub(in crate) 字样").starts_with("fn "));
+    assert!(!strip_fn_prefix("let pub(in x) = 1;").starts_with("fn "));
+
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("agent.rs");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read src/agent.rs: {}", e));
+    // 全文计数
     for frag in [
         "aid = %",
         "id = %msg_id",
         "caller = %caller_agent_id",
         "skipped_ids = %",
+        "msg = %",
+        "agent_id = %caller_agent_id",
     ] {
         let n = text.matches(frag).count();
         assert_eq!(
@@ -2978,6 +3017,141 @@ fn collab_log_fields_do_not_use_display_for_external_input() {
             frag, n
         );
     }
+    // 区段计数：err/error 的 Display 渲染（% 而非 ?）仅允许出现在 collab_
+    // 函数体之外——区段（collab_ 函数体内）计数必须为 0。
+    let region = collab_fn_region(&text);
+    assert!(
+        !region.is_empty(),
+        "collab_ 函数区段为空：区段切分失效时下面的计数恒为 0，断言会变成恒真"
+    );
+    let n = display_render_of_err(&region);
+    assert_eq!(
+        n, 0,
+        "collab_ 函数体内仍有 Display 渲染的 err 字段（外部输入）:\n{}",
+        region
+    );
+}
+
+/// 数「err / error 字段用 Display 渲染」的行数（2026-12-14 第二轮 P2-3）。
+/// 形态：字段名（前一字符非标识符字符）→ 可选空白 → `=` → 可选空白 →
+/// 值以 `%` 开头。覆盖 `err = %e` / `err=%e` / `error = %e` / `error=%e`；
+/// 不数 `err = ?e`（Debug 渲染，允许）。按行统计，同一行多次命中只算 1。
+fn display_render_of_err(text: &str) -> usize {
+    const NEEDLES: &[&str] = &["error", "err"];
+    let mut hits = 0usize;
+    for line in text.lines() {
+        let mut line_hit = false;
+        for needle in NEEDLES {
+            let mut cursor = 0usize;
+            while let Some(pos) = line[cursor..].find(needle) {
+                let abs = cursor + pos;
+                // 前一个字符必须是标识符边界，避免 `my_error = %e` 之类误判
+                // （rare，但按边界判更稳）也不放过 `err=` 这种紧贴写法。
+                let prev_ok = abs == 0
+                    || !line[..abs]
+                        .chars()
+                        .next_back()
+                        .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                        .unwrap_or(false);
+                let rest = line[abs + needle.len()..].trim_start();
+                let is_display = rest
+                    .strip_prefix('=')
+                    .map(|after| after.trim_start().starts_with('%'))
+                    .unwrap_or(false);
+                if prev_ok && is_display {
+                    line_hit = true;
+                }
+                cursor = abs + needle.len();
+            }
+        }
+        if line_hit {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// 自证 display_render_of_err 的判别力（2026-12-14 第二轮 P2-3）：两种
+/// Display 写法（带空格 / 不带空格、error / err 字段名）必须数到；允许的
+/// `err = ?e`（Debug）不得数到；无 `=` 的普通文本不得数到。
+#[test]
+fn display_err_matcher_counts_all_display_forms() {
+    // 四个必须数到
+    assert_eq!(display_render_of_err("tracing::warn!(error = %e, \"x\");"), 1, "error = %e");
+    assert_eq!(display_render_of_err("tracing::warn!(err = %e, \"x\");"), 1, "err = %e");
+    assert_eq!(display_render_of_err("tracing::warn!(err=%e, \"x\");"), 1, "err=%e");
+    assert_eq!(display_render_of_err("tracing::warn!(error=%e, \"x\");"), 1, "error=%e");
+    // 不得数到：Debug 渲染（?）、其它字段名、无 `=` 的提及
+    assert_eq!(display_render_of_err("tracing::warn!(err = ?e, \"x\");"), 0, "err = ?e 是 Debug，允许");
+    assert_eq!(display_render_of_err("tracing::warn!(error = ?e, \"x\");"), 0, "error = ?e 是 Debug，允许");
+    assert_eq!(display_render_of_err("tracing::warn!(aid = %aid, \"x\");"), 0, "aid 不是 err/error");
+    assert_eq!(display_render_of_err("// err = %e 出现在注释里也要数到，按行算"), 1, "注释行同样按字面命中");
+    assert_eq!(
+        display_render_of_err("inner_error = %x;"),
+        0,
+        "标识符内部含 error 子串不算（前一个字符是标识符字符）"
+    );
+    // 同一行多次命中只算 1
+    assert_eq!(display_render_of_err("warn!(err = %e, error = %e);"), 1, "同一行只计 1");
+}
+
+/// 取 src/agent.rs 中所有 collab_ 函数体拼接。起点：trim 后用
+/// strip_fn_prefix 剥掉可选的可见性（pub / pub(crate) / pub(super) /
+/// pub(in <路径>)）与可选的 async，再判是不是 fn collab_。终点：下一个
+/// impl 级函数定义行（恰好 4 空格缩进，同样经 strip_fn_prefix 归一）。
+/// 中间夹着的 summarize/reflect/execute_tool_calls 等非 collab 函数自动
+/// 排除。区段尾部会吞进下一个函数的 doc 注释——今天无害（注释里没有
+/// err = %），若未来 doc 注释含该串则误红。锚点是函数签名前缀，不写死行号。
+fn collab_fn_region(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let stripped = strip_fn_prefix(t);
+        let is_collab = stripped.starts_with("fn collab_");
+        if !is_collab {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        for l in lines.iter().skip(i + 1) {
+            // impl 级函数定义：4 空格缩进，剥可见性/async 后以 fn 开头
+            let t2 = l.trim_start();
+            let s2 = strip_fn_prefix(t2);
+            let is_fn = l.starts_with("    ")
+                && !l.starts_with("     ")
+                && s2.starts_with("fn ");
+            if is_fn {
+                break;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 剥掉函数签名行首的可见性与 async 前缀，返回归一后的 `fn …` 部分。
+/// 支持 `pub`、`pub(crate)`、`pub(super)`、`pub(in <路径>)`；`pub(in …)`
+/// 的路径以第一个 `)` 收尾，剥掉 `)` 及其前的空白。随后剥可选的 `async `。
+/// 都不匹配时原样返回。判别力由 collab_log_fields_do_not_use_display_for_external_input
+/// 开头的人工构造文本自证（七种写法 + 两个反例）。
+fn strip_fn_prefix(t: &str) -> &str {
+    let after_vis = if let Some(rest) = t.strip_prefix("pub(in ") {
+        match rest.find(')') {
+            Some(i) => rest[i + 1..].trim_start(),
+            None => t,
+        }
+    } else if let Some(rest) = t.strip_prefix("pub(super) ") {
+        rest
+    } else if let Some(rest) = t.strip_prefix("pub(crate) ") {
+        rest
+    } else if let Some(rest) = t.strip_prefix("pub ") {
+        rest
+    } else {
+        t
+    };
+    after_vis.strip_prefix("async ").unwrap_or(after_vis)
 }
 
 /// 单元二（2026-12-14，十四条裁定第 10 条）：主收件箱删除成功、别名 1 副本
