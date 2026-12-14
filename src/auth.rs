@@ -71,19 +71,64 @@ fn ns_cache_usable(entry: &NsCacheEntry, key_fp: u64, ttl: Duration) -> bool {
     entry.ts.elapsed() < ttl && entry.key_fp == key_fp
 }
 
+/// 过渡开关：仅带 x-user-tag 的安装态请求是否必须携带有效 x-agent-key。
+///
+/// 缺省为开。读 `XTAG_REQUIRE_KEY`，去首尾空白后等于 `0` 才返回假，
+/// 变量不存在或读取失败一律返回真。置 `0` 会把「凭 tag 取回既有身份
+/// 凭据」的洞整体恢复，仅作短期紧急回滚，不可久留；启用时打一次
+/// warn 留痕。
+fn xtag_require_key() -> bool {
+    match std::env::var("XTAG_REQUIRE_KEY") {
+        Ok(v) if v.trim() == "0" => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("XTAG_REQUIRE_KEY=0 已启用：安装态 x-user-tag 退回自动开户并回传既有身份凭据，此为紧急回滚通道，不得长期开启");
+            });
+            false
+        }
+        Ok(_) => true,
+        Err(_) => true,
+    }
+}
+
+/// 鉴权 key 选取（纯函数，无 IO、不读写缓存）。
+///
+/// 登录态或开关开启时一律取请求头里的 key；只有安装态且开关关闭时
+/// 才退回 auth_cache 里的 badge，没有缓存给空串（旧回滚通道）。
+fn select_agent_key(
+    from_usertag: bool,
+    header_key: &str,
+    cached_badge: Option<&str>,
+    require_key: bool,
+) -> String {
+    if !from_usertag || require_key {
+        header_key.to_string()
+    } else if let Some(b) = cached_badge {
+        b.to_string()
+    } else {
+        String::new()
+    }
+}
+
 pub(crate) async fn authenticate(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
-    // 主身份来自 x-agent-id；PFAiX 分发版只发 x-user-tag（随机安装ID），
-    // 故在其为空时回退到 x-user-tag，实现「安装即身份」。
+    authenticate_with(headers, st, xtag_require_key()).await
+}
+
+async fn authenticate_with(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    require_key: bool,
+) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+    // 身份：优先 x-agent-id；否则回退 x-user-tag（默认仍须有效 x-agent-key，仅回滚开关置 0 时走旧自动开户）。
     let raw_agent_id = headers
         .get("x-agent-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    // PFAiX 对含中文的 agent_id 做 percent-encode（toAsciiHeaderValue），
-    // 此处解码还原真实 agent_id，否则 badge 认证失败、协作审批不可见。
+    // PFAiX 对含中文的 agent_id 做 percent-encode，此处解码还原真实 agent_id。
     let raw_agent_id = percent_decode_agent_id(&raw_agent_id);
     let user_tag = headers
         .get("x-user-tag")
@@ -109,26 +154,21 @@ pub(crate) async fn authenticate(
         return Err(unauthorized("请先通过 /api/register 注册身份"));
     };
 
-    // 鉴权密钥：显式 x-agent-key 优先；legacy usertag 优先用 auth_cache 中注册返回的 badge，
-    // 禁止长期拿 jarvis badge 冒充安装实例身份（get_allowed_ns 会 -32001）。
     let cfg_admin = st.config.lock().await.memoria_admin_key.clone();
     let admin_key = env_memoria_admin_key(&cfg_admin);
     let cached_badge = {
         let cache = st.auth_cache.lock().await;
         cache.get(&agent_id).map(|(b, _)| b.clone())
     };
-    let agent_key = if !from_usertag {
-        headers
-            .get("x-agent-key")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string()
-    } else if let Some(b) = cached_badge.clone() {
-        b
-    } else {
-        // 首次 usertag：尚无 cache，先用空 key 走注册分支（勿用 jarvis 冒充）
-        String::new()
-    };
+    // 鉴权 key 一律由 select_agent_key 决定：登录态或开关开启取请求头
+    // x-agent-key；安装态且开关关闭才退回 auth_cache（旧回滚通道）。
+    let header_key = headers
+        .get("x-agent-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let agent_key =
+        select_agent_key(from_usertag, &header_key, cached_badge.as_deref(), require_key);
     let server = {
         let cfg = st.config.lock().await;
         cfg.server.clone()
@@ -136,8 +176,7 @@ pub(crate) async fn authenticate(
     let key_fp = agent_key_fingerprint(&agent_key);
     let mut allowed_ns: Vec<String> = {
         let cache = st.ns_cache.lock().await;
-        // P0 修复（2026-11-23）：命中仍须 key 指纹一致——旧实现在此直接信任
-        // agent_id 维度的缓存，跳过 badge 校验（见 agent_key_fingerprint 注释）。
+        // P0（2026-11-23）：命中仍须 key 指纹一致，否则任意 key 可冒充已缓存身份。
         match cache.get(&agent_id) {
             Some(e) if ns_cache_usable(e, key_fp, Duration::from_secs(60)) => {
                 e.enriched_ns.clone()
@@ -164,12 +203,15 @@ pub(crate) async fn authenticate(
             }
             Err(_) => {}
         }
-        // 安装实例首次使用：Memoria 中尚无该身份 → 以管理员身份自动注册为公司组织成员，
-        // 使其获得基础命名空间（org 根），随后即可通过鉴权闸门。
-        // 仅 legacy 模式（无 x-agent-id，仅 x-user-tag 的 PFAiX 自动开户）才用 admin key 自动注册。
-        // 登录模式（x-agent-id 已带 user_id）若身份不存在，必须走 Memoria `register_user`
-        // 建号（带口令），禁止此处用 admin key 无口令自动建号，否则口令形同虚设。
-        if allowed_ns.is_empty() && !admin_key.is_empty() && from_usertag {
+        // 过渡开关回滚通道：仅当 XTAG_REQUIRE_KEY=0（require_key 为假）时，
+        // 安装实例（x-user-tag）才允许用管理密钥自动开户；缺省（开关为真）时
+        // 安装态必须携带有效 x-agent-key，本服务不再代取凭据、不再代开户。
+        // 置 0 会恢复「凭 tag 取回既有身份凭据」的洞，不得长期开启。
+        // 保留原因：pfaix-desktop 壳的会议页与设置页目前只发安装标识。待这两处
+        // 改走带凭据的通道后，本分支连同 XTAG_REQUIRE_KEY 开关一起删除。
+        // 登录模式（x-agent-id 已带 user_id）若身份不存在，必须走 Memoria
+        // `register_user` 建号（带口令），禁止此处用 admin key 无口令自动建号。
+        if allowed_ns.is_empty() && !admin_key.is_empty() && from_usertag && !require_key {
             // B2（选项2）：每个 PFAiX 安装实例分配独立 `agent/{install_id}` ns，
             // 使安装间身份彼此隔离；同时保留组织级 ns `org/cs-pufa-2nd-thermal`，
             // 以维持 dashboard 等共享工具的可见性（其 mcp_source 位于 org/… 子树，
@@ -534,5 +576,314 @@ mod ns_cache_gate_tests {
         // 闸应落在 authenticate 开头的缓存读段
         assert!(gate_rel < 3000, "usable gate too deep: offset={gate_rel}");
         assert_eq!(auth_body.matches(gate_needle).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod xtag_gate_tests {
+    //! x-user-tag 鉴权闸用例（先红后绿：覆盖失败形态、回归守护与开关护栏）。
+    //!
+    //! 安全闸（硬要求）：行为用例构造的 Config.server 必须显式指向本机回环
+    //! （假 memoria 临时端口或死端口 http://127.0.0.1:1），并在调用 authenticate
+    //! 之前断言，绝不允许落回缺省的生产 memoria http://127.0.0.1:9003。
+    //! 假 memoria 只记录方法名与布尔判定，绝不记录任何请求头的值。
+
+    use super::*;
+    use crate::test_support::{
+        assert_safe_server, build_state, FakeMemoria, ADMIN_TAG, MINTED_BADGE, TAG_ID, TEST_KEY,
+    };
+
+    // ── 请求头构造 ──
+
+    /// 默认请求头：只带 x-user-tag: office-agent。
+    fn tag_only_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-user-tag", axum::http::HeaderValue::from_static(TAG_ID));
+        h
+    }
+
+    /// tag + 有效请求头 key。
+    fn tag_with_key_headers() -> axum::http::HeaderMap {
+        let mut h = tag_only_headers();
+        h.insert("x-agent-key", axum::http::HeaderValue::from_static(TEST_KEY));
+        h
+    }
+
+    /// 只带 x-user-tag: admin。
+    fn admin_tag_only_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-user-tag", axum::http::HeaderValue::from_static(ADMIN_TAG));
+        h
+    }
+
+    /// 登录态：x-agent-id + x-agent-key。
+    fn login_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-agent-id", axum::http::HeaderValue::from_static(TAG_ID));
+        h.insert("x-agent-key", axum::http::HeaderValue::from_static(TEST_KEY));
+        h
+    }
+
+    // ── 用例 ──
+
+    /// 用例 1：memoria 不可达时，只带 tag 必须被拒（401）。
+    #[tokio::test]
+    async fn tag_only_request_is_rejected_when_memoria_unreachable() {
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let headers = tag_only_headers();
+        let res = authenticate(&headers, &env.st).await;
+        let ok = res.is_ok();
+        assert!(
+            !ok,
+            "tag-only request must be rejected when memoria is unreachable (ok={ok})"
+        );
+        let resp = res.err().expect("checked !ok");
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// 用例 2：只带 tag 指向既有身份，不得换取其 badge，不得触发自动开户。
+    #[tokio::test]
+    async fn tag_naming_existing_identity_does_not_obtain_its_badge() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tag_only_headers();
+        let res = authenticate(&headers, &env.st).await;
+        let ok = res.is_ok();
+        assert!(
+            !ok,
+            "tag naming an existing identity must be rejected (ok={ok})"
+        );
+        let resp = res.err().expect("checked !ok");
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        let cached = env.st.auth_cache.lock().await.contains_key(TAG_ID);
+        assert!(
+            !cached,
+            "auth_cache must not contain the tag identity (contains={cached})"
+        );
+
+        let saw_register = fake
+            .shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == "register_agent");
+        assert!(
+            !saw_register,
+            "fake memoria must not receive register_agent (saw={saw_register})"
+        );
+    }
+
+    /// 用例 3：tag + 有效请求头 key，必须用该 key 校验并写入指纹。
+    #[tokio::test]
+    async fn tag_with_valid_header_key_is_verified_against_that_key() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tag_with_key_headers();
+        let res = authenticate(&headers, &env.st).await;
+        let (agent_id, _allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("tag + valid header key must authenticate"));
+        assert_eq!(agent_id, TAG_ID);
+        assert!(from_usertag);
+
+        let fp_ok = env
+            .st
+            .ns_cache
+            .lock()
+            .await
+            .get(TAG_ID)
+            .map(|e| e.key_fp)
+            == Some(agent_key_fingerprint(TEST_KEY));
+        assert!(
+            fp_ok,
+            "ns_cache key_fp must equal fingerprint of the presented header key (fp_ok={fp_ok})"
+        );
+
+        let key_ok = {
+            let flags = fake.shared.get_allowed_ns_key_ok.lock().unwrap();
+            !flags.is_empty() && flags.iter().all(|b| *b)
+        };
+        assert!(
+            key_ok,
+            "fake memoria get_allowed_ns must see the presented header key (key_ok={key_ok})"
+        );
+    }
+
+    /// 用例 4（回归守护）：登录态 key 行为不变，改前改后都应绿。
+    #[tokio::test]
+    async fn login_mode_key_is_unchanged() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = login_headers();
+        let res = authenticate(&headers, &env.st).await;
+        let (_agent_id, _allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("login mode with valid key must authenticate"));
+        assert!(
+            !from_usertag,
+            "login mode must not be marked as usertag (from_usertag={from_usertag})"
+        );
+    }
+
+    /// 用例 5（源码锚定）：自动开户必须被 !require_key 闸住，key 选取走 select_agent_key。
+    #[test]
+    fn authenticate_auto_register_is_gated_by_require_key() {
+        let source: &str = include_str!("auth.rs");
+        // 只取 authenticate 函数体（外层 + 内层 authenticate_with，止于 AuthContext 定义），
+        // 排除两个测试模块内的字面量自匹配。
+        let after_start: &str = source
+            .split(concat!("pub(crate) async fn ", "authenticate("))
+            .nth(1)
+            .expect("authenticate");
+        // `.split(...).next()` 永远返回 Some，锚点缺失时会静默取到文件余下
+        // 全部内容；改用 find，锚点找不到就断言失败。
+        let end_rel = after_start
+            .find("pub(crate) struct AuthContext")
+            .expect("auth_body end anchor");
+        let auth_body: &str = &after_start[..end_rel];
+        let gate_needle: &str = concat!("!", "require_key");
+        let select_needle: &str = concat!("select_agent_key", "(");
+        // 自动开户 if 的条件锚点（authenticate 内 from_usertag 自动注册分支）。
+        let auto_cond_anchor: &str = concat!(
+            "allowed_ns.is_empty() && ",
+            "!admin_key.is_empty() && from_usertag"
+        );
+        let cond_pos = auth_body
+            .find(auto_cond_anchor)
+            .expect("auto-register if condition");
+        let if_start = auth_body[..cond_pos]
+            .rfind("if ")
+            .expect("if keyword before condition");
+        let cond_end = auth_body[cond_pos..]
+            .find('{')
+            .map(|i| cond_pos + i)
+            .expect("if body brace");
+        let condition = &auth_body[if_start..cond_end];
+        assert!(
+            condition.contains(gate_needle),
+            "auto-register if must be gated by !require_key"
+        );
+        assert!(
+            auth_body.contains(select_needle),
+            "agent key selection must go through select_agent_key"
+        );
+    }
+
+    /// 用例 6（最严重形态）：只带 x-user-tag: admin 不得通过鉴权。
+    #[tokio::test]
+    async fn tag_admin_is_rejected() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = admin_tag_only_headers();
+        let res = authenticate(&headers, &env.st).await;
+        let ok = res.is_ok();
+        assert!(!ok, "admin tag-only request must be rejected (ok={ok})");
+        let resp = res.err().expect("checked !ok");
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// 用例 7：管理员身份的 badge 不得经自动开户落进 auth_cache（= 管理密钥不落缓存）。
+    #[tokio::test]
+    async fn tag_admin_key_not_cached() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = admin_tag_only_headers();
+        // 忽略返回值：只看缓存是否被污染；任何断言消息都不含缓存的值。
+        let _ = authenticate(&headers, &env.st).await;
+        let cached = env.st.auth_cache.lock().await.contains_key(ADMIN_TAG);
+        assert!(
+            !cached,
+            "auth_cache must not contain admin (contains={cached})"
+        );
+    }
+
+    // ── coder 补充（单元 A）：纯函数选取 + 旧回滚通道钉子 ──
+
+    /// 纯函数：登录态一律取请求头 key，忽略缓存 badge 与开关。
+    #[test]
+    fn xtag_select_agent_key_login_mode_ignores_cache() {
+        let a = select_agent_key(false, TEST_KEY, Some(MINTED_BADGE), true);
+        let a_ok = a == TEST_KEY;
+        assert!(a_ok, "login mode must use the header key (ok={a_ok})");
+        let b = select_agent_key(false, TEST_KEY, Some(MINTED_BADGE), false);
+        let b_ok = b == TEST_KEY;
+        assert!(b_ok, "login mode must ignore the switch and cache (ok={b_ok})");
+    }
+
+    /// 纯函数：开关开启时安装态用请求头 key，不用缓存。
+    #[test]
+    fn xtag_select_agent_key_install_mode_uses_header_when_required() {
+        let a = select_agent_key(true, TEST_KEY, Some(MINTED_BADGE), true);
+        let a_ok = a == TEST_KEY;
+        assert!(
+            a_ok,
+            "install mode with require_key must use the header key (ok={a_ok})"
+        );
+        let empty = select_agent_key(true, "", Some(MINTED_BADGE), true);
+        let empty_ok = empty.is_empty();
+        assert!(
+            empty_ok,
+            "install mode with require_key and no header must be empty (ok={empty_ok})"
+        );
+    }
+
+    /// 纯函数：开关关闭时安装态先用缓存，没有缓存给空串（旧回滚通道）。
+    #[test]
+    fn xtag_select_agent_key_install_mode_uses_cache_when_switch_off() {
+        let cached = select_agent_key(true, TEST_KEY, Some(MINTED_BADGE), false);
+        let cache_ok = cached == MINTED_BADGE;
+        assert!(
+            cache_ok,
+            "switch-off install mode must prefer the cache (ok={cache_ok})"
+        );
+        let none = select_agent_key(true, TEST_KEY, None, false);
+        let none_ok = none.is_empty();
+        assert!(
+            none_ok,
+            "switch-off install mode without cache must be empty (ok={none_ok})"
+        );
+    }
+
+    /// 回滚通道钉子：require_key 为假时，只带 tag 仍走旧的自动开户路径，
+    /// 既有身份的假 badge 落进 auth_cache。安全闸照旧（构造后立刻断言）。
+    #[tokio::test]
+    async fn xtag_legacy_branch_still_caches_minted_badge() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tag_only_headers();
+        let res = authenticate_with(&headers, &env.st, false).await;
+        let ok = res.is_ok();
+        assert!(
+            ok,
+            "legacy branch with require_key=false must authenticate (ok={ok})"
+        );
+        let cached = {
+            let cache = env.st.auth_cache.lock().await;
+            cache.get(TAG_ID).map(|(b, _)| b.clone())
+        };
+        let matches = cached.as_deref() == Some(MINTED_BADGE);
+        assert!(
+            matches,
+            "legacy branch must cache the minted badge (matches={matches})"
+        );
+    }
+
+    /// 环境护栏：测试进程不得设置 XTAG_REQUIRE_KEY=0。
+    /// 否则六个走 authenticate 的行为用例会全红，且红灯看不出原因；
+    /// 由本用例单独变红并点明原因。
+    #[test]
+    fn xtag_switch_is_not_disabled_in_test_env() {
+        let on = xtag_require_key();
+        assert!(
+            on,
+            "测试环境不得设置 XTAG_REQUIRE_KEY=0，否则行为用例的红灯没有意义"
+        );
     }
 }
