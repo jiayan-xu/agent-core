@@ -9,7 +9,7 @@
 //! http://127.0.0.1:9003。假 memoria 只记录方法名与布尔判定，
 //! 绝不记录任何请求头的值。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -63,6 +63,13 @@ pub(crate) struct TestEnv {
 /// Config 经最小 TOML 反序列化（先例：config.rs 的 toml::from_str::<Config>），
 /// server 由调用方显式传入，memoria_admin_key 为明面假值。
 pub(crate) async fn build_state(server: &str) -> TestEnv {
+    build_state_with_admin_key(server, FAKE_ADMIN_KEY).await
+}
+
+/// 同 build_state，但可指定 Config.memoria_admin_key。
+/// 只能用于「该键必须为空才可达」的分支（如轮换端点的 503），
+/// 配套安全闸是 `assert_safe_server_without_admin_key`。
+pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) -> TestEnv {
     let db_id = NEXT_DB_ID.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "assistant_platform_xtag_{}_{}",
@@ -76,7 +83,7 @@ pub(crate) async fn build_state(server: &str) -> TestEnv {
 
     let cfg_toml = format!(
         "agent_id = \"xtag-test\"\nserver = \"{server}\"\nmemoria_admin_key = \"{}\"\n",
-        FAKE_ADMIN_KEY
+        admin_key
     );
     let config: crate::config::Config = toml::from_str(&cfg_toml).expect("minimal test Config");
     let services = agent_core::service_manager::ServiceManager::new(config.services.clone());
@@ -103,6 +110,7 @@ pub(crate) async fn build_state(server: &str) -> TestEnv {
         services,
         assistant_platform,
         assistant_tool_quota: tokio::sync::Mutex::new(HashMap::new()),
+        register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
     });
     TestEnv { st, _guard: TempDbGuard { dir } }
 }
@@ -136,6 +144,33 @@ pub(crate) async fn assert_safe_server(st: &Arc<AppState>) {
     );
 }
 
+/// 安全闸变体：断言生效的管理密钥**为空**（配合 build_state_with_admin_key
+/// 构造的 503 分支用例）。比 assert_safe_server 在 key 轴上更严——它证明进程
+/// 环境里也没有 MEMORIA_ADMIN_KEY，503 确实是「未配置」而不是被环境变量救活。
+pub(crate) async fn assert_safe_server_without_admin_key(st: &Arc<AppState>) {
+    let server = st.config.lock().await.server.clone();
+    assert!(
+        server.starts_with("http://127.0.0.1:"),
+        "SAFETY GATE: Config.server must be a loopback address (got {server})"
+    );
+    let normalized = server.trim_end_matches('/');
+    assert_ne!(
+        normalized, DEFAULT_MEMORIA_SERVER,
+        "SAFETY GATE: Config.server must not be the default production memoria"
+    );
+    assert!(
+        !normalized.contains(":9003"),
+        "SAFETY GATE: Config.server must not reference the production memoria port (got {normalized})"
+    );
+    // 只比布尔，panic 文案不打印任何值。
+    let cfg_key = st.config.lock().await.memoria_admin_key.clone();
+    let key_empty = crate::config::env_memoria_admin_key(&cfg_key).is_empty();
+    assert!(
+        key_empty,
+        "SAFETY GATE: 503 分支用例要求生效的管理密钥为空（环境不得设置 MEMORIA_ADMIN_KEY）"
+    );
+}
+
 // ── 假 memoria ──
 
 /// 假 memoria 的共享记录：只有方法名与布尔判定，绝不含请求头的值。
@@ -146,12 +181,62 @@ pub(crate) struct FakeShared {
     pub(crate) get_allowed_ns_key_ok: Mutex<Vec<bool>>,
     /// agent_list 预置的身份名列表（spawn 默认空列表）。
     pub(crate) agent_list: Mutex<Vec<String>>,
-    /// register_agent 的最小可配置项：非 None 时对任何目标身份回传该假 badge。
+    /// register_agent 的最小可配置项：非 None 时对**首次建行**的目标身份回传
+    /// 该假 badge（行已存在时按 live 表回读旧徽章，见 P2-5 行状态建模）。
     pub(crate) register_badge_override: Mutex<Option<String>>,
     /// agent_list 是否返回 status=error（模拟预检解析失败；register_agent 分支不受影响）。
     pub(crate) agent_list_fail: Mutex<bool>,
     /// agent_list 是否返回 status=ok 但含畸形 agent 行（模拟形状校验破口）。
     pub(crate) agent_list_malformed: Mutex<bool>,
+    /// 每次 agent_list：请求头 X-Agent-Id 是否为 admin（只存布尔，与
+    /// get_allowed_ns_key_ok 同风格；绝不记录请求头的值）。
+    pub(crate) agent_list_admin_id: Mutex<Vec<bool>>,
+    /// 审计载荷是否出现过 register_rate_limited 动作名（只存布尔，
+    /// 不存审计正文）。
+    pub(crate) audit_rate_limited_seen: Mutex<bool>,
+    /// 审计载荷是否出现过 agent_badge_rotated 动作名（布尔）。
+    pub(crate) audit_rotated_seen: Mutex<bool>,
+    /// 审计载荷是否出现过 agent_badge_rotate_failed 动作名（布尔）。
+    pub(crate) audit_rotate_failed_seen: Mutex<bool>,
+    /// 轮换用例预置的目标档案 (agent_id, display_name, namespace, permission)。
+    /// 仅档案字段，非密钥、非请求头；agent_list 据此返回该行，同时作为
+    /// 「重建参数带回原字段」的期望值。
+    pub(crate) rotate_agent: Mutex<Option<(String, String, String, String)>>,
+    /// 每次 register_agent 收到的 (display_name, namespace, permission)。
+    /// 只记档案字段，不记密钥/请求头，仅供重建参数断言。
+    pub(crate) rotate_register_args: Mutex<Vec<(String, String, String)>>,
+    /// 每次 agent_update 收到的 (namespace, permission)，同上。
+    pub(crate) rotate_update_args: Mutex<Vec<(String, String)>>,
+    /// register_agent 还要连续失败几次（模拟重签失败）。
+    pub(crate) register_fail_remaining: Mutex<u32>,
+    /// agent_revoke 要返回 deleted:0 的剩余次数（模拟 DELETE 被吞错 / 行没删掉）。
+    pub(crate) revoke_deleted_zero_remaining: Mutex<u32>,
+    /// 呈现这些工具名时返回 JSON-RPC error（模拟传输层失败）。
+    pub(crate) transport_fail: Mutex<HashSet<String>>,
+    /// 当前仍持有真实凭据（行存在）的 agent_id → 已发徽章。假服务据此模拟
+    /// memoria 的行状态语义：删行 → 下次注册发新徽章；行还在 → 下次注册回
+    /// 读旧徽章（INSERT OR IGNORE + 无条件回读，memoria-open/src/auth.rs
+    /// 99-126）。徽章值全是固定假哨兵，不含真实凭据。
+    pub(crate) live_badges: Mutex<HashMap<String, String>>,
+    /// 审计载荷是否出现过 agent_badge_rotate_partial 动作名（布尔）。
+    pub(crate) audit_rotate_partial_seen: Mutex<bool>,
+    /// 审计载荷是否出现过 agent_badge_rotate_denied 动作名（布尔）。
+    pub(crate) audit_rotate_denied_seen: Mutex<bool>,
+    /// 审计 detail 里出现过的 `reason=<token>` 值（只认我方固定写法，token
+    /// 取到空白或结尾）。同一动作名下多个失败分支靠它区分，逐条对账用。
+    pub(crate) audit_reasons: Mutex<HashSet<String>>,
+    /// agent_revoke 用指定 status 覆盖正常回值（模拟非 revoked 的异常形状）。
+    pub(crate) revoke_status_override: Mutex<Option<String>>,
+    /// agent_update 还要连续失败几次（模拟权限回补失败）。
+    pub(crate) update_fail_remaining: Mutex<u32>,
+    /// 呈现这些 agent_id 时 get_allowed_ns 回 ["*"]（模拟库里 permission=admin
+    /// 的非字面 admin 身份，真实 memoria 的口径见 memoria-open/src/auth.rs
+    /// 350-354）。字面 admin 默认也回 ["*"]，不需登记。
+    pub(crate) star_ns_agents: Mutex<HashSet<String>>,
+    /// 字面 admin 身份是否回 ["*"]（默认 true）。P2-C 专用：置 false 后
+    /// admin 只拿到普通 ns，使「caller_id == "admin"」成为唯一的放行理由，
+    /// 从而给这半条闸门一个独立守护用例。
+    pub(crate) admin_tag_star: Mutex<bool>,
 }
 
 /// 本机回环临时端口上的最小 MCP HTTP 服务（协议照 mcp_client.rs）。
@@ -172,7 +257,8 @@ impl FakeMemoria {
         Self::spawn_inner(list)
     }
 
-    /// register_agent 的最小可配置项：设置后对任何目标身份回传该假 badge。
+    /// register_agent 的最小可配置项：设置后对首次建行的目标身份回传该假 badge
+    /// （行已存在时按 live 表回读旧徽章）。
     pub(crate) fn set_register_badge_override(&self, badge: &str) {
         *self.shared.register_badge_override.lock().unwrap() = Some(badge.to_string());
     }
@@ -187,6 +273,81 @@ impl FakeMemoria {
         *self.shared.agent_list_malformed.lock().unwrap() = fail;
     }
 
+    /// 预置轮换用例的目标档案：agent_list 返回该行（含四个字段），
+    /// 同时作为「重建参数带回原字段」的期望值。
+    pub(crate) fn set_rotate_agent(
+        &self,
+        agent_id: &str,
+        display_name: &str,
+        namespace: &str,
+        permission: &str,
+    ) {
+        *self.shared.rotate_agent.lock().unwrap() = Some((
+            agent_id.to_string(),
+            display_name.to_string(),
+            namespace.to_string(),
+            permission.to_string(),
+        ));
+    }
+
+    /// 让 register_agent 连续失败 n 次（模拟重签失败）。
+    pub(crate) fn set_register_fail_remaining(&self, n: u32) {
+        *self.shared.register_fail_remaining.lock().unwrap() = n;
+    }
+
+    /// 让 agent_revoke 连续 n 次返回 deleted:0（模拟行没删掉 / DELETE 被吞错）。
+    /// 期间假服务不会把目标身份标记为「已删行」，后续 register_agent 因此
+    /// 回传旧徽章——与真实 memoria 的 INSERT OR IGNORE + 无条件回读同语义。
+    pub(crate) fn set_revoke_deleted_zero_remaining(&self, n: u32) {
+        *self.shared.revoke_deleted_zero_remaining.lock().unwrap() = n;
+    }
+
+    /// 预置某身份在库内的当前徽章（固定假哨兵，供「旧凭据是否被回传」断言）。
+    /// 行存在时 register_agent 回读该旧徽章；deleted≥1 的 agent_revoke 会把
+    /// 它删掉，此后 register 才发新徽章。
+    pub(crate) fn set_live_badge(&self, agent_id: &str, badge: &str) {
+        self.shared
+            .live_badges
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string(), badge.to_string());
+    }
+
+    /// 让指定工具返回 JSON-RPC error（模拟传输层失败）。
+    pub(crate) fn set_transport_fail(&self, tool: &str) {
+        self.shared
+            .transport_fail
+            .lock()
+            .unwrap()
+            .insert(tool.to_string());
+    }
+
+    /// 登记「库里 permission=admin」的非字面 admin 身份：get_allowed_ns
+    /// 对其回 ["*"]（真实 memoria 同口径）。
+    pub(crate) fn mark_star_identity(&self, agent_id: &str) {
+        self.shared
+            .star_ns_agents
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string());
+    }
+
+    /// 关掉字面 admin 的 ["*"]（默认开）。P2-C 专用：关掉后 admin 身份只
+    /// 拿普通 ns，`caller_id == "admin"` 这半条闸门成为唯一放行理由。
+    pub(crate) fn clear_admin_tag_star(&self) {
+        *self.shared.admin_tag_star.lock().unwrap() = false;
+    }
+
+    /// 让 agent_revoke 返回指定 status（模拟非 revoked 的异常形状）。
+    pub(crate) fn set_revoke_status_override(&self, status: &str) {
+        *self.shared.revoke_status_override.lock().unwrap() = Some(status.to_string());
+    }
+
+    /// 让 agent_update 连续失败 n 次（模拟权限回补失败）。
+    pub(crate) fn set_update_fail_remaining(&self, n: u32) {
+        *self.shared.update_fail_remaining.lock().unwrap() = n;
+    }
+
     fn spawn_inner(agent_list: Vec<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake memoria");
         let addr = format!("http://{}", listener.local_addr().expect("fake addr"));
@@ -197,6 +358,24 @@ impl FakeMemoria {
             register_badge_override: Mutex::new(None),
             agent_list_fail: Mutex::new(false),
             agent_list_malformed: Mutex::new(false),
+            agent_list_admin_id: Mutex::new(Vec::new()),
+            audit_rate_limited_seen: Mutex::new(false),
+            audit_rotated_seen: Mutex::new(false),
+            audit_rotate_failed_seen: Mutex::new(false),
+            rotate_agent: Mutex::new(None),
+            rotate_register_args: Mutex::new(Vec::new()),
+            rotate_update_args: Mutex::new(Vec::new()),
+            register_fail_remaining: Mutex::new(0),
+            revoke_deleted_zero_remaining: Mutex::new(0),
+            transport_fail: Mutex::new(HashSet::new()),
+            live_badges: Mutex::new(HashMap::new()),
+            audit_rotate_partial_seen: Mutex::new(false),
+            audit_rotate_denied_seen: Mutex::new(false),
+            audit_reasons: Mutex::new(HashSet::new()),
+            revoke_status_override: Mutex::new(None),
+            update_fail_remaining: Mutex::new(0),
+            star_ns_agents: Mutex::new(HashSet::new()),
+            admin_tag_star: Mutex::new(true),
         });
         let srv = shared.clone();
         std::thread::spawn(move || {
@@ -240,8 +419,9 @@ pub(crate) fn handle_conn(
     };
     let header_text = String::from_utf8_lossy(&buf[..header_end]);
     let mut content_length = 0usize;
-    // 仅在本次分发中使用（get_allowed_ns 布尔判定），不进入任何记录。
+    // 仅在本次分发中使用（布尔判定），不进入任何记录。
     let mut x_agent_key = String::new();
+    let mut x_agent_id = String::new();
     for line in header_text.lines() {
         let Some((k, v)) = line.split_once(':') else { continue };
         let k = k.trim();
@@ -250,6 +430,8 @@ pub(crate) fn handle_conn(
             content_length = v.parse().unwrap_or(0);
         } else if k.eq_ignore_ascii_case("x-agent-key") {
             x_agent_key = v.to_string();
+        } else if k.eq_ignore_ascii_case("x-agent-id") {
+            x_agent_id = v.to_string();
         }
     }
     let body_end = header_end.saturating_add(content_length);
@@ -266,7 +448,7 @@ pub(crate) fn handle_conn(
         Ok(v) => v,
         Err(_) => return Ok(()),
     };
-    let resp = dispatch(shared, &req, &x_agent_key);
+    let resp = dispatch(shared, &req, &x_agent_key, &x_agent_id);
 
     let payload = resp.to_string();
     let head = format!(
@@ -288,6 +470,7 @@ pub(crate) fn dispatch(
     shared: &Arc<FakeShared>,
     req: &serde_json::Value,
     x_agent_key: &str,
+    x_agent_id: &str,
 ) -> serde_json::Value {
     match req["method"].as_str().unwrap_or("") {
         "initialize" => {
@@ -298,19 +481,43 @@ pub(crate) fn dispatch(
             let tool = req["params"]["name"].as_str().unwrap_or("");
             shared.methods.lock().unwrap().push(tool.to_string());
             let args = &req["params"]["arguments"];
+            // 传输层失败模拟：该工具名登记过就直接回 JSON-RPC error
+            // （mcp_client 侧 call_json 得到 Err，对应 handler 的 Err 分支）。
+            if shared.transport_fail.lock().unwrap().contains(tool) {
+                return serde_json::json!({"jsonrpc":"2.0","id":1,
+                    "error":{"code":-32000,"message":"simulated transport failure"}});
+            }
             match tool {
                 "get_allowed_ns" => {
                     // 只记布尔判定，绝不记 key 的值。
                     let key_ok = x_agent_key == TEST_KEY;
                     shared.get_allowed_ns_key_ok.lock().unwrap().push(key_ok);
-                    let allowed = if key_ok {
-                        serde_json::json!(["agent/office-agent"])
-                    } else {
+                    // P2-4：按呈现身份区分授权面。真实 memoria 对
+                    // permission=admin 的身份回 ["*"]
+                    // （memoria-open/src/auth.rs 350-354），普通身份回自身 ns。
+                    // 假服务同构：字面 admin（可用 admin_tag_star 关掉）或登记过的
+                    // 通配身份 + 有效 key → ["*"]；其余有效 key → 普通 ns；
+                    // key 无效 → 空。
+                    let star = key_ok
+                        && ((x_agent_id == ADMIN_TAG
+                            && *shared.admin_tag_star.lock().unwrap())
+                            || shared.star_ns_agents.lock().unwrap().contains(x_agent_id));
+                    let allowed = if !key_ok {
                         serde_json::json!([])
+                    } else if star {
+                        serde_json::json!(["*"])
+                    } else {
+                        serde_json::json!(["agent/office-agent"])
                     };
                     mcp_ok(serde_json::json!({"allowed_ns": allowed}).to_string())
                 }
                 "agent_list" => {
+                    // 只记布尔判定（X-Agent-Id 是否 admin），不记请求头的值。
+                    shared
+                        .agent_list_admin_id
+                        .lock()
+                        .unwrap()
+                        .push(x_agent_id == ADMIN_TAG);
                     if *shared.agent_list_malformed.lock().unwrap() {
                         // status 仍是 ok，但 agents 混入非对象行：专打「解析不了
                         // 绝不算不存在」的形状校验。首行是 decoy（别的身份）。
@@ -323,35 +530,170 @@ pub(crate) fn dispatch(
                             serde_json::json!({"status":"error","message":"simulated agent_list failure"}).to_string(),
                         );
                     }
-                    let agents: Vec<serde_json::Value> = shared
+                    let mut agents: Vec<serde_json::Value> = shared
                         .agent_list
                         .lock()
                         .unwrap()
                         .iter()
                         .map(|id| serde_json::json!({"agent_id": id}))
                         .collect();
+                    if let Some((id, dn, ns, perm)) =
+                        shared.rotate_agent.lock().unwrap().clone()
+                    {
+                        // 轮换档案行：补全 agent_list 真实返回的四个字段。
+                        agents.retain(|a| a["agent_id"].as_str() != Some(id.as_str()));
+                        agents.push(serde_json::json!({
+                            "agent_id": id,
+                            "display_name": dn,
+                            "namespace": ns,
+                            "permission": perm,
+                            "registered_at": "2026-01-01T00:00:00",
+                        }));
+                    }
                     mcp_ok(
                         serde_json::json!({"status":"ok","agents":agents}).to_string(),
                     )
                 }
                 "register_agent" => {
                     let target = args["agent_id"].as_str().unwrap_or("");
-                    let override_badge = shared.register_badge_override.lock().unwrap().clone();
-                    let badge = if let Some(b) = override_badge {
-                        b
-                    } else if target == ADMIN_TAG {
-                        // 存量 admin：memoria 会把库内凭据原样回传。此处只回一个
-                        // 固定的假值哨兵进响应，绝不回显收到的 X-Agent-Key——
-                        // 测试进程的环境里可能有真实的管理密钥。
-                        "test-badge-admin-stand-in".to_string()
-                    } else if target == TAG_ID {
-                        MINTED_BADGE.to_string()
-                    } else {
-                        "test-badge-minted-other".to_string()
+                    // 只记档案字段（非密钥、非请求头），供「重建参数带回原字段」断言。
+                    shared.rotate_register_args.lock().unwrap().push((
+                        args["display_name"].as_str().unwrap_or("").to_string(),
+                        args["namespace"].as_str().unwrap_or("").to_string(),
+                        args["permission"].as_str().unwrap_or("").to_string(),
+                    ));
+                    // 重签失败模拟：配置的连续前 N 次返回 error。
+                    {
+                        let mut remaining = shared.register_fail_remaining.lock().unwrap();
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            return mcp_ok(serde_json::json!({
+                                "status": "error",
+                                "message": "simulated register failure"
+                            }).to_string());
+                        }
+                    }
+                    // P2-5：建模真实 memoria 的行状态语义——register_agent 是
+                    // INSERT OR IGNORE + 无条件回读（memoria-open/src/auth.rs
+                    // 99-126）：行还在（目标在 live 表里）→ 回传库内旧徽章；
+                    // 行已删 → 发新徽章并登记 live。徽章值全是固定假哨兵。
+                    let stale = shared.live_badges.lock().unwrap().get(target).cloned();
+                    let badge = match stale {
+                        Some(b) => b,
+                        None => {
+                            let override_badge =
+                                shared.register_badge_override.lock().unwrap().clone();
+                            let minted = if let Some(b) = override_badge {
+                                b
+                            } else if target == ADMIN_TAG {
+                                // 存量 admin：memoria 会把库内凭据原样回传。此处只回一个
+                                // 固定的假值哨兵进响应，绝不回显收到的 X-Agent-Key——
+                                // 测试进程的环境里可能有真实的管理密钥。
+                                "test-badge-admin-stand-in".to_string()
+                            } else if target == TAG_ID {
+                                MINTED_BADGE.to_string()
+                            } else {
+                                "test-badge-minted-other".to_string()
+                            };
+                            shared
+                                .live_badges
+                                .lock()
+                                .unwrap()
+                                .insert(target.to_string(), minted.clone());
+                            minted
+                        }
                     };
                     mcp_ok(
                         serde_json::json!({"status":"registered","badge":badge}).to_string(),
                     )
+                }
+                "agent_revoke" => {
+                    // P2-5：建模真实 memoria 的 deleted 信号——DELETE 失败被
+                    // `.unwrap_or(0)` 吞成 0，且无论删没删都回 status revoked
+                    // （memoria-open/src/mcp_server.rs 2985-2994）。
+                    let target = args["agent_id"].as_str().unwrap_or("");
+                    let deleted = {
+                        let mut remaining = shared.revoke_deleted_zero_remaining.lock().unwrap();
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            0u64
+                        } else {
+                            1u64
+                        }
+                    };
+                    if deleted >= 1 {
+                        // 删行 → 该身份不再持有真实凭据。
+                        shared.live_badges.lock().unwrap().remove(target);
+                    }
+                    let status = shared
+                        .revoke_status_override
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| "revoked".to_string());
+                    mcp_ok(serde_json::json!({
+                        "status": status,
+                        "agent_id": target,
+                        "deleted": deleted
+                    }).to_string())
+                }
+                "agent_update" => {
+                    // 只记档案字段，供权限回补断言；不含密钥/请求头。
+                    shared.rotate_update_args.lock().unwrap().push((
+                        args["namespace"].as_str().unwrap_or("").to_string(),
+                        args["permission"].as_str().unwrap_or("").to_string(),
+                    ));
+                    // 权限回补失败模拟：配置的连续前 N 次返回 error 形状。
+                    {
+                        let mut remaining = shared.update_fail_remaining.lock().unwrap();
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            return mcp_ok(serde_json::json!({
+                                "status": "error",
+                                "message": "simulated update failure"
+                            }).to_string());
+                        }
+                    }
+                    mcp_ok(serde_json::json!({
+                        "status": "updated",
+                        "agent_id": args["agent_id"].as_str().unwrap_or(""),
+                        "display_name": args["display_name"].as_str().unwrap_or(""),
+                        "namespace": args["namespace"].as_str().unwrap_or(""),
+                        "permission": args["permission"].as_str().unwrap_or("")
+                    }).to_string())
+                }
+                "memory_observe" => {
+                    // 审计写入：只做动作名存在性判定（布尔），不存审计正文。
+                    let detail = req["params"]["arguments"]["params"]["detail"]
+                        .as_str()
+                        .unwrap_or("");
+                    if detail.contains("register_rate_limited") {
+                        *shared.audit_rate_limited_seen.lock().unwrap() = true;
+                    }
+                    if detail.contains("agent_badge_rotated") {
+                        *shared.audit_rotated_seen.lock().unwrap() = true;
+                    }
+                    if detail.contains("agent_badge_rotate_failed") {
+                        *shared.audit_rotate_failed_seen.lock().unwrap() = true;
+                    }
+                    if detail.contains("agent_badge_rotate_partial") {
+                        *shared.audit_rotate_partial_seen.lock().unwrap() = true;
+                    }
+                    if detail.contains("agent_badge_rotate_denied") {
+                        *shared.audit_rotate_denied_seen.lock().unwrap() = true;
+                    }
+                    // 记录出现过的 reason token（我方固定写法 reason=<短词>），
+                    // 同一动作名下多个失败分支靠它区分。
+                    if let Some(pos) = detail.find("reason=") {
+                        let tok: String = detail[pos + "reason=".len()..]
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != ',')
+                            .collect();
+                        if !tok.is_empty() {
+                            shared.audit_reasons.lock().unwrap().insert(tok);
+                        }
+                    }
+                    mcp_ok(serde_json::json!({"ok": true}).to_string())
                 }
                 _ => serde_json::json!({"jsonrpc":"2.0","id":1,
                     "error":{"code":-32601,"message":"unknown tool"}}),
