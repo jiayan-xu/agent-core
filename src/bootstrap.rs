@@ -207,6 +207,8 @@ pub(crate) fn spawn_server(
                 // P4：Resource Gateway 工具限流（内存计数）
                 assistant_tool_quota: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
+                // P2-7：轮换端点并发互斥（低频管理操作，一把全局锁足够）。
+                rotate_lock: tokio::sync::Mutex::new(()),
             });
 
             // P2 服务保活（2026-10-22）：配置空表则完全不启动循环 → 零行为变化。
