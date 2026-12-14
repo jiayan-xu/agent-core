@@ -485,6 +485,46 @@ pub(crate) async fn handle_documents_archive(
     }
 }
 
+/// 注册入口的存在性预检：用管理客户端直接调 memoria 的 agent_list，
+/// 在返回列表里按 agent_id 精确匹配。
+///
+/// 不走 `crate::auth::dept_registry` 的缓存：其 TTL 为 300 秒且刷新失败会
+/// 退回旧快照，两样都会漏判刚注册的身份。每次预检直接调一次 agent_list。
+/// status 不是 ok，或取不到 agents 数组，或任一 agent 行形状不合法，
+/// 一律 Err（解析不了绝不算不存在）。
+pub(crate) async fn memoria_agent_exists(
+    st: &Arc<AppState>,
+    agent_id: &str,
+    admin_key: &str,
+) -> Result<bool, String> {
+    let (server, cfg_admin) = {
+        let cfg = st.config.lock().await;
+        (cfg.server.clone(), cfg.memoria_admin_key.clone())
+    };
+    let client = memoria_proxy_client(&server, &cfg_admin);
+    // 与 register_agent 对齐鉴权面：memoria 侧 agent_list 读 args.admin_key
+    // 做 body key 兜底，不传则密钥漂移时预检恒 Err、入职通道整体死亡。
+    let v = client
+        .call_json("agent_list", &serde_json::json!({"admin_key": admin_key}))
+        .await
+        .map_err(|e| format!("agent_list 调用失败: {e}"))?;
+    if v.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return Err("agent_list 响应 status 非 ok".to_string());
+    }
+    let agents = v
+        .get("agents")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "agent_list 响应缺少 agents 数组".to_string())?;
+    if agents.iter().any(|a| {
+        !a.is_object() || a.get("agent_id").and_then(|x| x.as_str()).is_none()
+    }) {
+        return Err("agent_list 响应含畸形 agent 行".to_string());
+    }
+    Ok(agents.iter().any(|a| {
+        a.get("agent_id").and_then(|x| x.as_str()) == Some(agent_id)
+    }))
+}
+
 pub(crate) async fn handle_register(
     State(st): State<Arc<AppState>>,
     Json(req): Json<RegisterRequest>,
@@ -540,12 +580,70 @@ pub(crate) async fn handle_register(
     // 注册到 Memoria — admin_key 作参数；MCP 身份用 jarvis/admin 配对客户端
     let cfg_admin = st.config.lock().await.memoria_admin_key.clone();
     let admin_key = env_memoria_admin_key(&cfg_admin);
-    // P0 修复：以 jarvis（或 admin）配对身份代理注册，
-    // 禁止 cfg.agent_id="user" + jarvis badge（Memoria -32001）。
     let server = {
         let cfg = st.config.lock().await;
         cfg.server.clone()
     };
+    // 残余风险 1：预检与注册之间有一个很小的竞态窗口。两个请求同时注册
+    // 同一个新身份时，后到的一方可能拿到先到一方的凭据。窗口是毫秒级，且
+    // 要求攻击者恰好猜中别人此刻正在注册的部门与姓名。彻底的修法在 memoria
+    // 侧，让 register_agent 对已存在身份返回错误。那要动 memoria 的启动
+    // 自举，另案。
+    //
+    // 残余风险 2：预检用的 agent_list 不含归档行，真实 SQL 在
+    // C:\services\memoria-open\src\mcp_server.rs 2948-2951。已归档的身份
+    // 会被预检判成不存在，memoria 的 register_agent 仍会回传它的凭据。该凭据
+    // 在 memoria 侧被 authenticate 以 agent archived 拒绝，见
+    // C:\services\memoria-open\src\auth.rs 336-337，身份恢复之前用不了。
+    // 这是残余风险，不是敞口。不在单元 C 里加注册后复核，因为新身份注册后
+    // get_allowed_ns 是否必然成功无法对线上验证，注册入口是同事入网的唯一
+    // 通道，不能拿它冒险。
+    //
+    // 存在性预检：admin_key 为空时不做预检，保持原路径，直接落到原有的
+    // 失败响应。预检不走 dept_registry 缓存，每次直接调一次 agent_list。
+    let preflight = if admin_key.is_empty() {
+        Ok(false)
+    } else {
+        memoria_agent_exists(&st, &agent_id, &admin_key).await
+    };
+    match preflight {
+        Ok(true) => {
+            // 已存在身份：不调 register_agent、不写 auth_cache。
+            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            audit
+                .log_identity(
+                    &agent_id,
+                    "register_rejected_existing",
+                    &format!("name={}, department={}", &name, &department),
+                )
+                .await;
+            return Json(RegisterResponse {
+                ok: false,
+                agent_id: String::new(),
+                badge_token: String::new(),
+                namespace: String::new(),
+                error: Some("该身份已注册。请改用登录，或联系管理员修复档案".into()),
+            });
+        }
+        Err(e) => {
+            // fail-closed：上游错误只进审计（AuditLogger 内部会脱敏），
+            // 绝不回给调用方，响应只给固定的用户文案。
+            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            audit
+                .log_identity(&agent_id, "register_failed_preflight", &e)
+                .await;
+            return Json(RegisterResponse {
+                ok: false,
+                agent_id: String::new(),
+                badge_token: String::new(),
+                namespace: String::new(),
+                error: Some("Memoria 暂不可用，稍后再试".into()),
+            });
+        }
+        Ok(false) => {}
+    }
+    // P0 修复：以 jarvis（或 admin）配对身份代理注册，
+    // 禁止 cfg.agent_id="user" + jarvis badge（Memoria -32001）。
     let mcp = memoria_proxy_client(&server, &cfg_admin);
     // P0 修复：Memoria 的 register_agent 会自行生成 badge 并在响应里返回；
     // 必须用它作为后续鉴权 key，否则客户端拿本地随机 token 与 Memoria 存值对不上 → -32001。
@@ -1368,5 +1466,270 @@ mod documents_archive_whitelist_tests {
             resolve_archive_path(&root, &root.join("REPORT.pdf").to_string_lossy());
         assert!(via_upper.is_ok(), "大小写变体应经 canonicalize 归一后命中");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// 单元 C 失败用例：/api/register 不得回传已存在身份的凭据
+/// （SPEC_auth_xtag.md 第 5b 节，测试先行部分）。
+///
+/// 测试设施取自 crate::test_support（由 src/auth.rs 的 xtag_gate_tests
+/// 原样搬出）。安全闸（硬要求）：构造完 AppState 之后、调用 handle_register
+/// 之前必须立刻调用 assert_safe_server，Config.server 绝不许落回
+/// 缺省的生产 memoria。假 memoria 只记录方法名与布尔判定，
+/// 断言消息不放任何 key 的值、缓存值或请求体。
+#[cfg(test)]
+mod register_preflight_tests {
+    use axum::extract::State;
+    use axum::Json;
+
+    use crate::test_support::{assert_safe_server, build_state, FakeMemoria};
+
+    use super::{handle_register, RegisterRequest, RegisterResponse};
+
+    /// handle_register 拼出的既有身份名（COMPANY_department_name）。
+    const EXISTING_AGENT_ID: &str = "cs-pufa-2nd-thermal_engineering_zhangsan";
+    /// 假 memoria 对既有身份回传的假 badge（模拟库内真实凭据）。
+    const EXISTING_BADGE: &str = "test-badge-existing";
+    /// 假 memoria 对新身份回传的假 badge（FakeMemoria register_agent 默认分支）。
+    const NEW_BADGE: &str = "test-badge-minted-other";
+    /// 用例 5 的目标身份名（COMPANY_department_name；与假服务畸形载荷首行 decoy 一致）。
+    const TARGET_AGENT_ID: &str = "cs-pufa-2nd-thermal_engineering_zhaoliu";
+
+    /// 最小 RegisterRequest：handle_register 只消费 department / name 等清洗字段。
+    fn register_req(department: &str, name: &str) -> RegisterRequest {
+        RegisterRequest {
+            name: name.to_string(),
+            department: department.to_string(),
+            company: "cs-pufa-2nd-thermal".to_string(),
+            project: String::new(),
+            div: String::new(),
+            display_name: String::new(),
+            department_display: String::new(),
+        }
+    }
+
+    /// 用例 1（先红后绿）：已存在身份不得经 /api/register 领到凭据。
+    /// badge_token 断言排在 ok 之前：修之前这条红在 badge_token 不为空上。
+    #[tokio::test]
+    async fn register_existing_identity_returns_no_badge() {
+        let fake = FakeMemoria::spawn_with_agents(&[EXISTING_AGENT_ID]);
+        fake.set_register_badge_override(EXISTING_BADGE);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let resp: RegisterResponse = handle_register(
+            State(env.st.clone()),
+            Json(register_req("engineering", "zhangsan")),
+        )
+        .await
+        .0;
+
+        let badge_empty = resp.badge_token.is_empty();
+        assert!(
+            badge_empty,
+            "existing identity must not receive a badge (badge_empty={badge_empty})"
+        );
+        let ok = resp.ok;
+        assert!(!ok, "existing identity registration must be rejected (ok={ok})");
+
+        let saw_register = fake
+            .shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == "register_agent");
+        assert!(
+            !saw_register,
+            "fake memoria must not receive register_agent (saw={saw_register})"
+        );
+
+        let cached = env
+            .st
+            .auth_cache
+            .lock()
+            .await
+            .contains_key(EXISTING_AGENT_ID);
+        assert!(
+            !cached,
+            "auth_cache must not contain the existing identity (contains={cached})"
+        );
+    }
+
+    /// 用例 2（回归守护）：新身份仍应拿到假服务发的假 badge。改前改后都绿。
+    #[tokio::test]
+    async fn register_new_identity_still_returns_badge() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let resp: RegisterResponse = handle_register(
+            State(env.st.clone()),
+            Json(register_req("engineering", "lisi")),
+        )
+        .await
+        .0;
+        let ok = resp.ok;
+        assert!(ok, "new identity registration must succeed (ok={ok})");
+        let badge_ok = resp.badge_token == NEW_BADGE;
+        assert!(
+            badge_ok,
+            "new identity must receive the minted badge (badge_ok={badge_ok})"
+        );
+    }
+
+    /// 用例 3：预检不可达时 fail-closed（ok 假、badge 空）。
+    /// 改前改后都绿（改前 register_agent 同样打不通），如实申报无独立红灯。
+    #[tokio::test]
+    async fn register_fails_closed_when_preflight_unreachable() {
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let resp: RegisterResponse = handle_register(
+            State(env.st.clone()),
+            Json(register_req("engineering", "wangwu")),
+        )
+        .await
+        .0;
+        let ok = resp.ok;
+        assert!(!ok, "unreachable preflight must fail closed (ok={ok})");
+        let badge_empty = resp.badge_token.is_empty();
+        assert!(
+            badge_empty,
+            "unreachable preflight must not return a badge (badge_empty={badge_empty})"
+        );
+    }
+
+    /// 用例 4（源码锚定）：handle_register 里预检 memoria_agent_exists 必须
+    /// 早于 register_agent。锚点与目标字面量均用 concat! 分段拼接，
+    /// 避免本测试自身字面量自匹配（同时不破坏同文件
+    /// register_escalation_regression_tests 的锚点命中次数断言）。
+    #[test]
+    fn register_preflight_calls_agent_exists_before_register_agent() {
+        const SOURCE: &str = include_str!("identity.rs");
+        let start_anchor: &str = concat!("pub(crate) async fn ", "handle_register(");
+        let end_anchor: &str = concat!("struct Agent", "RepairRequest");
+        // 取调用处带引号的工具名字面量，绕开函数体注释里先出现的无引号字样。
+        let register_needle: &str = concat!("\"", "register_agent", "\"");
+        let exists_needle: &str = concat!("memoria_agent_exists", "(");
+        let body: &str = SOURCE
+            .split(start_anchor)
+            .nth(1)
+            .expect("handle_register definition")
+            .split(end_anchor)
+            .next()
+            .expect("handle_register body end anchor");
+        assert!(
+            !body.is_empty(),
+            "未能定位 handle_register 函数体（测试护栏自身失效，请检查锚点字符串）"
+        );
+        let register_pos = body
+            .find(register_needle)
+            .expect("register_agent call site in handle_register");
+        let exists_pos = body
+            .find(exists_needle)
+            .expect("handle_register must call memoria_agent_exists before register_agent");
+        assert!(
+            exists_pos < register_pos,
+            "memoria_agent_exists must be called before register_agent (exists_pos={exists_pos}, register_pos={register_pos})"
+        );
+    }
+
+    /// 用例 5：agent_list 返回非 ok 时必须 fail-closed——不调 register_agent、
+    /// 不回凭据、不写 auth_cache。本用例让字面 M5（Err 分支删掉早退、落空
+    /// 继续走注册）变红：注册分支在本用例里是可达且会发假 badge 的。
+    #[tokio::test]
+    async fn register_fails_closed_when_agent_list_errors() {
+        let fake = FakeMemoria::spawn();
+        fake.set_agent_list_fail(true);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let resp: RegisterResponse = handle_register(
+            State(env.st.clone()),
+            Json(register_req("engineering", "zhaoliu")),
+        )
+        .await
+        .0;
+
+        let ok = resp.ok;
+        assert!(!ok, "agent_list error must fail closed (ok={ok})");
+        let badge_empty = resp.badge_token.is_empty();
+        assert!(
+            badge_empty,
+            "agent_list error must not return a badge (badge_empty={badge_empty})"
+        );
+
+        let saw_register = fake
+            .shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == "register_agent");
+        assert!(
+            !saw_register,
+            "fake memoria must not receive register_agent (saw={saw_register})"
+        );
+
+        let cached = env
+            .st
+            .auth_cache
+            .lock()
+            .await
+            .contains_key(TARGET_AGENT_ID);
+        assert!(
+            !cached,
+            "auth_cache must not contain the identity (contains={cached})"
+        );
+    }
+
+    /// 用例 6：agent_list 含畸形 agent 行时必须 fail-closed。任一行不是对象、
+    /// 或缺字符串 agent_id，形状校验即失败——绝不允许把「解析不了」当成
+    /// 「不存在」并放行 register_agent。
+    #[tokio::test]
+    async fn register_fails_closed_on_malformed_agent_list() {
+        let fake = FakeMemoria::spawn();
+        fake.set_agent_list_malformed(true);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let resp: RegisterResponse = handle_register(
+            State(env.st.clone()),
+            Json(register_req("engineering", "sunqi")),
+        )
+        .await
+        .0;
+
+        let ok = resp.ok;
+        assert!(!ok, "malformed agent_list must fail closed (ok={ok})");
+        let badge_empty = resp.badge_token.is_empty();
+        assert!(
+            badge_empty,
+            "malformed agent_list must not return a badge (badge_empty={badge_empty})"
+        );
+
+        let saw_register = fake
+            .shared
+            .methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str() == "register_agent");
+        assert!(
+            !saw_register,
+            "fake memoria must not receive register_agent (saw={saw_register})"
+        );
+
+        let (cached_decoy, cached_new) = {
+            let cache = env.st.auth_cache.lock().await;
+            (
+                cache.contains_key(TARGET_AGENT_ID),
+                cache.contains_key("cs-pufa-2nd-thermal_engineering_sunqi"),
+            )
+        };
+        assert!(
+            !cached_decoy,
+            "auth_cache must not contain the decoy identity (contains={cached_decoy})"
+        );
+        assert!(
+            !cached_new,
+            "auth_cache must not contain the identity (contains={cached_new})"
+        );
     }
 }
