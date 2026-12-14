@@ -257,16 +257,8 @@ pub(crate) async fn handle_sessions(
     Json(serde_json::json!({"sessions": sessions}))
 }
 
-/// 协作收件箱（A2A）：拉取调用者身份下的规范化信封，支持 type/scope 过滤与未读计数。
-/// 读操作，沿用 authenticate 中间件（x-agent-id / x-agent-key）。
-/// 解析转发给 Memoria 的有效调用者密钥。
-///
-/// PFAiX legacy 模式只发 `x-user-tag`（随机安装ID）。2026-12-14 鉴权修复之后，
-/// 缺省开关下安装态请求同样必须携带有效 `x-agent-key`，否则在 `authenticate` 即 401，
-/// 不会再触发自动开户（仅 `XTAG_REQUIRE_KEY=0` 紧急回滚时恢复旧自动开户）。此处两级解析：
-///   1) `auth_cache` 中已校验身份的 badge（登录成功或 `/api/register` 新注册后写入）；
-///   2) 请求头 `x-agent-key`（`authenticate` 已据此成功鉴权）。
-/// 原第三级「以 admin 身份代注册并取回 badge」已删，见 `resolve_caller_memoria_key`。
+/// 读取指定会话的消息列表：打开 `harness.db` 的 chat_history，先按调用方
+/// 命名空间校验归属（`caller_ns_covers`），不归属则返回空列表。
 pub(crate) async fn handle_session_load(
     State(_st): State<Arc<AppState>>,
     Extension(ctx): Extension<AuthContext>,
@@ -781,6 +773,11 @@ pub(crate) async fn handle_v1_chat(
 /// 写入 auth_cache 的 badge（作用域=其个人 NS，与代理路径同权，无越权放大）。
 /// 缺省开关下不再自动开户：安装态只带 x-user-tag 的请求在中间件即 401
 /// （仅 `XTAG_REQUIRE_KEY=0` 紧急回滚时恢复旧自动开户）。
+///
+/// 有效调用者密钥由 `resolve_caller_memoria_key` 两级解析：
+///   1) `auth_cache` 中已校验身份的 badge（登录成功或 `/api/register` 新注册后写入）；
+///   2) 请求头 `x-agent-key`（`authenticate` 已据此成功鉴权）。
+/// 原第三级「以 admin 身份代注册并取回 badge」已删，见 `resolve_caller_memoria_key`。
 pub(crate) async fn handle_memoria_info(
     State(st): State<Arc<AppState>>,
     Extension(ctx): Extension<AuthContext>,
@@ -792,7 +789,7 @@ pub(crate) async fn handle_memoria_info(
     // authenticate 校验的自身凭证。
     let key = crate::handlers::collab::resolve_caller_memoria_key(&st, &ctx.agent_id, &headers).await;
     let hint = if key.is_empty() {
-        "尚未取得凭证——先在对话里发一条消息完成注册，再回来点「获取 KEY」"
+        "尚未取得凭证——请先在设置页完成身份注册，再回来点「获取 KEY」"
     } else {
         ""
     };

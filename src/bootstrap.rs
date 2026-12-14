@@ -206,6 +206,7 @@ pub(crate) fn spawn_server(
                 assistant_platform,
                 // P4：Resource Gateway 工具限流（内存计数）
                 assistant_tool_quota: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
             });
 
             // P2 服务保活（2026-10-22）：配置空表则完全不启动循环 → 零行为变化。
@@ -479,8 +480,10 @@ pub(crate) fn spawn_server(
                         match tokio::net::TcpListener::bind(&b).await {
                             Ok(l) => {
                                 println!("✓ PFAiX 局域网更新通道(+NS注册): http://{}/updates/pfaix/", &b);
-                                if let Err(e) =
-                                    axum::serve(l, crate::routes::build_updates_only_router(lan_state)).await
+                                // 带 ConnectInfo：注册限流需要对端 IP 分桶。
+                                let maker = crate::routes::build_updates_only_router(lan_state)
+                                    .into_make_service_with_connect_info::<std::net::SocketAddr>();
+                                if let Err(e) = axum::serve(l, maker).await
                                 {
                                     eprintln!("✗ 局域网更新通道 {} 异常终止: {}", b, e);
                                 }
@@ -508,7 +511,9 @@ pub(crate) fn spawn_server(
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
             };
-            if let Err(e) = axum::serve(listener, app)
+            // 带 ConnectInfo：注册限流需要对端 IP 分桶。
+            let maker = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            if let Err(e) = axum::serve(listener, maker)
                 .with_graceful_shutdown(shutdown)
                 .await
             {
