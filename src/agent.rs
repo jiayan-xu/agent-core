@@ -33,10 +33,14 @@ pub const CONFIRM_PREFIXES: &[&str] = &["确认", "同意", "批准", "执行吧
 /// 与 `std::process::id()` 拼成唯一临时名 `meetings.tmp.<pid>.<计数>`，每次写入都落在新文件上，
 /// 崩溃残留的陈旧 tmp 不再阻塞后续落盘（固定名 + create_new 的可恢复性回归，见 write_meetings_file）。
 static WRITE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 同人别名收件箱缓存（2026-11-16）：agent_id → 同 display_name 的其他注册行 id。
+/// 同人别名收件箱缓存（2026-11-16；2026-12-13 值改为带门钥匙二元组）：
+/// agent_id → (同 display_name 的其他注册行 id, 该行 namespace 门钥匙)。
 /// 60s TTL——收件箱 30s 轮询，避免每次请求打 memoria agent_list。
 static COLLAB_ALIAS_CACHE: std::sync::Mutex<
-    Option<(std::time::Instant, std::collections::HashMap<String, Vec<String>>)>,
+    Option<(
+        std::time::Instant,
+        std::collections::HashMap<String, Vec<(String, String)>>,
+    )>,
 > = std::sync::Mutex::new(None);
 /// 别名 badge 缓存（2026-11-16）：agent_id → badge。register_agent 对存量 id
 /// 回传原 badge 且不轮换，可安全缓存；10 分钟 TTL。无此缓存时每轮收件箱轮询
@@ -44,6 +48,41 @@ static COLLAB_ALIAS_CACHE: std::sync::Mutex<
 static COLLAB_BADGE_CACHE: std::sync::Mutex<
     Option<(std::time::Instant, std::collections::HashMap<String, String>)>,
 > = std::sync::Mutex::new(None);
+/// NS 门钥匙解析结果（`COLLAB_INBOX_NS_CACHE` 的缓存值）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NsDoor {
+    /// 已解析到钥匙
+    Key(String),
+    /// 已解析、无可用钥匙。`star_only` = 授予列表含 `*`（超管；memoria 门对含
+    /// `*` 直通，回退必过，属预期）
+    NoKey { star_only: bool },
+    /// 查询失败（RPC 错误，或返回体里没有 allowed_ns 数组）——不写缓存
+    Failed,
+}
+/// 协作收件箱门钥匙解析缓存（2026-12-13）：agent_id → `NsDoor`。
+/// 60s TTL——收件箱 30s 轮询，命中期内不重复打 memoria `get_allowed_ns`；
+/// 只缓存 `Key` / `NoKey` 两个已解析态；`Failed`（查询失败）**不写缓存**，
+/// 下一次调用立刻重试（P2-A：瞬时故障不再被钉满 60s）。
+static COLLAB_INBOX_NS_CACHE: std::sync::Mutex<
+    Option<(std::time::Instant, std::collections::HashMap<String, NsDoor>)>,
+> = std::sync::Mutex::new(None);
+/// 协作收件箱路径管理类调用的单次请求超时（秒）。规则：门钥匙查询
+/// `get_allowed_ns`、注册表查询 `agent_list`、badge 取用 `register_agent`
+/// 三类管理调用走本 5 秒短超时；`a2a_recv`、`a2a_delete` 两类数据读写
+/// 保持 30 秒不动。这些查询均在全局 `st.agent` 锁内执行，对端挂起时必须
+/// 快速失败。重试次数与退避仍由 `McpClient::call` 决定，失败态仍不写缓存。
+const COLLAB_DOOR_TIMEOUT_SECS: u64 = 5;
+/// 别名阶段总时间预算（秒）。四点：一、从 `collab_inbox_merged` 与
+/// `collab_delete_message` 函数入口起计时；二、每处理一个别名之前检查一次；
+/// 三、达到预算就停止处理剩余别名；四、理由：别名数据读写仍是 30 秒客户端，
+/// 对端挂起时逐个串行会把全局锁占用放大 N 倍（23 行别名最坏约 47 分钟），
+/// 健康时 23 个别名只要 1 到 2 秒，预算留了十倍余量。
+const COLLAB_ALIAS_BUDGET_SECS: u64 = 20;
+/// 审批定位时间预算（秒）。四点：一、审批定位由用户点击触发，不在 30 秒轮询
+/// 路径上；二、主读取慢到 20 到 30 秒时仍要能找到别名信箱里的审批信；三、对端
+/// 挂起时仍然封顶，在途的那一个别名读完或超时就停（取 badge 最长 21 秒，读挂起
+/// 最长 121 秒）；四、两个预算都从函数入口计时。
+const COLLAB_APPROVAL_LOCATE_BUDGET_SECS: u64 = 60;
 /// 临时文件写入的自愈重试上限（reviewer round-22 #2 security·low）：create_new 遇 AlreadyExists
 /// （目标被预创建 / 残留）时换下一计数重试，最多本上限次。有界防止本地攻击者预创建大量文件
 /// 无限拖长落盘，同时保留 create_new 防 symlink —— 攻击者需预创建全部上线数量的文件才可能让
@@ -1593,6 +1632,16 @@ struct AgentRunContext {
     did_work: bool,
     /// 工具名 → JSON Schema 映射（参数校验用）
     tool_schemas: HashMap<String, serde_json::Value>,
+}
+
+// 模块级定义：Rust 不允许 struct 声明在 impl 块内；`collab_delete_message`
+// 是 `impl AgentCore` 的方法，故结构体置于该 impl 起始行之前（上方）。
+/// 删除结果。`deleted` 是主身份与别名副本的合计删除数。
+/// `alias_failed` 表示别名侧出现过失败，可能还有副本没删掉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollabDeleteOutcome {
+    pub deleted: u64,
+    pub alias_failed: bool,
 }
 
 impl AgentCore {
@@ -9281,12 +9330,154 @@ let content = format!(
         }
     }
 
+    /// 从 Memoria 命名空间列表里挑一把过 NS 门的钥匙（memoria `auth.rs`
+    /// `check_ns_access` 370-380：admin 或含 `*` 直通，否则 == 或前缀匹配）。
+    ///
+    /// registry `namespace` 列为逗号分隔多段。规则：优先首个 `agent/<非空>` 段
+    /// （拼音名身份如李四 `agent/lisi`）；无 `agent/` 段时取首个非 `*` 的非空段
+    /// （如 `dsh-test` / `default`——门只校验调用方是否被授入该 ns，读取仍按
+    /// 认证 id）；全 `*` 或空 → None，由调用方回退 `agent/{id}`。
+    /// 兼容未按逗号拆分的整串返回（防御旧版/异常响应）。
+    fn ns_door_key(namespaces: &[String]) -> Option<String> {
+        let mut first_other: Option<String> = None;
+        for raw in namespaces {
+            for seg in raw.split(',') {
+                let seg = seg.trim();
+                if seg.is_empty() || seg == "*" {
+                    continue;
+                }
+                if let Some(rest) = seg.strip_prefix("agent/") {
+                    if !rest.is_empty() {
+                        // 私人段优先（拼音名身份如 agent/lisi）
+                        return Some(seg.to_string());
+                    }
+                    continue; // 空 agent/ 段跳过
+                }
+                // 无 agent/ 段：首个非 `*` 段也是一把合规钥匙（memoria 门只做
+                // check_ns_access，读取恒按认证 id）
+                if first_other.is_none() {
+                    first_other = Some(seg.to_string());
+                }
+            }
+        }
+        first_other
+    }
+
+    /// 把 `get_allowed_ns` 的授予列表归类为 `NsDoor`（`ns_door_key` 的三态外层）。
+    ///
+    /// 有可用段 → `Key`；无可用段但列表含 `*` → `NoKey { star_only: true }`
+    /// （超管，门直通）；既无可用段也不含 `*` → `NoKey { star_only: false }`。
+    fn classify_allowed_ns(allowed: &[String]) -> NsDoor {
+        if let Some(key) = Self::ns_door_key(allowed) {
+            return NsDoor::Key(key);
+        }
+        let star_only = allowed
+            .iter()
+            .any(|raw| raw.split(',').any(|seg| seg.trim() == "*"));
+        NsDoor::NoKey { star_only }
+    }
+
+    /// 解析调用方过 memoria NS 门的钥匙（`classify_allowed_ns` → `NsDoor`）。
+    ///
+    /// 经调用方自己的 badge 调 Memoria `get_allowed_ns`——只回授调用方本人的授予，
+    /// 天然不越权；60s 缓存（`COLLAB_INBOX_NS_CACHE`）只存 `Key` / `NoKey`
+    /// 两个已解析态，`Failed`（RPC 错误或响应缺 `allowed_ns` 数组）不写缓存，
+    /// 下一次调用立刻重试（P2-A）。
+    /// **钥匙只用于过门**：memoria `a2a_recv` / `a2a_delete` 门通过后实际按
+    /// `agent/{认证 agent_id}` 读取/删除（`mcp_server.rs` 2667-2682、2696-2733），
+    /// 与传入 namespace 无关。查不到身份 / 无可用段 → `NoKey`，查询失败 →
+    /// `Failed`，由 `collab_door_ns` 回退 `agent/{agent_id}`（原行为，绝不静默
+    /// 读他人 ns）。
+    async fn collab_private_ns(&self, mcp: &McpClient, caller_agent_id: &str) -> NsDoor {
+        {
+            let guard = COLLAB_INBOX_NS_CACHE.lock().unwrap();
+            if let Some((at, map)) = &*guard {
+                if at.elapsed() < std::time::Duration::from_secs(60) {
+                    // 命中即已解析（`Key` / `NoKey`，`Failed` 从不入缓存）
+                    if let Some(result) = map.get(caller_agent_id) {
+                        return result.clone();
+                    }
+                }
+            }
+        }
+        // 查询失败 / 响应缺 allowed_ns 数组 → `Failed`，不写缓存（P2-A）
+        let Ok(val) = mcp.call_json("get_allowed_ns", &serde_json::json!({})).await else {
+            return NsDoor::Failed;
+        };
+        let Some(arr) = val.get("allowed_ns").and_then(|a| a.as_array()) else {
+            return NsDoor::Failed;
+        };
+        let allowed: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect();
+        let door = Self::classify_allowed_ns(&allowed);
+        let mut guard = COLLAB_INBOX_NS_CACHE.lock().unwrap();
+        match guard.as_mut() {
+            // 窗口未过期：并入现有窗口（新 caller 不重置他人 TTL）
+            Some((at, map)) if at.elapsed() < std::time::Duration::from_secs(60) => {
+                map.insert(caller_agent_id.to_string(), door.clone());
+            }
+            // 窗口过期/首见：以本次时刻开新窗口，避免陈旧 instant 永不过期
+            _ => {
+                *guard = Some((
+                    std::time::Instant::now(),
+                    std::collections::HashMap::from([(caller_agent_id.to_string(), door.clone())]),
+                ));
+            }
+        }
+        door
+    }
+
+    /// 保证拿到一把钥匙：`NoKey` / `Failed` 都回退 `agent/{agent_id}`（原行为），
+    /// 并按情形分级留痕（超管 `*` 预期走 debug，其余走 warn）。
+    ///
+    /// 回退仅对 ns 自洽的身份 / 超管 `*` 有效；其余情况 memoria 门会拒绝
+    /// （`-32002 Namespace ... not authorized`）→ handler 502，warn 即该
+    /// 风险的可观测信号。
+    async fn collab_door_ns(&self, mcp: &McpClient, caller_agent_id: &str) -> String {
+        match self.collab_private_ns(mcp, caller_agent_id).await {
+            NsDoor::Key(ns) => ns,
+            NsDoor::NoKey { star_only: true } => {
+                // 预期情形：memoria `check_ns_access` 对含 `*` 的调用方直通
+                tracing::debug!(
+                    target: "collab",
+                    agent_id = ?caller_agent_id,
+                    "Memoria 授予列表仅含 `*`（超管），NS 门直通；回退 agent/{{id}} 当门钥匙"
+                );
+                format!("agent/{}", caller_agent_id)
+            }
+            NsDoor::NoKey { star_only: false } => {
+                tracing::warn!(
+                    target: "collab",
+                    agent_id = ?caller_agent_id,
+                    "Memoria 未授予任何可用命名空间段，回退 agent/{{id}}；非超管将被 NS 门拒绝 → 502"
+                );
+                format!("agent/{}", caller_agent_id)
+            }
+            NsDoor::Failed => {
+                tracing::warn!(
+                    target: "collab",
+                    agent_id = ?caller_agent_id,
+                    "get_allowed_ns 查询失败，回退 agent/{{id}}；失败态不缓存，下次调用重试"
+                );
+                format!("agent/{}", caller_agent_id)
+            }
+        }
+    }
+
     /// 拉取并规范化调用者的 A2A 协作收件箱（按调用者身份，而非服务端自身身份）。
     ///
-    /// 与 `check_inbox`（内部审批轮询，固定读服务端身份 ns）不同，本方法以
-    /// `caller_agent_id` 为收件人向 Memoria `a2a_recv` 查询 `agent/{caller_agent_id}`
-    /// 命名空间下的消息，契合 PFAiX「人各自收件箱」模型。Memoria `a2a_recv` 采用
-    /// SelfOnly 策略，调用方只能读自己的收件箱，天然安全。
+    /// 与 `check_inbox`（内部审批轮询，固定读服务端身份 ns）不同，本方法经调用方
+    /// 自己的 badge 调 `a2a_recv`。**传入的 namespace 只是过 memoria NS 门的钥匙**
+    /// （memoria `mcp_server.rs` 1062-1108 用 `auth::check_ns_access` 校验，
+    /// 不通过返回 `-32002`）；门通过后 `a2a_recv` 实际查询 `agent/{认证 agent_id}`
+    /// （memoria `mcp_server.rs` 2667-2682，SQL 绑定
+    /// `format!("agent/{}", _auth.agent_id)`，与传入 namespace 无关）。钥匙由
+    /// `collab_private_ns` 经 `classify_allowed_ns` 解析为 `NsDoor`，查询失败态
+    /// 不缓存、下次调用立即重试；`collab_door_ns` 对 `NoKey` / `Failed` 回退
+    /// `agent/{caller_agent_id}`。因读取恒按认证 id，调用方只能读自己的收件箱，
+    /// 天然安全，不越权读公司或他人命名空间。
     ///
     /// 返回已规范化的信封数组（兼容结构化 JSON 信封与旧版 `[subject] body` 文本）。
     pub async fn collab_inbox_raw(
@@ -9296,22 +9487,62 @@ let content = format!(
         limit: u32,
     ) -> Result<Vec<serde_json::Value>, String> {
         let mcp = McpClient::new(&self.config.memoria_url, caller_agent_id, caller_agent_key);
+        // 2026-12-13：namespace 只是过门钥匙——拼音名注册身份与 agent_id 不一致，
+        // 固定拼 agent/{id} 被 NS 门拒绝 → handler 502。钥匙取注册表首个 agent/ 段
+        // （无 agent/ 段取首个非 * 段），查不到回退 agent/{id}；读取仍按认证 id。
+        // P2-1：自省查询在全局 agent 锁内执行，单独用短超时客户端；
+        // 地址、身份与密钥与本次收件箱调用完全一致。
+        let door_mcp = McpClient::with_timeout(
+            &self.config.memoria_url,
+            caller_agent_id,
+            caller_agent_key,
+            COLLAB_DOOR_TIMEOUT_SECS,
+        );
+        let inbox_ns = self.collab_door_ns(&door_mcp, caller_agent_id).await;
         let val = mcp
             .call_json(
                 "a2a_recv",
                 &serde_json::json!({
                     "limit": limit,
-                    "namespace": format!("agent/{}", caller_agent_id),
+                    "namespace": inbox_ns,
                 }),
             )
             .await
             .map_err(|e| format!("a2a_recv 失败: {}", e))?;
+        // P3-2（2026-12-13）：memoria DB 错误以 HTTP 200 + JSON-RPC 成功 +
+        // {"status":"error","message":...} 返回（mcp_server.rs 2688-2694），
+        // 不检查会被当成空收件箱。按 collab_send_raw 口径：仅 status=="ok" 成功。
+        if val.get("status").and_then(|s| s.as_str()) != Some("ok") {
+            let msg = val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("memoria 未返回 message");
+            return Err(format!("a2a_recv 业务失败: {}", msg));
+        }
         let msgs = val["messages"].as_array().cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(msgs.len());
         for m in &msgs {
             out.push(Self::map_a2a_message(m));
         }
         Ok(out)
+    }
+
+    /// 合并视图轮询入口，别名阶段预算 20 秒（收件箱每 30 秒轮询一次）。
+    /// 审批定位入口 `collab_find_message` 复用同一实现但传 60 秒，因为审批定位
+    /// 由用户点击触发，不在轮询路径上，不该套用轮询的严预算。
+    pub async fn collab_inbox_merged(
+        &self,
+        caller_agent_id: &str,
+        caller_agent_key: &str,
+        limit: u32,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        self.collab_inbox_merged_with_budget(
+            caller_agent_id,
+            caller_agent_key,
+            limit,
+            std::time::Duration::from_secs(COLLAB_ALIAS_BUDGET_SECS),
+        )
+        .await
     }
 
     // ── 同人别名收件箱合并（2026-11-16，修复「发得出、对方看不到」）──
@@ -9324,40 +9555,97 @@ let content = format!(
     // badge 经 admin 代取（memoria register_agent 对存量 id 回传原 badge、不轮换，
     // 不破坏 office_proxy 会话缓存）；安全边界：仅合并同 display_name 的 id，且
     // 全部为本厂注册身份（agent-core 持 admin key，属受托基础设施操作）。
-    pub async fn collab_inbox_merged(
+    /// 合并视图实现，别名阶段预算由调用方传入（轮询 20 秒 / 审批定位 60 秒）。
+    async fn collab_inbox_merged_with_budget(
         &self,
         caller_agent_id: &str,
         caller_agent_key: &str,
         limit: u32,
+        alias_budget: std::time::Duration,
     ) -> Result<Vec<serde_json::Value>, String> {
+        let alias_budget_started = std::time::Instant::now();
         let mut msgs = self
             .collab_inbox_raw(caller_agent_id, caller_agent_key, limit)
             .await?;
-        for aid in self.collab_alias_ids(caller_agent_id).await {
+        // 甲 P2-1：agent_list 失败按空处理（warn 已在 collab_alias_ns_pairs
+        // 内留痕），只返回主身份收件箱，不报错。
+        let alias_pairs = self
+            .collab_alias_ns_pairs(caller_agent_id)
+            .await
+            .unwrap_or_default();
+        let alias_total = alias_pairs.len();
+        let alias_ids: Vec<String> = alias_pairs.iter().map(|(aid, _)| aid.clone()).collect();
+        for (alias_idx, (aid, door)) in alias_pairs.into_iter().enumerate() {
+            if alias_budget_started.elapsed()
+                >= alias_budget
+            {
+                tracing::warn!(
+                    target: "collab",
+                    caller = ?caller_agent_id,
+                    elapsed_ms = alias_budget_started.elapsed().as_millis() as u64,
+                    done = alias_idx,
+                    skipped = alias_total - alias_idx,
+                    skipped_ids = ?alias_ids[alias_idx..],
+                    "collab_inbox_merged: 别名阶段超出时间预算，停止处理剩余别名，其消息本轮不可见"
+                );
+                break;
+            }
             if let Some(badge) = self.collab_fetch_badge(&aid).await {
                 let mcp = McpClient::new(&self.config.memoria_url, &aid, &badge);
-                if let Ok(val) = mcp
+                // namespace 只是过门钥匙（兄弟行真实私人段可能 ≠ agent/{兄弟 id}，
+                // 钥匙取该行 registry namespace 首个 agent/ 段）；读取固定
+                // agent/{兄弟认证 id}（memoria mcp_server.rs 2667-2682）。
+                match mcp
                     .call_json(
                         "a2a_recv",
-                        &serde_json::json!({
-                            "limit": limit,
-                            // 与全部既有调用点一致显式传 namespace（memoria 工具门
-                            // NamespaceArg 惯例；漏传若网关强制会 -32002 静默 no-op）
-                            "namespace": format!("agent/{}", aid),
-                        }),
+                        &serde_json::json!({ "limit": limit, "namespace": door }),
                     )
                     .await
                 {
-                    if let Some(arr) = val["messages"].as_array() {
-                        for m in arr {
-                            let mapped = Self::map_a2a_message(m);
-                            // 跨别名去重：同 id 只留一条（自发副本等）
-                            if !msgs.iter().any(|x| x["id"] == mapped["id"]) {
-                                msgs.push(mapped);
+                    Ok(val) => {
+                        // 业务失败（memoria DB 错误 = status:"error"）与传输失败
+                        // 同等对待：至少留痕，不再静默当空（与 P3-2 同根因）
+                        if val.get("status").and_then(|s| s.as_str()) != Some("ok") {
+                            let msg = val
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("memoria 未返回 message");
+                            tracing::warn!(
+                                target: "collab",
+                                aid = ?aid,
+                                msg = ?msg,
+                                "collab_inbox_merged: 别名收件箱业务失败，跳过该别名"
+                            );
+                        } else if let Some(arr) = val["messages"].as_array() {
+                            for m in arr {
+                                let mapped = Self::map_a2a_message(m);
+                                // 跨别名去重：同 id 只留一条（自发副本等）
+                                if !msgs.iter().any(|x| x["id"] == mapped["id"]) {
+                                    msgs.push(mapped);
+                                }
                             }
                         }
                     }
+                    Err(e) => {
+                        // 2026-12-13（P1-2）：兄弟行钥匙不对（-32002）等失败此前被
+                        // if let Ok 静默吞掉——拼音名兄弟行永远「看不见」且无任何
+                        // 日志。至少留痕供诊断。
+                        tracing::warn!(
+                            target: "collab",
+                            aid = ?aid,
+                            err = ?e,
+                            "collab_inbox_merged: 别名收件箱读取失败，跳过该别名"
+                        );
+                    }
                 }
+            } else {
+                // 2026-12-13（P2-B）：admin register_agent 抖动取不到 badge 此前
+                // 静默跳过——合并收件箱无提示地少一个别名的全部消息
+                tracing::warn!(
+                    target: "collab",
+                    aid = ?aid,
+                    "collab_inbox_merged: 别名 badge 获取失败，跳过该别名，其消息本轮不可见"
+                );
             }
         }
         // 新在前（与单 ns 的 ORDER BY created_at DESC 一致）；ISO/T 与空格两种
@@ -9371,38 +9659,89 @@ let content = format!(
         Ok(msgs)
     }
 
-    /// 同 display_name 的其他注册行 id（60s TTL 缓存，避免每次轮询打 agent_list）。
-    /// 返回空 = 本人无别名行或注册表不可达（降级为单 ns 收件箱，行为不变）。
+    /// 同 display_name 的其他注册行及其 NS 门钥匙（`agent_id`, `门钥匙`）。
+    ///
+    /// 钥匙 = 该行 `namespace` 字段（agent_list 返回，即 registry namespace 列）
+    /// 按 `ns_door_key` 规则取首个 `agent/` 段（无 `agent/` 段取首个非 `*` 段），
+    /// 取不到回退 `agent/{id}`——兄弟行的真实私人段可能 ≠ 它的 agent_id，
+    /// 拼 `agent/{兄弟 id}` 会被 NS 门拒（P1-2）。读取范围与钥匙无关，恒为
+    /// `agent/{兄弟认证 id}`（memoria `mcp_server.rs` 2667-2682）。
+    ///
+    /// 60s TTL 缓存（`COLLAB_ALIAS_CACHE`，避免每次轮询打 agent_list）。
+    /// 注册表查询任何失败（传输 / JSON-RPC / 业务 status 非 ok）→ `Err`：
+    /// 不写缓存、打 warn，调用方下一次必须回源。查不到本人行属于已解析的空，
+    /// 照旧写缓存并返回 `Ok(vec![])`。
+    /// 读侧 `collab_inbox_merged` 把 `Err` 当空（只看主身份，不报错）；
+    /// 删侧 `collab_delete_message` 把 `Err` 记为别名失败。
     /// 缓存只缓存「已计算过的 caller」；缓存期内新出现的 caller 必须回源计算，
     /// 不能被 unwrap_or_default 短路（多同事轮询场景，除第一人外全部误判无别名）。
-    pub async fn collab_alias_ids(&self, caller_agent_id: &str) -> Vec<String> {
+    async fn collab_alias_ns_pairs(
+        &self,
+        caller_agent_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
         {
             let guard = COLLAB_ALIAS_CACHE.lock().unwrap();
             if let Some((at, map)) = &*guard {
                 if at.elapsed() < std::time::Duration::from_secs(60) {
                     if let Some(v) = map.get(caller_agent_id) {
-                        return v.clone();
+                        return Ok(v.clone());
                     }
                 }
             }
         }
-        let mut out = Vec::new();
-        if let Ok(peers) = self.collab_list_peers().await {
-            let dn = peers
-                .iter()
-                .find(|p| p["agent_id"].as_str() == Some(caller_agent_id))
-                .and_then(|p| p["display_name"].as_str())
-                .unwrap_or("")
-                .to_string();
-            if !dn.is_empty() {
-                out = peers
-                    .iter()
-                    .filter(|p| p["display_name"].as_str() == Some(dn.as_str()))
-                    .filter_map(|p| p["agent_id"].as_str().map(|s| s.to_string()))
-                    .filter(|id| id != caller_agent_id)
-                    .collect();
+        // 乙 P2-2：别名路径的 agent_list 用 5 秒短超时 admin 客户端，与门钥匙
+        // 查询对称——本函数在全局 st.agent 锁内执行，memoria 挂起时不能占锁
+        // 91-121 秒。公开的 collab_list_peers 仍走 30 秒 self.mcp 不变。
+        let admin_key = std::env::var("MEMORIA_ADMIN_KEY").unwrap_or_default();
+        let list_mcp = McpClient::with_timeout(
+            &self.config.memoria_url,
+            "admin",
+            &admin_key,
+            COLLAB_DOOR_TIMEOUT_SECS,
+        );
+        // 甲 P2-1：注册表查询失败不是「已解析的空」，不写缓存；
+        // 打 warn 说明本轮别名合并降级（此前早退是静默的）。
+        let peers = match self.collab_list_peers_with(&list_mcp).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    target: "collab",
+                    caller = ?caller_agent_id,
+                    err = ?e,
+                    "collab_alias_ns_pairs: agent_list 查询失败，别名合并本轮降级"
+                );
+                return Err(e);
             }
-        }
+        };
+        let dn = peers
+            .iter()
+            .find(|p| p["agent_id"].as_str() == Some(caller_agent_id))
+            .and_then(|p| p["display_name"].as_str())
+            .unwrap_or("")
+            .to_string();
+        // 注册表里找不到本人行 = 已解析的空，照旧写缓存。
+        let out: Vec<(String, String)> = if dn.is_empty() {
+            Vec::new()
+        } else {
+            peers
+                .iter()
+                .filter(|p| p["display_name"].as_str() == Some(dn.as_str()))
+                .filter_map(|p| {
+                    let id = p["agent_id"].as_str()?.to_string();
+                    if id == caller_agent_id {
+                        return None;
+                    }
+                    let door = p["namespace"]
+                        .as_str()
+                        .and_then(|ns| {
+                            let segs = [ns.to_string()];
+                            Self::ns_door_key(&segs)
+                        })
+                        .unwrap_or_else(|| format!("agent/{}", id));
+                    Some((id, door))
+                })
+                .collect()
+        };
         let mut guard = COLLAB_ALIAS_CACHE.lock().unwrap();
         // 2026-11-16（ocr low 修复）：写回时若窗口已过期需重置时间戳，否则
         // get_or_insert_with 永远返回陈旧 instant——60s 后缓存静默失效，
@@ -9417,7 +9756,7 @@ let content = format!(
         let map = guard
             .get_or_insert_with(|| (std::time::Instant::now(), std::collections::HashMap::new()));
         map.1.insert(caller_agent_id.to_string(), out.clone());
-        out
+        Ok(out)
     }
 
     /// 经 admin 代取指定 id 的 badge（register_agent 对存量 id 回传原 badge）。
@@ -9434,8 +9773,16 @@ let content = format!(
             }
         }
         let admin_key = std::env::var("MEMORIA_ADMIN_KEY").unwrap_or_default();
-        let val = self
-            .mcp
+        // 丙 P3-4：badge 取用改 5 秒短超时 admin 客户端——写路径挂起时不能
+        // 每个别名占全局锁 91-121 秒。失败处理不变（None → 调用方已有 warn 并
+        // 跳过该别名）。
+        let badge_mcp = McpClient::with_timeout(
+            &self.config.memoria_url,
+            "admin",
+            &admin_key,
+            COLLAB_DOOR_TIMEOUT_SECS,
+        );
+        let val = badge_mcp
             .call_json(
                 "register_agent",
                 &serde_json::json!({
@@ -11155,17 +11502,40 @@ let content = format!(
     }
 
     /// 取同组织已注册 Agent 通讯录（Memoria `agent_list`，需 admin）。
+    /// 对外仍走 30 秒 admin 客户端（`/api/collab/peers`、fan-out、画像不变）；
+    /// 别名合并路径改走 `collab_alias_ns_pairs` 内的 5 秒短超时客户端。
     pub async fn collab_list_peers(&self) -> Result<Vec<serde_json::Value>, String> {
+        self.collab_list_peers_with(&self.mcp).await
+    }
+
+    /// `agent_list` 调用实现（客户端由调用方注入，便于别名路径换短超时）。
+    /// 甲 P2-1：memoria 的 agent_list 在鉴权或数据库失败时返回 HTTP 200 +
+    /// JSON-RPC 成功 + `{"status":"error","message":...}`（无 agents 字段），
+    /// 不检查会被当成「已解析的空」写进 60 秒缓存。按 a2a_recv / a2a_delete
+    /// 同口径：仅 status=="ok" 成功，非 ok 返回业务失败 Err。
+    async fn collab_list_peers_with(
+        &self,
+        mcp: &McpClient,
+    ) -> Result<Vec<serde_json::Value>, String> {
         let admin_key = std::env::var("MEMORIA_ADMIN_KEY").unwrap_or_default();
-        let val = self
-            .mcp
+        let val = mcp
             .call_json(
                 "agent_list",
                 &serde_json::json!({ "admin_key": admin_key }),
             )
             .await
             .map_err(|e| format!("agent_list 失败: {}", e))?;
-        Ok(val["agents"].as_array().cloned().unwrap_or_default())
+        if val.get("status").and_then(|s| s.as_str()) != Some("ok") {
+            let msg = val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("memoria 未返回 message");
+            return Err(format!("agent_list 业务失败: {}", msg));
+        }
+        val["agents"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "agent_list 返回体缺 agents 数组".to_string())
     }
 
     /// 在调用者收件箱中按消息 id 查找一封规范化信封（用于审批响应回写）。
@@ -11177,8 +11547,15 @@ let content = format!(
     ) -> Result<Option<serde_json::Value>, String> {
         // 2026-11-16（ocr high 修复）：走合并视图查找——审批信封可能落在别名 ns
         // （身份漂移场景），单 ns 查找会让非管理员审批恒落 admin-only 分支 403。
+        // 2026-12-13（round 8）：审批定位由用户点击触发，不在 30 秒轮询路径上，
+        // 用 60 秒预算——主读取慢到 20 到 30 秒时仍要能找到别名信箱里的审批信。
         let inbox = self
-            .collab_inbox_merged(caller_agent_id, caller_agent_key, 200)
+            .collab_inbox_merged_with_budget(
+                caller_agent_id,
+                caller_agent_key,
+                200,
+                std::time::Duration::from_secs(COLLAB_APPROVAL_LOCATE_BUDGET_SECS),
+            )
             .await?;
         Ok(inbox
             .into_iter()
@@ -11191,42 +11568,136 @@ let content = format!(
         caller_agent_id: &str,
         caller_agent_key: &str,
         msg_id: &str,
-    ) -> Result<u64, String> {
+    ) -> Result<CollabDeleteOutcome, String> {
+        let alias_budget_started = std::time::Instant::now();
         let mcp = McpClient::new(&self.config.memoria_url, caller_agent_id, caller_agent_key);
+        // 2026-12-13（P1-1）：namespace 只是过门钥匙，删除范围固定
+        // agent/{认证 agent_id}（memoria mcp_server.rs 2696-2733）；拼音名身份必须
+        // 用与收件箱同一把钥匙，否则 NS 门拒 → 502。不能省略参数：管理员 allowed
+        // 为 `*`，缺省会被 memoria 以 Namespace argument required 拒绝。
+        // P2-1：与收件箱一致，自省查询单独使用短超时客户端。
+        let door_mcp = McpClient::with_timeout(
+            &self.config.memoria_url,
+            caller_agent_id,
+            caller_agent_key,
+            COLLAB_DOOR_TIMEOUT_SECS,
+        );
+        let delete_ns = self.collab_door_ns(&door_mcp, caller_agent_id).await;
         let val = mcp
             .call_json(
                 "a2a_delete",
                 &serde_json::json!({
                     "id": msg_id,
-                    "namespace": format!("agent/{}", caller_agent_id),
+                    "namespace": delete_ns,
                 }),
             )
             .await
             .map_err(|e| format!("a2a_delete 失败: {}", e))?;
+        // 2026-12-13（P3-E）：memoria DB 错误以 {"status":"error","message":...}
+        // 返回、无 deleted 字段（mcp_server.rs 2701-2714）；不查 status 会把故障
+        // 报成「消息不存在」（handler 404）。按 collab_inbox_raw recv 口径判定，
+        // 主删除失败即返回，不再遍历别名。
+        if val.get("status").and_then(|s| s.as_str()) != Some("ok") {
+            let msg = val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("memoria 未返回 message");
+            return Err(format!("a2a_delete 业务失败: {}", msg));
+        }
         let mut total = val["deleted"].as_u64().unwrap_or(0);
+        // P3-2：只要别名侧出现过失败，`total == 0` 就不能报「消息不存在」。
+        // 失败包括传输失败、业务状态非 ok、取不到 badge 三种。
+        let mut alias_failed = false;
         // 2026-11-16（ocr low 修复）：合并视图按 id 去重后只显示一条，但同一 id
         // 的副本可能同时存在于本 ns 与别名 ns（memoria 按调用方 ns 删除）；删本
         // ns 成功后仍遍历别名删净并汇总，避免下轮合并轮询同 id 副本「复活」
         // （memoria 消息 id = timestamp_millis+type，跨 ns 同 id 还可能是不同消息，
         // 一并清理才符合合并视图语义）。
-        for aid in self.collab_alias_ids(caller_agent_id).await {
+        // 甲 P2-1：枚举失败时无法确认是否存在别名副本，记为别名失败并跳过
+        // 别名循环（warn 已在 collab_alias_ns_pairs 内留痕）；total==0 时
+        // 由末尾既有 Err 口径兜底，不再误报 404。
+        let alias_pairs = match self.collab_alias_ns_pairs(caller_agent_id).await {
+            Ok(p) => p,
+            Err(_e) => {
+                alias_failed = true;
+                Vec::new()
+            }
+        };
+        let alias_total = alias_pairs.len();
+        let alias_ids: Vec<String> = alias_pairs.iter().map(|(aid, _)| aid.clone()).collect();
+        for (alias_idx, (aid, door)) in alias_pairs.into_iter().enumerate() {
+            if alias_budget_started.elapsed()
+                >= std::time::Duration::from_secs(COLLAB_ALIAS_BUDGET_SECS)
+            {
+                tracing::warn!(
+                    target: "collab",
+                    caller = ?caller_agent_id,
+                    id = ?msg_id,
+                    elapsed_ms = alias_budget_started.elapsed().as_millis() as u64,
+                    done = alias_idx,
+                    skipped = alias_total - alias_idx,
+                    skipped_ids = ?alias_ids[alias_idx..],
+                    "collab_delete_message: 别名阶段超出时间预算，停止处理剩余别名副本，消息可能复活"
+                );
+                alias_failed = true;
+                break;
+            }
             if let Some(badge) = self.collab_fetch_badge(&aid).await {
                 let mcp2 = McpClient::new(&self.config.memoria_url, &aid, &badge);
+                // 兄弟行同理：namespace 显式传该行门钥匙（读取/删除范围恒为
+                // agent/{兄弟认证 id}，memoria mcp_server.rs 2696-2733）
                 match mcp2
-                    .call_json("a2a_delete", &serde_json::json!({ "id": msg_id }))
+                    .call_json(
+                        "a2a_delete",
+                        &serde_json::json!({ "id": msg_id, "namespace": door }),
+                    )
                     .await
                 {
-                    Ok(v2) => total += v2["deleted"].as_u64().unwrap_or(0),
+                    Ok(v2) => {
+                        if v2.get("status").and_then(|s| s.as_str()) != Some("ok") {
+                            alias_failed = true;
+                            // 业务失败（memoria DB 错误）不计入 total，留痕供诊断
+                            let m2 = v2
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("memoria 未返回 message");
+                            tracing::warn!(
+                                target: "collab",
+                                aid = ?aid,
+                                id = ?msg_id,
+                                msg = ?m2,
+                                "collab_delete_message: 别名副本删除业务失败，不计入 total，消息可能复活"
+                            );
+                        } else {
+                            total += v2["deleted"].as_u64().unwrap_or(0);
+                        }
+                    }
                     Err(e) => {
+                        alias_failed = true;
                         // 2026-11-16（ocr low）：别名副本删除失败不能静默——本轮仍报
                         // ok，下轮合并轮询该 id 会「复活」。至少留痕供诊断。
-                        tracing::warn!(target: "collab", aid = %aid, id = %msg_id, err = %e,
+                        tracing::warn!(target: "collab", aid = ?aid, id = ?msg_id, err = ?e,
                             "collab_delete_message: 别名 ns 副本删除失败，消息可能复活");
                     }
                 }
+            } else {
+                alias_failed = true;
+                // 2026-12-13（P2-B）：取不到 badge 跳过该别名副本删除，下轮
+                // 合并轮询该 id 会「复活」——至少留痕供诊断
+                tracing::warn!(
+                    target: "collab",
+                    aid = ?aid,
+                    id = ?msg_id,
+                    "collab_delete_message: 别名 badge 获取失败，跳过该别名副本删除，消息可能复活"
+                );
             }
         }
-        Ok(total)
+        // P3-2：主收件箱无此消息但别名侧失败时，返回可重试的业务错误，
+        // 不再让 handler 把故障映射成 404「消息不存在」。
+        if total == 0 && alias_failed {
+            return Err("主收件箱无此消息，别名副本删除未成功，请重试".to_string());
+        }
+        Ok(CollabDeleteOutcome { deleted: total, alias_failed })
     }
 
     /// 解析旧版 `[subject] body` 文本消息为信封各部分（type 降级为 `message`）。
@@ -17756,5 +18227,140 @@ mod a2a_to_id_tests {
         assert!(!AgentCore::a2a_to_id_valid(""));
         assert!(!AgentCore::a2a_to_id_valid("中文id"));
         assert!(!AgentCore::a2a_to_id_valid(&"a".repeat(65)));
+    }
+}
+
+#[cfg(test)]
+mod collab_inbox_ns_tests {
+    use super::{AgentCore, NsDoor};
+
+    /// 拼音名注册身份（李四）：私人段是 agent/lisi，不是 agent/{agent_id}
+    #[test]
+    fn pinyin_private_segment_is_door_key() {
+        let ns = vec![
+            "agent/lisi".to_string(),
+            "org/cs-pufa-2nd-thermal".to_string(),
+        ];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some("agent/lisi")
+        );
+    }
+
+    /// 早期注册批次：私人段等于 agent_id，行为不变
+    #[test]
+    fn early_batch_private_segment_equals_agent_id() {
+        let id = "cs-pufa-2nd-thermal_engineering_u313235";
+        let expect = format!("agent/{}", id);
+        let ns = vec![expect.clone(), "org/cs-pufa-2nd-thermal".to_string()];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some(expect.as_str())
+        );
+    }
+
+    /// 安装即身份行：私人段就是安装标识
+    #[test]
+    fn install_identity_private_segment_is_itself() {
+        let ns = vec![
+            "agent/u_dzpzslb4a40a".to_string(),
+            "org/cs-pufa-2nd-thermal".to_string(),
+        ];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some("agent/u_dzpzslb4a40a")
+        );
+    }
+
+    /// 多个 agent/ 段：按既有约定取第一个
+    #[test]
+    fn multiple_agent_segments_take_first() {
+        let ns = vec![
+            "agent/lisi".to_string(),
+            "agent/u_dzpzslb4a40a".to_string(),
+            "org/cs-pufa-2nd-thermal".to_string(),
+        ];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some("agent/lisi")
+        );
+    }
+
+    /// 无 `agent/` 段：取首个非 `*` 段当门钥匙（memoria 门只校验是否被授入该 ns，
+    /// 读取仍按认证 id）；仅空列表 / 全 `*` → None，调用方回退 agent/{id}。
+    #[test]
+    fn no_agent_segment_uses_first_non_star() {
+        assert_eq!(AgentCore::ns_door_key(&[]), None);
+        assert_eq!(AgentCore::ns_door_key(&["*".to_string()]), None);
+        assert_eq!(
+            AgentCore::ns_door_key(&["org/cs-pufa-2nd-thermal".to_string()]).as_deref(),
+            Some("org/cs-pufa-2nd-thermal")
+        );
+        assert_eq!(
+            AgentCore::ns_door_key(&["dsh-test".to_string()]).as_deref(),
+            Some("dsh-test")
+        );
+        assert_eq!(
+            AgentCore::ns_door_key(&["default".to_string()]).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            AgentCore::ns_door_key(&["system".to_string()]).as_deref(),
+            Some("system")
+        );
+        // `*` 与具体段并存：具体段是更明确的钥匙
+        assert_eq!(
+            AgentCore::ns_door_key(&["*".to_string(), "org/x".to_string()]).as_deref(),
+            Some("org/x")
+        );
+    }
+
+    /// 空 agent 段跳过，继续找下一个有效段
+    #[test]
+    fn empty_agent_segment_is_skipped() {
+        let ns = vec!["agent/".to_string(), "agent/lisi".to_string()];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some("agent/lisi")
+        );
+    }
+
+    /// 未按逗号拆分的整串 namespace 字段：取第一个 agent/ 段
+    #[test]
+    fn unsplit_namespace_field_takes_first_agent_segment() {
+        let ns = vec!["agent/lisi,org/cs-pufa-2nd-thermal".to_string()];
+        assert_eq!(
+            AgentCore::ns_door_key(&ns).as_deref(),
+            Some("agent/lisi")
+        );
+    }
+    /// P2-A：`classify_allowed_ns` 三态——空列表 / 仅 `*` / `*` 兼具体段 /
+    /// 具体段 / `*` 夹空白段。
+    #[test]
+    fn classify_allowed_ns_three_states() {
+        assert_eq!(
+            AgentCore::classify_allowed_ns(&[]),
+            NsDoor::NoKey { star_only: false }
+        );
+        assert_eq!(
+            AgentCore::classify_allowed_ns(&["*".to_string()]),
+            NsDoor::NoKey { star_only: true }
+        );
+        assert_eq!(
+            AgentCore::classify_allowed_ns(&["*".to_string(), "agent/lisi".to_string()]),
+            NsDoor::Key("agent/lisi".to_string())
+        );
+        assert_eq!(
+            AgentCore::classify_allowed_ns(&["org/x".to_string()]),
+            NsDoor::Key("org/x".to_string())
+        );
+        assert_eq!(
+            AgentCore::classify_allowed_ns(&[
+                "*".to_string(),
+                "".to_string(),
+                " ".to_string()
+            ]),
+            NsDoor::NoKey { star_only: true }
+        );
     }
 }
