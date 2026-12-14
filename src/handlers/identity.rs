@@ -623,16 +623,30 @@ pub(crate) async fn handle_register(
         Some(axum::extract::Extension(axum::extract::ConnectInfo(addr))) => Some(addr.ip()),
         None => None,
     };
-    let allowed = {
+    let (allowed, first_denial) = {
         let mut limiter = st.register_limiter.lock().await;
         limiter.allow(std::time::Instant::now(), ip)
     };
     if !allowed {
-        // 审计只记身份与动作，不记 IP；AuditLogger 内部会脱敏。
-        let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
-        audit
-            .log_identity(&agent_id, "register_rate_limited", "60 秒窗口内请求过多")
-            .await;
+        // P2-B：被拒流量本身不受限，若每次 429 都写审计（本地 SQLite 一次
+        // INSERT + 上游 memory_observe 一次写），未鉴权入口就成了 memoria 的
+        // 写放大器。只在「该来源本窗口第一次被拒」时留一条，既能按来源取证，
+        // 又让写放大与请求量脱钩。
+        if first_denial {
+            // 来源标识：局域网地址不是密钥，是取证需要（被刷时定位机器）。
+            // 取不到对端地址时写 unknown，与限流口径的「未知来源」桶一致。
+            let source = ip
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            audit
+                .log_identity(
+                    &agent_id,
+                    "register_rate_limited",
+                    &format!("60 秒窗口内请求过多 source={}", source),
+                )
+                .await;
+        }
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             axum::Json(serde_json::json!({
@@ -916,6 +930,12 @@ pub(crate) struct RotateBadgeRequest {
     agent_id: String,
 }
 
+/// 轮换端点 agent_id 的长度上限（P3-B）。
+/// 只挡已通过 admin 鉴权的调用方，不是对外攻击面；但超长 id 会整段进审计
+/// detail 与上游请求，属健壮性缺口。按字符数算（不是字节数），与
+/// `handle_register` 的输入清洗口径对齐。
+const MAX_AGENT_ID_CHARS: usize = 200;
+
 /// 轮换 Agent 徽章（admin）：删行重建，返回一次性新凭据。
 ///
 /// 与 `handle_agent_repair` 分工：repair 只改档案不换 badge，避免已分发
@@ -962,6 +982,44 @@ pub(crate) async fn handle_agent_rotate_badge(
         )
             .into_response();
     }
+    // P3-B：长度上限与空串分支并列。超长 agent_id 会整段进审计 detail 与
+    // 上游请求，限定 admin 调用方也不该让它通过。200 与 handle_register 的
+    // 清洗口径同量级（company + department + name 的实际长度远小于此）。
+    if agent_id.chars().count() > MAX_AGENT_ID_CHARS {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": format!("agent_id 过长（上限 {} 字符）", MAX_AGENT_ID_CHARS)
+            })),
+        )
+            .into_response();
+    }
+
+    // P2-7：并发互斥。两次并发轮换同一身份时，后到者的 agent_revoke 会删掉
+    // 先到者刚重建的行，让先返回的徽章变成死凭据。在通过管理员判定之后、
+    // 动上游之前 try_lock：拿不到就说明已有轮换在途，直接 409，不排队也不
+    // 触碰任何上游状态。守卫绑定到本函数作用域，随函数返回自动释放。
+    let _rotate_guard = match st.rotate_lock.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            let (server, cfg_admin) = {
+                let cfg = st.config.lock().await;
+                (cfg.server.clone(), cfg.memoria_admin_key.clone())
+            };
+            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                .log_identity(
+                    &agent_id,
+                    "agent_badge_rotate_denied",
+                    &format!("reason=in_progress operator={}", caller_id),
+                )
+                .await;
+            return (
+                axum::http::StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({"error": "另一个凭据轮换正在进行，请稍后重试"})),
+            )
+                .into_response();
+        }
+    };
 
     let (server, cfg_admin) = {
         let cfg = st.config.lock().await;
@@ -2426,6 +2484,80 @@ mod register_rate_limit_tests {
             "另一来源首次注册应成功 (body={body})"
         );
     }
+
+    /// P2-B（红灯）：同一来源同一窗口内，第 2 次及以后的被拒不得再写审计。
+    ///
+    /// 修前每次 429 都 `audit.log_identity(...)`，本地 SQLite 一次 INSERT 加
+    /// 一次上游 `memory_observe`，被拒流量本身不受限，等于给未鉴权入口开了
+    /// 一个无上限的写放大器。修后 RegisterLimiter 只在「该来源本窗口首次被拒」
+    /// 时返回首次标记，handler 据此只审计一次。
+    #[tokio::test]
+    async fn repeated_denials_from_same_source_audit_once_per_window() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        // 打满单 IP 窗口（10 次），此后每次都是拒绝。
+        for i in 0..10 {
+            let (status, _) =
+                call_raw(&env.st, register_req(&format!("d{i}")), Some(ip(4, 40))).await;
+            assert_eq!(status, 200, "窗口内第 {} 次应放行", i + 1);
+        }
+        for n in 0..5 {
+            let (status, _) =
+                call_raw(&env.st, register_req("burst"), Some(ip(4, 40))).await;
+            assert_eq!(status, 429, "第 {} 次连发仍应 429", n + 1);
+        }
+        assert_eq!(
+            fake.shared
+                .audit_rate_limited_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "同一来源同一窗口内 5 次被拒只应写 1 条 register_rate_limited 审计"
+        );
+    }
+
+    /// P2-B：被拒审计的明细必须带来源标识，被刷时才能定位机器。
+    /// 取不到对端地址时写 unknown，与限流口径的「未知来源」桶一致。
+    #[tokio::test]
+    async fn rate_limited_audit_detail_carries_source_and_unknown_marker() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        // 已知来源：打满窗口后连发，取第一条（也是唯一一条）被拒审计的 detail。
+        for i in 0..10 {
+            let _ =
+                call_raw(&env.st, register_req(&format!("s{i}")), Some(ip(6, 60))).await;
+        }
+        let _ = call_raw(&env.st, register_req("over"), Some(ip(6, 60))).await;
+        let detail = fake
+            .shared
+            .audit_rate_limited_detail
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("必须已写入一条 register_rate_limited 审计");
+        assert!(
+            detail.contains("source=192.168.6.60"),
+            "被拒审计必须带来源 IP（实际 detail={detail}）"
+        );
+        // 未知来源桶：同一套路，detail 必须写 unknown。
+        let _ = call_raw(&env.st, register_req("x"), None).await;
+        for i in 0..9 {
+            let _ = call_raw(&env.st, register_req(&format!("y{i}")), None).await;
+        }
+        let _ = call_raw(&env.st, register_req("z"), None).await;
+        let detail = fake
+            .shared
+            .audit_rate_limited_detail
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("未知来源被拒也必须有审计");
+        assert!(
+            detail.contains("source=unknown"),
+            "取不到来源时必须写 source=unknown（实际 detail={detail}）"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2528,6 +2660,110 @@ mod rotate_badge_tests {
             })
             .cloned()
             .collect()
+    }
+
+    /// P3-C：agent_id 超过 200 字符 → 400，且绝不调 agent_list。
+    ///
+    /// 长度上限只挡已通过 admin 鉴权的调用方，不是对外攻击面；但超长 id 会
+    /// 整段进审计 detail 与上游请求，属健壮性缺口。空串分支已经存在，
+    /// 这里把长度分支紧挨着它放，读代码时两条输入清洗口径在一起。
+    #[tokio::test]
+    async fn rotate_rejects_oversized_agent_id_with_400_without_list() {
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let oversized = "z".repeat(201);
+        let (status, body) = call(&env.st, admin_headers(), &oversized).await;
+        assert_eq!(status, 400, "超过 200 字符的 agent_id 应 400 (body={body})");
+        assert_eq!(
+            body["error"].as_str(),
+            Some("agent_id 过长（上限 200 字符）"),
+            "400 文案固定"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            Vec::<String>::new(),
+            "超长 agent_id 不得触发任何上游调用（含 agent_list）"
+        );
+    }
+
+    /// P2-7（红灯）：轮换进行中时，第二个并发请求必须 409，且不得触发
+    /// 任何 revoke / register。
+    ///
+    /// 时序靠假服务的确定性阻塞点，不靠 sleep 猜：第一个请求被钉在
+    /// agent_revoke 上（此时 rotate_lock 已被它持有），测试确认 `blocked_waiting`
+    /// 真的到 1 之后才发第二个请求。第二个请求必须在 try_lock 上失败并 409，
+    /// 否则本用例在修前会看到第二次 agent_revoke（红）。
+    #[tokio::test]
+    async fn concurrent_rotate_while_in_progress_returns_409_without_upstream_writes() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        fake.set_block_tool("agent_revoke");
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+
+        let st1 = env.st.clone();
+        let first = tokio::spawn(async move { call(&st1, admin_headers(), TARGET).await });
+        // 确定性地等第一个请求真的停住（停在 revoke 里 = 锁已持有）。
+        let fake_for_wait = fake.clone_handle();
+        let arrived = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if fake_for_wait.blocked_waiting() >= 1 {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+        .await
+        .expect("join blocked-arrival watcher");
+        assert!(
+            arrived,
+            "第一个轮换请求没有停在 agent_revoke 阻塞点上，并发窗口不成立"
+        );
+        // 此刻第一个请求持有 rotate_lock 并停在 revoke 里。
+        let seq_before_second = tool_sequence(&fake);
+        let (status, body) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(
+            status, 409,
+            "轮换进行中第二个请求应 409 (body={body})"
+        );
+        assert!(
+            body.get("badge_token").is_none(),
+            "409 不得携带任何徽章 (body={body})"
+        );
+        assert_eq!(
+            tool_sequence(&fake),
+            seq_before_second,
+            "第二个请求被锁挡住后不得再触发任何上游工具调用（revoke/register）"
+        );
+        // 放行第一个请求，收尾避免任务泄漏。
+        fake.release_block();
+        let (first_status, first_body) = first.await.expect("first rotate task");
+        assert_eq!(first_status, 200, "第一个请求放行后应成功 (body={first_body})");
+    }
+
+    /// P2-7（红灯）：轮换结束后锁已释放，新的轮换正常成功。
+    ///
+    /// 防守卫被意外持有过久或泄漏——如果守卫没随函数返回释放，第二次调用
+    /// 会永远 409。这里不做并发，只验证顺序两次调用都成功。
+    #[tokio::test]
+    async fn rotate_lock_is_released_after_previous_rotation_returns() {
+        let fake = FakeMemoria::spawn();
+        fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let (s1, b1) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(s1, 200, "第一次轮换应成功 (body={b1})");
+        let (s2, b2) = call(&env.st, admin_headers(), TARGET).await;
+        assert_eq!(
+            s2, 200,
+            "第一次轮换返回后锁必须已释放，第二次轮换应成功 (body={b2})"
+        );
+        assert_eq!(b2["ok"].as_bool(), Some(true), "第二次响应 ok 必须为 true");
     }
 
     /// 调用顺序恰为 agent_list → agent_revoke → agent_register，
@@ -3129,6 +3365,8 @@ mod rotate_badge_tests {
     async fn rotate_revoke_status_not_revoked_returns_502_and_audits() {
         let fake = FakeMemoria::spawn();
         fake.set_rotate_agent(TARGET, DISPLAY, NAMESPACE, PERMISSION);
+        // P3-C：先让目标身份在假服务库里持有真实行，才能断言「异常形状下不删行」。
+        fake.set_live_badge(TARGET, "test-badge-pre-rotate-stand-in");
         fake.set_revoke_status_override("error");
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
@@ -3137,6 +3375,10 @@ mod rotate_badge_tests {
         assert!(
             body.get("badge_token").is_none(),
             "异常形状不得携带徽章 (body={body})"
+        );
+        assert!(
+            fake.has_live_badge(TARGET),
+            "非 revoked 形状下库内行必须仍在（P3-C：假服务只在 status=revoked 时删行）"
         );
         assert!(
             *fake.shared.audit_rotate_failed_seen.lock().unwrap(),

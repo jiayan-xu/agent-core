@@ -111,6 +111,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
         assistant_platform,
         assistant_tool_quota: tokio::sync::Mutex::new(HashMap::new()),
         register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
+        rotate_lock: tokio::sync::Mutex::new(()),
     });
     TestEnv { st, _guard: TempDbGuard { dir } }
 }
@@ -194,6 +195,12 @@ pub(crate) struct FakeShared {
     /// 审计载荷是否出现过 register_rate_limited 动作名（只存布尔，
     /// 不存审计正文）。
     pub(crate) audit_rate_limited_seen: Mutex<bool>,
+    /// register_rate_limited 审计载荷累计条数（P2-B：每来源每窗口至多一条）。
+    /// 只计数，不存审计正文。
+    pub(crate) audit_rate_limited_calls: AtomicU64,
+    /// 最近一条 register_rate_limited 审计的 detail（P2-B：断言来源标识）。
+    /// 只保存这一条动作的正文，其它动作不落。
+    pub(crate) audit_rate_limited_detail: Mutex<Option<String>>,
     /// 审计载荷是否出现过 agent_badge_rotated 动作名（布尔）。
     pub(crate) audit_rotated_seen: Mutex<bool>,
     /// 审计载荷是否出现过 agent_badge_rotate_failed 动作名（布尔）。
@@ -237,6 +244,17 @@ pub(crate) struct FakeShared {
     /// admin 只拿到普通 ns，使「caller_id == "admin"」成为唯一的放行理由，
     /// 从而给这半条闸门一个独立守护用例。
     pub(crate) admin_tag_star: Mutex<bool>,
+    /// P2-7：这些工具名被调用时先阻塞，直到测试调用 `release_block`。
+    /// 用于把「第一个轮换请求」钉在 agent_revoke/register_agent 上，从而让
+    /// 第二个并发请求确定性地撞上 rotate_lock，而不是靠 sleep 猜时序。
+    pub(crate) block_tools: Mutex<HashSet<String>>,
+    /// 已进入阻塞点、正在等待放行的调用数（测试据此确认「真的停住了」）。
+    pub(crate) blocked_waiting: AtomicU64,
+    /// 放行闸门：true 时阻塞点立即通过（默认 true，即不阻塞）。
+    pub(crate) block_released: AtomicBool,
+    /// P2-7 专用工具名阻塞闸门的 Condvar 对（只用一把互斥量 + 条件变量）。
+    pub(crate) block_cv_mutex: Mutex<()>,
+    pub(crate) block_cv: std::sync::Condvar,
 }
 
 /// 本机回环临时端口上的最小 MCP HTTP 服务（协议照 mcp_client.rs）。
@@ -245,7 +263,26 @@ pub(crate) struct FakeMemoria {
     pub(crate) shared: Arc<FakeShared>,
 }
 
+/// FakeMemoria 的共享句柄：只持有 Arc，可搬进 spawn_blocking / 别的任务。
+pub(crate) struct FakeMemoriaHandle {
+    pub(crate) shared: Arc<FakeShared>,
+}
+
+impl FakeMemoriaHandle {
+    /// 当前停在阻塞点上的调用数（P2-7 并发用例据此判定「真的停住了」）。
+    pub(crate) fn blocked_waiting(&self) -> u64 {
+        self.shared.blocked_waiting.load(Ordering::SeqCst)
+    }
+}
+
 impl FakeMemoria {
+    /// 可跨线程/跨任务搬运的共享句柄（P2-7 的并发用例把它搬进 spawn_blocking）。
+    pub(crate) fn clone_handle(&self) -> FakeMemoriaHandle {
+        FakeMemoriaHandle {
+            shared: self.shared.clone(),
+        }
+    }
+
     /// 既有行为：agent_list 返回空列表，register_agent 按默认分支回传。
     pub(crate) fn spawn() -> Self {
         Self::spawn_inner(Vec::new())
@@ -343,9 +380,60 @@ impl FakeMemoria {
         *self.shared.revoke_status_override.lock().unwrap() = Some(status.to_string());
     }
 
+    /// 某身份当前是否仍在库里持有一行（假服务 live 表口径）。
+    /// P3-C 用它断言「revoke 返回非 revoked 时行未被删」。
+    pub(crate) fn has_live_badge(&self, agent_id: &str) -> bool {
+        self.shared
+            .live_badges
+            .lock()
+            .unwrap()
+            .contains_key(agent_id)
+    }
+
     /// 让 agent_update 连续失败 n 次（模拟权限回补失败）。
     pub(crate) fn set_update_fail_remaining(&self, n: u32) {
         *self.shared.update_fail_remaining.lock().unwrap() = n;
+    }
+
+    /// P2-7：把 `tool` 设为**一次性**阻塞点——该工具第一次被调用时先停住，
+    /// 直到 `release_block` 被调用；后续调用直接通过。用于让第一个轮换请求
+    /// 确定性地停在 agent_revoke 上，第二个请求（无论是否被锁挡住）都不会
+    /// 卡在同一个点上，测试因此不会挂死。
+    pub(crate) fn set_block_tool(&self, tool: &str) {
+        self.shared
+            .block_tools
+            .lock()
+            .unwrap()
+            .insert(tool.to_string());
+        self.shared.block_released.store(false, Ordering::SeqCst);
+    }
+
+    /// 当前停在阻塞点上的调用数（测试据此确认「真的停住了」再发第二个请求）。
+    pub(crate) fn blocked_waiting(&self) -> u64 {
+        self.shared.blocked_waiting.load(Ordering::SeqCst)
+    }
+
+    /// 放行所有阻塞点上的调用（单向门：一旦放行，后续调用不再阻塞）。
+    pub(crate) fn release_block(&self) {
+        self.shared.block_released.store(true, Ordering::SeqCst);
+        let _g = self.shared.block_cv_mutex.lock().unwrap();
+        self.shared.block_cv.notify_all();
+    }
+
+    /// 单个工具的阻塞闸门（在 dispatch 里被调用）。登记过且尚未放行时停住；
+    /// 停住前把该工具从登记表里摘掉，保证同一工具只阻塞第一次调用。
+    pub(crate) fn wait_if_blocked(shared: &Arc<FakeShared>, tool: &str) {
+        let registered = shared.block_tools.lock().unwrap().remove(tool);
+        if !registered {
+            return;
+        }
+        let mut g = shared.block_cv_mutex.lock().unwrap();
+        shared.blocked_waiting.fetch_add(1, Ordering::SeqCst);
+        while !shared.block_released.load(Ordering::SeqCst) {
+            g = shared.block_cv.wait(g).unwrap();
+        }
+        drop(g);
+        shared.blocked_waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn spawn_inner(agent_list: Vec<String>) -> Self {
@@ -360,6 +448,8 @@ impl FakeMemoria {
             agent_list_malformed: Mutex::new(false),
             agent_list_admin_id: Mutex::new(Vec::new()),
             audit_rate_limited_seen: Mutex::new(false),
+            audit_rate_limited_calls: AtomicU64::new(0),
+            audit_rate_limited_detail: Mutex::new(None),
             audit_rotated_seen: Mutex::new(false),
             audit_rotate_failed_seen: Mutex::new(false),
             rotate_agent: Mutex::new(None),
@@ -376,6 +466,11 @@ impl FakeMemoria {
             update_fail_remaining: Mutex::new(0),
             star_ns_agents: Mutex::new(HashSet::new()),
             admin_tag_star: Mutex::new(true),
+            block_tools: Mutex::new(HashSet::new()),
+            blocked_waiting: AtomicU64::new(0),
+            block_released: AtomicBool::new(true),
+            block_cv_mutex: Mutex::new(()),
+            block_cv: std::sync::Condvar::new(),
         });
         let srv = shared.clone();
         std::thread::spawn(move || {
@@ -487,6 +582,8 @@ pub(crate) fn dispatch(
                 return serde_json::json!({"jsonrpc":"2.0","id":1,
                     "error":{"code":-32000,"message":"simulated transport failure"}});
             }
+            // P2-7：可选的阻塞点。测试用它把第一个轮换请求钉住，制造确定性的并发窗口。
+            FakeMemoria::wait_if_blocked(shared, tool);
             match tool {
                 "get_allowed_ns" => {
                     // 只记布尔判定，绝不记 key 的值。
@@ -621,16 +718,20 @@ pub(crate) fn dispatch(
                             1u64
                         }
                     };
-                    if deleted >= 1 {
-                        // 删行 → 该身份不再持有真实凭据。
-                        shared.live_badges.lock().unwrap().remove(target);
-                    }
                     let status = shared
                         .revoke_status_override
                         .lock()
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| "revoked".to_string());
+                    // P3-C：真实 memoria 只有 status=revoked 一条路径会删行，
+                    // 不存在「返回别的 status 但行已删」的组合。所以删行副作用
+                    // 必须在 status 确定为 revoked 之后才执行，否则
+                    // revoke_status_override 生效时会让假服务状态比真实上游更脏。
+                    if deleted >= 1 && status == "revoked" {
+                        // 删行 → 该身份不再持有真实凭据。
+                        shared.live_badges.lock().unwrap().remove(target);
+                    }
                     mcp_ok(serde_json::json!({
                         "status": status,
                         "agent_id": target,
@@ -681,6 +782,12 @@ pub(crate) fn dispatch(
                     }
                     if detail.contains("agent_badge_rotate_denied") {
                         *shared.audit_rotate_denied_seen.lock().unwrap() = true;
+                    }
+                    // 被拒注册审计的条数：P2-B 的「每来源每窗口最多一次」靠它计数。
+                    if detail.contains("register_rate_limited") {
+                        shared.audit_rate_limited_calls.fetch_add(1, Ordering::SeqCst);
+                        *shared.audit_rate_limited_detail.lock().unwrap() =
+                            Some(detail.to_string());
                     }
                     // 记录出现过的 reason token（我方固定写法 reason=<短词>），
                     // 同一动作名下多个失败分支靠它区分。
