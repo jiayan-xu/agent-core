@@ -1294,42 +1294,159 @@ pub(crate) mod collab_policy_tests {
     /// 匹配分两段：先找带引号的字段名，再单独跳过空白与 `:`——`"error": e`
     /// 与 `"error" : e` 因此同判。取值前跳过 `&` / `(` / `*`，`&e`、`(&e)`、
     /// `*e` 与裸 `e` 同计（`&e` 是 Rust 里最可能的回归写法）。
-    /// 唯一豁免：标识符 `text`——它是 sanitize_upstream_error 归一化后的固定
-    /// 文案变量（helper 两分支与 fan-out 共 3 处），按构造不含原文；把归一化
-    /// 写法计入清单会让每处合法站点都要登记理由，淹没真正的回显。
+    /// 唯一豁免：标识符 `text`，且按来源而不按名——每处 `"字段": text` 都从
+    /// 回显位置向前找整词 `text` 的上一次出现，若那处本身也是回显就继续向前，
+    /// 直到第一处非回显；它必须恰好是 `(code, text) = sanitize_upstream_error(`
+    /// 的解构绑定（归一化文案的唯一产地），这处回显才算来源已验证。把原文
+    /// 绑到或遮蔽成 `text` 再回显的写法，追踪会断在非解构位置，按裸回显报出
+    /// （判别力见 `source_counter_tracks_text_provenance`）。
     /// 能力边界（按实际写，不夸大）：计数器只辨「字段名后是不是标识符」，
     /// 不辨标识符里包裹了什么——`e.to_string()` 只数到 `e`、`format!(..)` 只
-    /// 数到 `format`，看不出里面格式化了什么。同理，把原文改名成 `text` 再
-    /// 回显这种 laundering 计数器按名字豁免会漏掉，由行为单测与评审兜底。
+    /// 数到 `format`，看不出里面格式化了什么。来源追踪同样只读文本、不做数据流
+    /// 分析；向前找时不剥离注释与字符串字面量，所以两种失准都可能发生：洗钱
+    /// 写法之后、回显之前若有注释含整词 `text`，追踪会断掉而误红；那里若恰好
+    /// 原文出现解构绑定形态，追踪会被它骗过而漏报。登记清单的整体比对是最后
+    /// 一道闸：两种失准都会让清单对不上，改清单的人必须看一眼 diff。
     fn json_field_identifier_pairs(src: &str) -> Vec<(&'static str, String)> {
-        const FIELDS: &[&'static str] = &["error", "detail", "message", "msg", "reason", "err"];
         let mut out: Vec<(&'static str, String)> = Vec::new();
-        for field in FIELDS {
+        for field in ECHO_FIELDS {
             let key = format!("\"{}\"", field);
             let mut cursor = 0usize;
             while let Some(pos) = src[cursor..].find(&key) {
                 let abs = cursor + pos;
-                let after_key = src[abs + key.len()..].trim_start();
-                if !after_key.starts_with(':') {
-                    cursor = abs + key.len();
-                    continue;
-                }
-                let mut rest = after_key[1..].trim_start();
-                while matches!(rest.chars().next(), Some('&' | '(' | '*')) {
-                    rest = rest[1..].trim_start();
-                }
-                let ident: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !ident.is_empty() && ident != "text" {
-                    out.push((*field, ident));
+                if let Some(value_start) = echo_value_ident_start(src, abs + key.len()) {
+                    let ident = ident_at(src, value_start);
+                    if !(ident == "text" && text_echo_verified_by_sanitize(src, value_start)) {
+                        out.push((*field, ident));
+                    }
                 }
                 cursor = abs + key.len();
             }
         }
         out.sort();
         out
+    }
+
+    /// 被检的回显字段名。计数器、`echo_field_at` 与 `text` 来源追踪共用这一张表。
+    const ECHO_FIELDS: &[&'static str] = &["error", "detail", "message", "msg", "reason", "err"];
+
+    /// 标识符字符集，与计数器取标识符的循环一致（只看 ASCII）。
+    fn is_ident_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    /// `after_key` 是带引号字段名结束处。若后面恰好是「可选空白 + `:` +
+    /// 可选空白 + 任意个 `&`/`(`/`*` + 可选空白 + 标识符」，返回标识符起点。
+    fn echo_value_ident_start(src: &str, after_key: usize) -> Option<usize> {
+        let tail = &src[after_key..];
+        let trimmed = tail.trim_start();
+        let mut pos = after_key + (tail.len() - trimmed.len());
+        if !src[pos..].starts_with(':') {
+            return None;
+        }
+        pos += 1;
+        loop {
+            let tail = &src[pos..];
+            let trimmed = tail.trim_start();
+            pos += tail.len() - trimmed.len();
+            match src[pos..].chars().next() {
+                Some('&') | Some('(') | Some('*') => pos += 1,
+                _ => break,
+            }
+        }
+        let ident_len: usize = src[pos..]
+            .chars()
+            .take_while(|c| is_ident_char(*c))
+            .map(char::len_utf8)
+            .sum();
+        if ident_len == 0 {
+            None
+        } else {
+            Some(pos)
+        }
+    }
+
+    /// 取 `pos` 起的一个标识符原文。
+    fn ident_at(src: &str, pos: usize) -> String {
+        src[pos..]
+            .chars()
+            .take_while(|c| is_ident_char(*c))
+            .collect()
+    }
+
+    /// `pos` 处的标识符是不是某被检字段名后的回显值；是则返回字段名。
+    fn echo_field_at(src: &str, pos: usize) -> Option<&'static str> {
+        for field in ECHO_FIELDS {
+            let key = format!("\"{}\"", field);
+            let mut cursor = 0usize;
+            while let Some(rel) = src[cursor..].find(&key) {
+                let abs = cursor + rel;
+                if echo_value_ident_start(src, abs + key.len()) == Some(pos) {
+                    return Some(field);
+                }
+                cursor = abs + key.len();
+            }
+        }
+        None
+    }
+
+    /// 向前找 `word` 的上一次整词出现（严格早于 `before`）。整词口径：前一个
+    /// 字符与后一个字符都不能是字母、数字或下划线。不做注释与字符串剥离。
+    fn prev_whole_word(src: &str, word: &str, before: usize) -> Option<usize> {
+        let mut end = before;
+        while let Some(rel) = src[..end].rfind(word) {
+            let next_ok = src[rel + word.len()..]
+                .chars()
+                .next()
+                .map_or(true, |c| !is_ident_char(c));
+            let prev_ok = src[..rel]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !is_ident_char(c));
+            if next_ok && prev_ok {
+                return Some(rel);
+            }
+            end = rel;
+        }
+        None
+    }
+
+    /// `pos` 处的 `text` 是不是 `(code, text) = sanitize_upstream_error(` 的
+    /// 解构绑定。只认这一个形态：参数、类型标注、重新赋值与别的元组绑定一律
+    /// 不认（宁可误红）。
+    fn is_sanitize_binding(src: &str, pos: usize) -> bool {
+        let after = src[pos + "text".len()..].trim_start();
+        let Some(after) = after.strip_prefix(')') else {
+            return false;
+        };
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix('=') else {
+            return false;
+        };
+        if !after.trim_start().starts_with("sanitize_upstream_error(") {
+            return false;
+        }
+        let before = src[..pos].trim_end();
+        let Some(before) = before.strip_suffix(',') else {
+            return false;
+        };
+        before.trim_end().ends_with("(code")
+    }
+
+    /// `text` 回显的来源追踪（P2-2）：从回显位置向前找整词 `text` 的上一次
+    /// 出现，中间若仍是回显就继续向前，直到第一处非回显；那处必须是
+    /// `sanitize_upstream_error` 的解构绑定，回显才算来源已验证。找不到任何
+    /// 前次出现，或第一处非回显不是解构绑定，都算裸回显。
+    fn text_echo_verified_by_sanitize(src: &str, echo_pos: usize) -> bool {
+        let mut pos = echo_pos;
+        while let Some(prev) = prev_whole_word(src, "text", pos) {
+            if echo_field_at(src, prev).is_some() {
+                pos = prev;
+                continue;
+            }
+            return is_sanitize_binding(src, prev);
+        }
+        false
     }
 
     /// helper 调用点检测：列出两个变体的全部调用，记为
@@ -1403,8 +1520,12 @@ pub(crate) mod collab_policy_tests {
             "let c = json!({\"error\": e.to_string()});",
             // 4) format!：只数到 format（看不出格式化了什么）
             "let d = json!({\"msg\": format!(\"x {}\", y)});",
-            // 5) 干净写法不数：字符串字面量 / 归一化后的 text
+            // 5) 干净写法不数：字符串字面量；归一化后的 text 只有在
+            //    sanitize_upstream_error 解构绑定之后才免计（见用例
+            //    source_counter_tracks_text_provenance 与
+            //    source_counters_catch_reference_and_spaced_echo）
             "let e = json!({\"error\": \"固定文案\"});",
+            "let (code, text) = sanitize_upstream_error(raw);",
             "let f = json!({\"error\": text, \"code\": code});",
             // 6) 参数后带尾逗号的多行调用：no_retry(&e,) → 归一到 (true,\"&e\")
             "fn upstream_error_response(raw: &str) {}",
@@ -1442,7 +1563,7 @@ pub(crate) mod collab_policy_tests {
         );
         assert!(
             !echo_str.contains(&("error", "text")),
-            "归一化 text 不得计入（豁免），实得 {:?}",
+            "解构绑定之后的归一化 text 不得计入（来源已验证），实得 {:?}",
             echo_str
         );
         // 多行调用里那一行单独的 `&e` 没有字段名，单跑必须是空清单——直接证明
@@ -1467,7 +1588,7 @@ pub(crate) mod collab_policy_tests {
 
     /// 自证计数器认得出三种等价回显写法（本轮 P2-1）：`&e` 引用取值（Rust 里
     /// 最可能的回归写法）、冒号前带空白、字段名 `err`。三种都必须进清单；
-    /// 干净写法（字符串字面量、归一化后的 text）仍不进。
+    /// 干净写法（字符串字面量、解构绑定之后的归一化 text）仍不进。
     #[test]
     fn source_counters_catch_reference_and_spaced_echo() {
         let synthetic = [
@@ -1496,17 +1617,89 @@ pub(crate) mod collab_policy_tests {
             "&e / 冒号前空白 / err 字段三种写法都必须进清单，实得 {:?}",
             got
         );
-        // 干净写法仍不进：只含干净写法的独立片段，清单必须全空。
+        // 干净写法仍不进：字符串字面量与「经 sanitize_upstream_error 解构
+        // 绑定之后的 text」独立跑，清单必须全空。
         let clean_only = [
             "let a = json!({\"error\": \"固定文案\"});",
+            "let (code, text) = sanitize_upstream_error(raw);",
             "let b = json!({\"error\": text, \"code\": code});",
         ]
         .join("\n");
         let clean_pairs = json_field_identifier_pairs(&clean_only);
         assert!(
             clean_pairs.is_empty(),
-            "字符串字面量与归一化 text 都不得计入，实得 {:?}",
+            "字符串字面量与来源已验证的归一化 text 都不得计入，实得 {:?}",
             clean_pairs
+        );
+    }
+
+    /// 自证 `text` 豁免按来源而非按名（P2-2）：计数器对每处 `"字段": text`
+    /// 向前追踪整词 `text` 的上一次出现，跳过中间的回显，直到第一处非回显；
+    /// 那处必须恰好是 `(code, text) = sanitize_upstream_error(` 的解构绑定，
+    /// 否则这处回显就是裸回显。覆盖五种形态：洗钱、解构后一次/两次回显、
+    /// 解构后以别的表达式遮蔽、解构后重新赋值。
+    #[test]
+    fn source_counter_tracks_text_provenance() {
+        let echo = "let b = json!({\"error\": text});";
+
+        // 1) 洗钱：原文经 format! 绑到 text 再回显——不是解构绑定，必须报出。
+        let laundered = ["let text = format!(\"{}\", e);", echo].join("\n");
+        let got = json_field_identifier_pairs(&laundered);
+        assert!(
+            got.iter().any(|(f, i)| *f == "error" && i == "text"),
+            "把原文改名成 text 再回显必须计入裸回显清单，实得 {:?}",
+            got
+        );
+
+        // 2) 解构后一次回显：来源已验证，不报。
+        let once = ["let (code, text) = sanitize_upstream_error(raw);", echo].join("\n");
+        let got = json_field_identifier_pairs(&once);
+        assert!(
+            got.is_empty(),
+            "解构绑定之后的 text 回显来源已验证，不得计入，实得 {:?}",
+            got
+        );
+
+        // 3) 解构后两次回显：两处都沿同一个来源，不报。
+        let twice = [
+            "let (code, text) = sanitize_upstream_error(raw);",
+            "let a = json!({\"error\": text, \"code\": code});",
+            echo,
+        ]
+        .join("\n");
+        let got = json_field_identifier_pairs(&twice);
+        assert!(
+            got.is_empty(),
+            "解构绑定之后的两处 text 回显都来源已验证，不得计入，实得 {:?}",
+            got
+        );
+
+        // 4) 解构之后以别的表达式遮蔽：遮蔽处不是解构绑定，回显必须报出。
+        let shadowed_tuple = [
+            "let (code, text) = sanitize_upstream_error(raw);",
+            "let (code, text) = (raw, other);",
+            echo,
+        ]
+        .join("\n");
+        let got = json_field_identifier_pairs(&shadowed_tuple);
+        assert!(
+            got.iter().any(|(f, i)| *f == "error" && i == "text"),
+            "解构之后用别处的元组遮蔽 text，再回显必须计入，实得 {:?}",
+            got
+        );
+
+        // 5) 解构之后重新赋值：赋值处不是解构绑定，回显必须报出。
+        let shadowed_assign = [
+            "let (code, text) = sanitize_upstream_error(raw);",
+            "let text = raw;",
+            echo,
+        ]
+        .join("\n");
+        let got = json_field_identifier_pairs(&shadowed_assign);
+        assert!(
+            got.iter().any(|(f, i)| *f == "error" && i == "text"),
+            "解构之后把 text 重新赋成原文，再回显必须计入，实得 {:?}",
+            got
         );
     }
 
@@ -1816,8 +2009,10 @@ pub(crate) mod collab_policy_tests {
     #[test]
     fn collab_502_upstream_errors_are_sanitized() {
         let src = production_part(include_str!("collab.rs")).to_string();
-        // (字段名, 标识符) 逐对登记清单（计数器已豁免干净写法：字符串字面量
-        // 与归一化后的 text，见 json_field_identifier_pairs）。每一处的理由：
+        // (字段名, 标识符) 逐对登记清单（字符串字面量本就不计；`text` 回显
+        // 只有经 sanitize_upstream_error 解构绑定才免计，见
+        // json_field_identifier_pairs 与 source_counter_tracks_text_provenance）。
+        // 每一处的理由：
         // - ("detail", "s") ×1：send 点对点成功响应的 detail 字段，透传
         //   collab_send_raw 的成功返回（不是错误）；属既有观察项，本轮不改。
         // - ("error", "e") ×1：handle_memory_feedback 的 502 Err 臂，按规格
@@ -2058,12 +2253,20 @@ pub(crate) mod collab_policy_tests {
             body
         );
         // 原始错误不得进响应体：用裸回显计数器（替代逐字匹配，紧凑写法与
-        // 「error 后再带别的字段」同样能数到）。计数器已豁免干净写法 text，
-        // 所以这里只需断言区段内没有任何 error 字段直接跟变量 e。
+        // 「error 后再带别的字段」同样能数到）。fan-out 区段里的 `"error": text`
+        // 若来源不是 sanitize_upstream_error 的解构绑定，也会被计数器报出；
+        // 这里再显式断言区段内没有任何 error 字段直接跟变量 e。
         let echo_in_send = json_field_identifier_pairs(&body);
         assert!(
             !echo_in_send.iter().any(|(f, i)| *f == "error" && i == "e"),
             "handle_collab_send 区段内不得直接回显 error 原文（e）: {:?}",
+            echo_in_send
+        );
+        // 区段内的 text 回显必须来源已验证（解构绑定之后）：任何来源不明的
+        // text 回显都不得出现在这里。
+        assert!(
+            !echo_in_send.iter().any(|(f, i)| *f == "error" && i == "text"),
+            "handle_collab_send 区段内不得出现来源不明的 text 回显: {:?}",
             echo_in_send
         );
         // 原文只进日志，且用 Debug 防换行伪造
