@@ -188,6 +188,78 @@ pub(crate) fn peer_in_company(namespace: &str) -> bool {
 
 
 
+/// 上游错误归一化特征词（匹配不区分大小写）。来源是 mcp_client.rs 里
+/// 各错误模板的真实输出与底层类型的 Display，非凭印象拟定。
+/// 超时：`reqwest::error::TimedOut` 的 Display "operation timed out"、
+/// `format!("HTTP {}", status)` 的原因短语 "Request Timeout"/"Gateway Timeout"、
+/// 以及 stdio 路径的 "MCP stdio 通信超时" 一类文案。
+const SANITIZE_TIMEOUT_WORDS: &[&str] = &["timed out", "timeout", "超时"];
+
+/// 连接/不可用：reqwest Display 的 "error sending request"、原因短语
+/// "Service Unavailable"、以及 io::Error 的拒连/重置文案。注意 reqwest 的
+/// Display 不含源链，HTTP 传输层的超时与拒连同为 "error sending request"，
+/// 无法再细分，统一归入 unavailable；显式超时由 timeout 词与 408/504 承载。
+const SANITIZE_CONNECT_WORDS: &[&str] = &[
+    "error sending request",
+    "unavailable",
+    "connection refused",
+    "refused",
+    "connection reset",
+    "broken pipe",
+    "connect error",
+    "无法连接",
+    "连接失败",
+];
+
+/// 被拒：JSON-RPC error 的 message（mcp_client 用 `format!("MCP error: {}", err)`
+/// 原样拼接）与原因短语 "Unauthorized"/"Forbidden"。
+const SANITIZE_REJECT_WORDS: &[&str] = &[
+    "not authorized",
+    "unauthorized",
+    "authentication failed",
+    "rejected",
+    "forbidden",
+    "admin required",
+    "拒绝",
+];
+
+/// 把上游错误原文归一为 (类别码, 对外文案)。按序判定、先中先得：
+/// 1. 本地固定重试文案原样透传（retry）
+/// 2. 超时特征 → upstream_timeout
+/// 3. 连接失败/不可用特征 → upstream_unavailable
+/// 4. 被拒特征 → upstream_rejected
+/// 5. 其余 → upstream_failed
+///
+/// 返回值只含固定类别码与固定文案，绝不携带原始错误片段；原文只应进日志。
+pub(crate) fn sanitize_upstream_error(raw: &str) -> (&'static str, &'static str) {
+    const RETRY: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
+    if raw == RETRY {
+        return ("retry", RETRY);
+    }
+    let lower = raw.to_ascii_lowercase();
+    if SANITIZE_TIMEOUT_WORDS.iter().any(|w| lower.contains(w)) {
+        ("upstream_timeout", "上游服务响应超时，请稍后重试")
+    } else if SANITIZE_CONNECT_WORDS.iter().any(|w| lower.contains(w)) {
+        ("upstream_unavailable", "上游服务暂不可用，请稍后重试")
+    } else if SANITIZE_REJECT_WORDS.iter().any(|w| lower.contains(w)) {
+        ("upstream_rejected", "上游服务拒绝了请求")
+    } else {
+        ("upstream_failed", "上游服务调用失败，请稍后重试")
+    }
+}
+
+/// 上游失败的统一 502 响应：先打一条 target=collab 的 warn，字段 `err = ?raw`
+/// 保留原文供诊断；回给调用方的只有归一化文案与类别码。
+fn upstream_error_response(raw: &str) -> axum::response::Response {
+    tracing::warn!(target: "collab", err = ?raw, "上游调用失败，返回归一化 502");
+    let (code, text) = sanitize_upstream_error(raw);
+    (
+        axum::http::StatusCode::BAD_GATEWAY,
+        axum::Json(serde_json::json!({"error": text, "code": code})),
+    )
+        .into_response()
+}
+
 /// 解析调用者访问 Memoria 所用的 key：优先取 authenticate 校验后写入 auth_cache 的 badge，
 /// 否则取请求头 `x-agent-key`；两者都没有返回空串。不再用管理密钥代为注册并取回 badge
 /// （单元 B，2026-12-14，十四条裁定第 4 条：修）——凭调用者自称的名字发凭据，
@@ -248,7 +320,7 @@ pub(crate) async fn handle_collab_inbox(
                 Err(e) => {
                     return (
                         axum::http::StatusCode::BAD_GATEWAY,
-                        axum::Json(serde_json::json!({"error": e})),
+                        upstream_error_response(&e),
                     )
                         .into_response();
                 }
@@ -605,7 +677,7 @@ pub(crate) async fn handle_collab_send(
                 Err(e) => {
                     return (
                         axum::http::StatusCode::BAD_GATEWAY,
-                        axum::Json(serde_json::json!({"error": e})),
+                        upstream_error_response(&e),
                     )
                         .into_response();
                 }
@@ -651,7 +723,7 @@ pub(crate) async fn handle_collab_send(
                 Err(e) => {
                     return (
                         axum::http::StatusCode::BAD_GATEWAY,
-                        axum::Json(serde_json::json!({"error": e})),
+                        upstream_error_response(&e),
                     )
                         .into_response();
                 }
@@ -779,7 +851,7 @@ pub(crate) async fn handle_collab_approval(
             Err(e) => {
                 return (
                     axum::http::StatusCode::BAD_GATEWAY,
-                    axum::Json(serde_json::json!({"error": e})),
+                    upstream_error_response(&e),
                 )
                     .into_response();
             }
@@ -874,7 +946,7 @@ pub(crate) async fn handle_collab_approval(
         }
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
-            axum::Json(serde_json::json!({"error": e})),
+            upstream_error_response(&e),
         )
             .into_response(),
     }
@@ -953,7 +1025,7 @@ pub(crate) async fn handle_collab_peers(
         }
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
-            axum::Json(serde_json::json!({"error": e})),
+            upstream_error_response(&e),
         )
             .into_response(),
     }
@@ -993,7 +1065,7 @@ pub(crate) async fn handle_collab_profile(
         Err(e) => {
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({"error": e})),
+                upstream_error_response(&e),
             )
                 .into_response()
         }
@@ -1122,8 +1194,14 @@ pub(crate) async fn handle_collab_delete(
     };
     drop(agent_guard);
     match res {
-        Ok(n) if n > 0 => {
-            axum::Json(serde_json::json!({"status": "ok", "deleted": n})).into_response()
+        Ok(outcome) if outcome.deleted > 0 && outcome.alias_failed => {
+            axum::Json(
+                serde_json::json!({"status": "ok", "deleted": outcome.deleted, "partial": true}),
+            )
+            .into_response()
+        }
+        Ok(outcome) if outcome.deleted > 0 => {
+            axum::Json(serde_json::json!({"status": "ok", "deleted": outcome.deleted})).into_response()
         }
         Ok(_) => (
             axum::http::StatusCode::NOT_FOUND,
@@ -1132,7 +1210,7 @@ pub(crate) async fn handle_collab_delete(
             .into_response(),
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
-            axum::Json(serde_json::json!({"error": e})),
+            upstream_error_response(&e),
         )
             .into_response(),
     }
@@ -1330,5 +1408,205 @@ pub(crate) mod collab_policy_tests {
                 word
             );
         }
+    }
+
+
+    /// 单元二回归锁（2026-12-14，十四条裁定第 10 条：做）：主收件箱删除成功、
+    /// 别名副本删除失败时，响应体必须带 `partial` 标记——否则调用方看不出还有
+    /// 副本可能留着，下轮轮询该消息会「复活」且无从知道。
+    #[test]
+    fn collab_delete_partial_marker_requires_alias_failed() {
+        const SOURCE: &str = include_str!("collab.rs");
+        const START_ANCHOR: &str = "pub(crate) async fn handle_collab_delete(";
+        const END_ANCHOR: &str = "#[cfg(test)]";
+        // 2 处：函数定义 + 本测试的锚点常量字面量（与同模块既有源锚定用例同口径）
+        assert_eq!(SOURCE.matches(START_ANCHOR).count(), 2);
+        assert!(SOURCE.matches(END_ANCHOR).count() >= 2);
+        // 归一 CRLF → LF，后续断言不依赖行尾风格
+        let body: String = SOURCE
+            .split(START_ANCHOR)
+            .nth(1)
+            .and_then(|s| s.split(END_ANCHOR).next())
+            .expect("delete handler body")
+            .replace("\r\n", "\n");
+        assert!(!body.is_empty());
+        // 部分失败分支必须回 partial 标记
+        assert!(
+            body.contains("\"partial\": true"),
+            "delete handler must emit partial marker when alias delete failed:\n{}",
+            body
+        );
+        // 且该分支条件必须依赖 alias_failed（否则任意成功都会标 partial）
+        assert!(
+            body.contains("alias_failed"),
+            "partial branch must be gated on alias_failed:\n{}",
+            body
+        );
+    }
+
+    /// 单元三回归锁（2026-12-14，十四条裁定第 6 条：统一）：八处把上游错误
+    /// 原样塞进 502 响应的写法必须全部换成 `upstream_error_response`，否则内部
+    /// 地址、上游原始文案、DB 错误文本会直接回给调用方。`handle_memory_feedback`
+    /// 一处按规格（§3「不动的两处」与 §5「不动 handle_memory_feedback」）保留，
+    /// 故全文恰剩 1 处；变 0 说明 feedback 被误改，变 >1 说明有漏网。
+    #[test]
+    fn collab_502_upstream_errors_are_sanitized() {
+        const SOURCE: &str = include_str!("collab.rs");
+        // concat! 拼接，避免测试自身字面量自匹配（与同模块既有守护用例同口径）
+        const RAW_ECHO: &str = concat!("json!({\"error\": ", "e})");
+        assert_eq!(
+            SOURCE.matches(RAW_ECHO).count(),
+            1,
+            "expected exactly the handle_memory_feedback site to remain"
+        );
+    }
+
+    /// 单元三：映射表驱动。输入全部由真实错误值按 mcp_client.rs 的 format
+    /// 模板格式化而来（不手写样例），覆盖每个模板分支；断言类别码。
+    #[tokio::test]
+    async fn collab_sanitize_maps_real_mcp_error_values() {
+        let mut cases: Vec<(String, &str)> = Vec::new();
+
+        // mcp_client.rs:210 —— 非 2xx：format!("HTTP {}", resp.status())
+        for (status, want) in [
+            (401u16, "upstream_rejected"),
+            (403u16, "upstream_rejected"),
+            (408u16, "upstream_timeout"),
+            (503u16, "upstream_unavailable"),
+            (504u16, "upstream_timeout"),
+        ] {
+            let code = reqwest::StatusCode::from_u16(status).expect("status");
+            cases.push((format!("HTTP {}", code), want));
+        }
+
+        // mcp_client.rs:243 / 611 —— JSON-RPC error：format!("MCP error: {}", err)
+        for (msg, want) in [
+            (
+                "Namespace agent/x not authorized",
+                "upstream_rejected",
+            ),
+            (
+                "Authentication failed. Send X-Agent-Id and X-Agent-Key headers.",
+                "upstream_rejected",
+            ),
+            ("admin required", "upstream_rejected"),
+        ] {
+            let err = serde_json::json!({"code": -32000, "message": msg});
+            cases.push((format!("MCP error: {}", err), want));
+        }
+
+        // mcp_client.rs:259 —— 传输错误：format!("MCP transport error: {}", e)
+        // 真实连接失败：先占住端口再释放，对端必然拒连
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_addr = closed.local_addr().expect("addr");
+        drop(closed);
+        let e = reqwest::Client::new()
+            .get(format!("http://{}/mcp", closed_addr))
+            .send()
+            .await
+            .expect_err("closed port must fail");
+        cases.push((
+            format!("MCP transport error: {}", e),
+            "upstream_unavailable",
+        ));
+
+        // 真实超时：对端收下连接但不回包
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let hang_addr = hang.local_addr().expect("addr");
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = hang.accept() {
+                use std::io::Read as _;
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .expect("client");
+        let e = client
+            .get(format!("http://{}/mcp", hang_addr))
+            .send()
+            .await
+            .expect_err("hanging peer must time out");
+        let _ = srv.join();
+        cases.push((
+            format!("MCP transport error: {}", e),
+            // 申报：reqwest 的 Display 不含源链，超时与拒连在本模板下不可
+            // 区分，两者均落 upstream_unavailable；显式超时由 HTTP 408/504 承载
+            "upstream_unavailable",
+        ));
+
+        // mcp_client.rs:302 / 645 —— 解析失败：format!("parse result: {}", e)
+        let e = serde_json::from_str::<serde_json::Value>("{").expect_err("bad json");
+        cases.push((format!("parse result: {}", e), "upstream_failed"));
+
+        // mcp_client.rs:45 —— format!("JSON 解析失败: {}", e)
+        let e = serde_json::from_str::<serde_json::Value>("not json")
+            .expect_err("bad json");
+        cases.push((format!("JSON 解析失败: {}", e), "upstream_failed"));
+
+        // 规格第 1 条：本地固定文案原样透传
+        cases.push((
+            "主收件箱无此消息，别名副本删除未成功，请重试".to_string(),
+            "retry",
+        ));
+
+        for (raw, want) in &cases {
+            let (code, _text) = sanitize_upstream_error(raw);
+            assert_eq!(code, *want, "raw={:?}", raw);
+        }
+    }
+
+    /// 单元三：不回显性质。原始错误里含内部地址、路径、类密钥串，输出的
+    /// 类别码与文案都不得含这些片段。
+    #[test]
+    fn collab_sanitize_never_echoes_raw() {
+        let secrets = [
+            "10.0.0.7",
+            "192.168.1.55",
+            "C:\\services",
+            "memoria.db",
+            "svc-abcdefghijklmnop1234567890",
+            "9003",
+            "8778",
+        ];
+        for raw in [
+            "a2a_recv 失败: MCP transport error: error sending request for url "
+                .to_string()
+                + "(http://10.0.0.7:9003/mcp)",
+            "parse result: expected value at line 1 column 1 in "
+                .to_string()
+                + "C:\\services\\memoria\\data\\memoria.db",
+            "a2a_send 业务失败（to=office-agent）: svc-abcdefghijklmnop1234567890".to_string(),
+            "连接 http://192.168.1.55:8778/embed 失败: connection refused".to_string(),
+            "timeout contacting http://127.0.0.1:9003/mcp after 30s".to_string(),
+        ] {
+            let (code, text) = sanitize_upstream_error(&raw);
+            for secret in secrets {
+                assert!(
+                    !code.contains(secret),
+                    "category code leaked {:?}: raw={:?}",
+                    secret,
+                    raw
+                );
+                assert!(
+                    !text.contains(secret),
+                    "sanitized text leaked {:?}: raw={:?}",
+                    secret,
+                    raw
+                );
+            }
+        }
+    }
+
+    /// 单元三：透传测试。本地固定重试文案原样返回，类别码 retry。
+    #[test]
+    fn collab_sanitize_passes_through_retry_message() {
+        const MSG: &str = "主收件箱无此消息，别名副本删除未成功，请重试";
+        let (code, text) = sanitize_upstream_error(MSG);
+        assert_eq!(code, "retry");
+        assert_eq!(text, MSG);
     }
 }
