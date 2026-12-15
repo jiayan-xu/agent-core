@@ -36,13 +36,43 @@ impl<'a> Drop for EvolveGuard<'a> {
 /// 进化密钥闸门的取值：把配置里的 `${VAR}` / `$VAR` 占位展开成运行时真值。
 ///
 /// `agent.toml` 因此可以只写占位（如 `evolve_key = "${EVOLVE_KEY}"`），不落盘明文密钥。
-/// 返回空串表示「未配置」，由调用方走 403 fail-closed 分支；变量未设置时 `expand_env`
-/// 保留字面串，因此不会意外匹配任何真实密钥。
+/// 返回空串表示「未配置」，由调用方走 403 fail-closed 分支。变量未设置时 `expand_env`
+/// 保留字面串，此处把展开后仍残留占位的结果判为未配置 → 403，因为占位名不是秘密，
+/// 不能让字面串当口令。
 pub(crate) fn resolve_evolve_key(configured: Option<&str>) -> String {
     match configured {
-        Some(raw) if !raw.is_empty() => crate::config::expand_env(raw),
+        Some(raw) if !raw.is_empty() => {
+            let expanded = crate::config::expand_env(raw);
+            if has_unexpanded_placeholder(&expanded) {
+                String::new()
+            } else {
+                expanded
+            }
+        }
         _ => String::new(),
     }
+}
+
+/// 展开结果里是否仍残留未展开的占位：`${...}` 或 `$NAME`（`$` 后紧跟字母/数字/下划线）。
+/// `$$` 不算占位（`$` 后不是名字字符）。占位名不是秘密，残留占位不能当口令。
+fn has_unexpanded_placeholder(s: &str) -> bool {
+    if s.contains("${") {
+        return true;
+    }
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            continue;
+        }
+        match chars.peek() {
+            Some(&nc) if nc.is_alphanumeric() || nc == '_' => return true,
+            Some(&'$') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Phase 7：代码自我进化引擎（POST /api/evolve，SSE 流式）
@@ -471,12 +501,19 @@ mod tests {
         assert_eq!(resolve_evolve_key(Some("${PATH}")), path);
     }
 
-    /// 变量未设置时保留字面串：不会被静默展开成空串，也不会等于任何真实密钥
-    /// （fail-closed 的依据）。
+    /// 变量未设置的占位不能当口令：展开后仍残留占位 → 判为未配置（空串），调用方走 403。
     #[test]
-    fn resolve_evolve_key_unset_placeholder_stays_literal() {
-        let unset = "${ZCODE_EVOLVE_KEY_SURELY_UNSET_7f3a}";
-        assert_eq!(resolve_evolve_key(Some(unset)), unset);
+    fn resolve_evolve_key_unset_placeholder_is_unconfigured() {
+        let braced = "${ZCODE_EVOLVE_KEY_SURELY_UNSET_7f3a}";
+        assert!(resolve_evolve_key(Some(braced)).is_empty());
+        let bare = "$ZCODE_EVOLVE_KEY_SURELY_UNSET_7f3a";
+        assert!(resolve_evolve_key(Some(bare)).is_empty());
+    }
+
+    /// 字面密钥里 `$` 后面不是名字字符（如 `pa$$word`）不算占位，原样返回。
+    #[test]
+    fn resolve_evolve_key_literal_dollar_not_placeholder() {
+        assert_eq!(resolve_evolve_key(Some("pa$$word")), "pa$$word");
     }
 
     /// 未配置 / 配置空串 → 空串，调用方据此返回 403。
@@ -551,5 +588,33 @@ mod tests {
         )
         .await;
         assert_eq!(mismatch.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// 端到端闸门（真实 handler）：配置写未设置的占位、请求头就带占位字面串本身 → 403。
+    /// 占位名不是秘密：字面串不能当口令；不是 401，也不是放行后的 400。
+    #[tokio::test]
+    async fn evolve_gate_rejects_unset_placeholder_literal() {
+        let env = crate::test_support::build_state("http://127.0.0.1:1").await;
+        crate::test_support::assert_safe_server(&env.st).await;
+        let placeholder = "${ZCODE_EVOLVE_KEY_SURELY_UNSET_7f3a}";
+        {
+            let mut cfg = env.st.config.lock().await;
+            cfg.code_evolution = Some(
+                toml::from_str(&format!("enabled = true\nevolve_key = \"{placeholder}\""))
+                    .expect("code_evolution toml"),
+            );
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-evolve-key",
+            placeholder.parse().expect("static header value"),
+        );
+        let res = handle_code_evolve(
+            State(env.st.clone()),
+            headers,
+            Some(Json(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::FORBIDDEN);
     }
 }
