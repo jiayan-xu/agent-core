@@ -33,6 +33,18 @@ impl<'a> Drop for EvolveGuard<'a> {
     }
 }
 
+/// 进化密钥闸门的取值：把配置里的 `${VAR}` / `$VAR` 占位展开成运行时真值。
+///
+/// `agent.toml` 因此可以只写占位（如 `evolve_key = "${EVOLVE_KEY}"`），不落盘明文密钥。
+/// 返回空串表示「未配置」，由调用方走 403 fail-closed 分支；变量未设置时 `expand_env`
+/// 保留字面串，因此不会意外匹配任何真实密钥。
+pub(crate) fn resolve_evolve_key(configured: Option<&str>) -> String {
+    match configured {
+        Some(raw) if !raw.is_empty() => crate::config::expand_env(raw),
+        _ => String::new(),
+    }
+}
+
 /// Phase 7：代码自我进化引擎（POST /api/evolve，SSE 流式）
 ///
 /// 安全模型（对齐圆桌共识 + 人类否决闸门 + P0 加固）：
@@ -62,7 +74,7 @@ pub(crate) async fn handle_code_evolve(
     };
     // P0-1：专用进化密钥闸门（fail-closed）。即便已通过全局 auth_middleware 的自动开户，
     // 触发进化仍必须携带与配置匹配的 `x-evolve-key`，否则 401。避免「端口可达 + 自动开户 = 即可触发进化」。
-    let cfg_evolve_key = ce.evolve_key.clone().unwrap_or_default();
+    let cfg_evolve_key = resolve_evolve_key(ce.evolve_key.as_deref());
     if cfg_evolve_key.is_empty() {
         return (
             axum::http::StatusCode::FORBIDDEN,
@@ -422,4 +434,122 @@ pub(crate) async fn handle_meta_evolution_status(
     let res = agent.meta_evolution_status().await;
     drop(agent_guard);
     Json(res).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 取一个「一定已设置、且取值可安全放进请求头」的环境变量。
+    /// PATH 在含中文目录的 Windows 上不是可见 ASCII，不能塞进 HTTP 头，故按候选表挑第一个可用的。
+    /// 挑不到直接 panic（不静默跳过）。
+    fn header_safe_env_var() -> (&'static str, String) {
+        for name in ["SystemRoot", "USERPROFILE", "USERNAME", "TEMP", "HOME", "USER"] {
+            if let Ok(v) = std::env::var(name) {
+                if axum::http::HeaderValue::from_str(&v).is_ok() {
+                    return (name, v);
+                }
+            }
+        }
+        panic!("no header-safe env var available for the evolve gate test");
+    }
+
+    /// 不含 `$` 的字面密钥原样返回（既有部署形态不受影响）。
+    #[test]
+    fn resolve_evolve_key_literal_passthrough() {
+        assert_eq!(
+            resolve_evolve_key(Some("literal-evolve-key")),
+            "literal-evolve-key"
+        );
+    }
+
+    /// `${VAR}` 按运行时环境变量展开——「agent.toml 不落盘明文密钥」的前提。
+    /// 用一定存在的 PATH，不 set_var，避免并行用例互相污染。
+    #[test]
+    fn resolve_evolve_key_expands_env_placeholder() {
+        let path = std::env::var("PATH").expect("PATH must be set");
+        assert_eq!(resolve_evolve_key(Some("${PATH}")), path);
+    }
+
+    /// 变量未设置时保留字面串：不会被静默展开成空串，也不会等于任何真实密钥
+    /// （fail-closed 的依据）。
+    #[test]
+    fn resolve_evolve_key_unset_placeholder_stays_literal() {
+        let unset = "${ZCODE_EVOLVE_KEY_SURELY_UNSET_7f3a}";
+        assert_eq!(resolve_evolve_key(Some(unset)), unset);
+    }
+
+    /// 未配置 / 配置空串 → 空串，调用方据此返回 403。
+    #[test]
+    fn resolve_evolve_key_none_and_empty() {
+        assert!(resolve_evolve_key(None).is_empty());
+        assert!(resolve_evolve_key(Some("")).is_empty());
+    }
+
+    /// 端到端闸门（真实 handler）：配置写占位、环境变量已设、请求头带展开后的真值 → 放行。
+    /// 放行后因缺 target_path 返回 400；若拿到 401 说明闸门仍按未展开的字面串比对。
+    #[tokio::test]
+    async fn evolve_gate_accepts_expanded_env_key() {
+        let env = crate::test_support::build_state("http://127.0.0.1:1").await;
+        crate::test_support::assert_safe_server(&env.st).await;
+        let (var, value) = header_safe_env_var();
+        {
+            let mut cfg = env.st.config.lock().await;
+            cfg.code_evolution = Some(
+                toml::from_str(&format!("enabled = true\nevolve_key = \"${{{var}}}\""))
+                    .expect("code_evolution toml"),
+            );
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-evolve-key", value.parse().expect("header-safe value"));
+        let res = handle_code_evolve(
+            State(env.st.clone()),
+            headers,
+            Some(Json(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// 端到端闸门（真实 handler）：未配密钥 → 403；口令不匹配 → 401。状态码与既有契约一致。
+    #[tokio::test]
+    async fn evolve_gate_rejects_unconfigured_and_mismatch() {
+        let env = crate::test_support::build_state("http://127.0.0.1:1").await;
+        crate::test_support::assert_safe_server(&env.st).await;
+        {
+            let mut cfg = env.st.config.lock().await;
+            cfg.code_evolution =
+                Some(toml::from_str("enabled = true").expect("code_evolution toml"));
+        }
+        let unconfigured = handle_code_evolve(
+            State(env.st.clone()),
+            axum::http::HeaderMap::new(),
+            Some(Json(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(unconfigured.status(), axum::http::StatusCode::FORBIDDEN);
+
+        let (var, _value) = header_safe_env_var();
+        {
+            let mut cfg = env.st.config.lock().await;
+            cfg.code_evolution = Some(
+                toml::from_str(&format!("enabled = true\nevolve_key = \"${{{var}}}\""))
+                    .expect("code_evolution toml"),
+            );
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-evolve-key",
+            "definitely-not-the-configured-key"
+                .parse()
+                .expect("static header value"),
+        );
+        let mismatch = handle_code_evolve(
+            State(env.st.clone()),
+            headers,
+            Some(Json(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(mismatch.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
 }
