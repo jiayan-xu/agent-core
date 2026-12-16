@@ -175,7 +175,7 @@ pub(crate) async fn handle_approval_history(
 /// 判定审批单是否属于网关执行链路（批准恢复执行与驳回结果通知共用同一判据）。
 /// 网关创建审批单时必带 execution_id；调用方可在请求体自定义 session_id，不靠前缀判断。
 pub(crate) fn is_gateway_approval(p: &agent_core::approval::PendingApproval) -> bool {
-    p.session_id.starts_with("gateway/")
+    p.execution_id.is_some()
 }
 
 /// 驳回后是否向原调用方回发结果通知：与批准分支同判据（网关审批）+ 总开关 + 白名单工具。

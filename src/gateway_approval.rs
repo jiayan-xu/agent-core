@@ -31,7 +31,8 @@ pub struct GatewayApprovalConfig {
     /// 白名单写操作快速通道总开关（默认 false：关着时本功能不存在）
     #[serde(default)]
     pub whitelist_fastlane: bool,
-    /// 允许走快速通道的调用方身份名单（按安装标签填；相等或 `_<条目>` 后缀；空=无人）
+    /// 允许走快速通道的调用方身份名单（不含 `*` 完整相等；以 `*` 开头为后缀通配；
+    /// 空条目与只有 `*` 的条目忽略；默认填完整 id，通配只给确认过命名规则的场景）
     #[serde(default)]
     pub fastlane_callers: Vec<String>,
     /// 是否往调用方收件箱发结果通知（默认 true；仅 whitelist_fastlane 开启时生效）
@@ -100,22 +101,24 @@ pub enum FastlaneDecision {
     Human(String),
 }
 
-/// 调用方身份是否在快速通道名单内：相等或 `_<条目>` 后缀（大小写敏感；空值一律假）。
+/// 调用方身份是否在快速通道名单内（大小写敏感；空调用方、空条目、只有 `*` 的条目一律忽略）：
+/// - 条目不含 `*`：只认调用方 id 与条目完全相等（取消旧的自动下划线后缀匹配）；
+/// - 条目以 `*` 开头：后缀通配，调用方 id 以 `*` 之后的部分结尾即命中
+///   （默认填完整 id；`*_xxx` 会命中任意前缀加 `_xxx` 的 id，这是通配的固有代价）；
+/// - 其余含 `*` 的条目（内部星号等）按非法条目 fail-closed 永不命中。
 pub fn fastlane_caller_allowed(caller: &str, allow: &[String]) -> bool {
     if caller.trim().is_empty() {
         return false;
     }
     allow.iter().any(|raw| {
         let entry = raw.trim();
-        if entry.is_empty() {
+        if entry.is_empty() || entry == "*" {
             return false;
         }
-        if caller == entry {
-            return true;
+        match entry.strip_prefix('*') {
+            Some(suffix) => !suffix.is_empty() && !suffix.contains('*') && caller.ends_with(suffix),
+            None => !entry.contains('*') && caller == entry,
         }
-        caller
-            .strip_suffix(entry)
-            .map_or(false, |prefix| prefix.ends_with('_'))
     })
 }
 

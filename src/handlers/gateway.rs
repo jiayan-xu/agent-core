@@ -277,6 +277,7 @@ pub(crate) async fn handle_tool_execute(
                         execution_id.clone(),
                         trace_id.clone(),
                         verdict,
+                        true, // 规则快速通道：执行结果才发调用方通知
                     )
                     .await;
                 }
@@ -317,6 +318,7 @@ pub(crate) async fn handle_tool_execute(
                             execution_id.clone(),
                             trace_id.clone(),
                             verdict,
+                            false, // 既有 judge 自动批准：保持原行为，不发快速通道通知
                         )
                         .await;
                     }
@@ -535,10 +537,11 @@ async fn execute_auto_approved(
     execution_id: String,
     trace_id: String,
     verdict: agent_core::gateway_approval::RiskVerdict,
+    // 是否规则快速通道触发（显式控制流，不用展示用 model 字符串判断）；
+    // true 时执行完成后发调用方通知，既有 judge 自动批准传 false 保持原行为。
+    fastlane_notice: bool,
 ) -> axum::response::Response {
     let t_auto = std::time::Instant::now();
-    // 只有白名单快速通道（规则判定）执行完才发调用方通知；既有 judge 自动批准行为不变。
-    let fastlane_notice = verdict.model == "rule:whitelist-fastlane";
     let approval_id = format!(
         "auto_{}_{}_{}",
         chrono::Utc::now().timestamp_millis(),
@@ -726,7 +729,8 @@ fn mask_notice_text(text: &str) -> String {
 impl FastlaneNotice {
     fn envelope(&self) -> serde_json::Value {
         serde_json::json!({
-            "type": "notify",
+            // PFAiX 私信页/通讯录聊天浮层只拉 types=message；kind 保留供程序过滤。
+            "type": "message",
             "subject": self.title,
             "body": self.body,
             "content": self.body,
@@ -1094,7 +1098,7 @@ mod tests {
     // ── ADR-018 白名单快速通道接线与通知 ────────────────────────────────
 
     /// 假脱敏器：接线用例一律注入它，不触真实 privacy 映射；
-    /// 真实脱敏只保留下方一条专门用例（本轮不跑，等 privacy 隔离修复合并后再跑）。
+    /// 真实脱敏只保留下方一条专门用例。
     fn fake_mask(text: &str) -> String {
         text.replace("苏B12345", "「车牌FAKE」")
     }
@@ -1308,9 +1312,8 @@ mod tests {
         assert!(rejected.body.contains("ap_reject_1"), "{}", rejected.body);
     }
 
-    /// 真实脱敏唯一专门用例：本轮不跑（等 privacy 隔离修复合并后再跑）。
+    /// 真实脱敏专门用例：privacy 测试隔离已合并，测试构建只写临时目录。
     #[tokio::test]
-    #[ignore = "等 privacy 隔离修复合并后再跑"]
     async fn whitelist_notice_real_privacy_masks_synthetic_plate() {
         let args = notice_args();
         let outcome = super::NoticeOutcome::Failure {
