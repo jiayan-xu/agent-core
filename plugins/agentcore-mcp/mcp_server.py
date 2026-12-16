@@ -337,7 +337,7 @@ _CN_KIND = {"CAR": "车牌", "ORG": "公司", "PH": "手机", "ID": "证件"}
 # 2026-11-11 P0-2 脱敏覆盖度审计修订（与 office_proxy/proxy.py 保持同规同步）：
 # ① 车牌允许一位分隔符（苏E·1A2B3 / 苏E.12345 等 ·•.・ 写法此前漏脱敏）
 # ② 手机号允许 +86/86 前缀（+8613900000001 此前被前邻数字 (?<!\d) 拦下漏脱敏）
-_PLATE_RE = re.compile(r"[京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新][A-HJ-NP-Z][·•.・]?[A-HJ-NP-Z0-9]{4,6}")
+_PLATE_RE = re.compile(r"[京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙][A-HJ-NP-Z][·•.・]?[A-HJ-NP-Z0-9]{4,6}")
 _ORG_RE = re.compile(r"[\u4e00-\u9fff（）()]{2,24}(?:有限公司|股份公司|集团|合伙企业)")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?86)?1[3-9]\d{9}(?!\d)")
 _IDCARD_RE = re.compile(r"(?<!\d)\d{17}[0-9Xx](?!\d)")
@@ -536,8 +536,63 @@ def _refresh_mask_cache():
     _MASK_CACHE["sorted_pairs"] = pairs
 
 
-def unmask_text(text, pairs=None):
-    """入站反掩码：[车牌N] → 原文。pairs 传入时用缓存（递归内共享）。"""
+def _unmask_pair(text, real, token, bare=True):
+    """按统一规则还原单个 (真实值, token) 对（与 office_proxy 同规）。
+
+    1) 精确 token（带原括号）任意位置替换；
+    2) 「X」与 [X] 两种括号写法互认，任意位置；
+    3) 车牌类裸写法 车牌N：前后都不是 ASCII 数字时才还原（仅 bare=True）；
+    4) 其它类别（公司/手机/证件）裸写法：仅整串 trim 后恰好等于它时还原（仅 bare=True）。
+    """
+    text = text.replace(token, real)
+    inner = None
+    alt = None
+    if len(token) >= 2 and token[0] == "「" and token[-1] == "」":
+        inner = token[1:-1]
+        alt = "[" + inner + "]"
+    elif len(token) >= 2 and token[0] == "[" and token[-1] == "]":
+        inner = token[1:-1]
+        alt = "「" + inner + "」"
+    if not inner:
+        return text
+    if alt in text:
+        text = text.replace(alt, real)
+    if not bare or inner not in text:
+        return text
+    if inner.startswith("车牌"):
+        # 前后都不是 ASCII 数字才还原（防「车牌13」吃掉「车牌137」的一段）；
+        # str.find 循环替代 re.sub，避免大量 token 时 regex 编译缓存抖动。
+        out = []
+        pos = 0
+        n = len(inner)
+        while True:
+            idx = text.find(inner, pos)
+            if idx < 0:
+                out.append(text[pos:])
+                break
+            end = idx + n
+            prev_digit = idx > 0 and "0" <= text[idx - 1] <= "9"
+            next_digit = end < len(text) and "0" <= text[end] <= "9"
+            if not prev_digit and not next_digit:
+                out.append(text[pos:idx])
+                out.append(real)
+                pos = end
+            else:
+                out.append(text[pos:idx + 1])
+                pos = idx + 1
+        return "".join(out)
+    if inner.startswith(("公司", "手机", "证件")):
+        # 其它类别裸写法只认整串（trim 后），防「公司1楼」「手机1个」正文被误改
+        if text.strip() == inner:
+            return text.replace(inner, real)
+    return text
+
+
+def unmask_text(text, pairs=None, bare=True):
+    """入站反掩码：[车牌N] → 原文。pairs 传入时用缓存（递归内共享）。
+
+    bare=False 时只做精确 token 与闭合括号互认，跳过裸写法（流式切片用）。
+    """
     if not isinstance(text, str) or not text:
         return text
     if _mask_disabled():
@@ -545,8 +600,7 @@ def unmask_text(text, pairs=None):
     if pairs is None:
         _, pairs = _load_unmask_map()
     for real, token in pairs:
-        if token in text:
-            text = text.replace(token, real)
+        text = _unmask_pair(text, real, token, bare=bare)
     return text
 
 
