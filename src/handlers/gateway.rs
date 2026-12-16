@@ -38,6 +38,20 @@ fn err_json(status: StatusCode, code: &str, message: &str) -> axum::response::Re
         .into_response()
 }
 
+fn precheck_error_message(problems: &[crate::arg_precheck::ArgProblem]) -> String {
+    problems
+        .iter()
+        .map(|p| {
+            if p.field == "$" {
+                p.message.clone()
+            } else {
+                format!("[{}] {}", p.field, p.message)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 pub(crate) async fn handle_tool_execute(
     State(st): State<Arc<AppState>>,
     axum::Extension(auth): axum::Extension<AuthContext>,
@@ -62,6 +76,10 @@ pub(crate) async fn handle_tool_execute(
 
     if body.tool.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "invalid-params", "tool 不能为空");
+    }
+    if let Err(problems) = crate::arg_precheck::precheck_tool_args(&body.tool, &body.arguments) {
+        let message = precheck_error_message(&problems);
+        return err_json(StatusCode::BAD_REQUEST, "invalid-params", &message);
     }
     let persona = body.persona_id.clone().unwrap_or_else(|| "default".into());
     let session_id = body
@@ -417,6 +435,16 @@ pub(crate) async fn handle_tool_execute_get(
 
 // ── 分级审批辅助（2026-09-03）────────────────────────────────────────────
 
+/// 从 args 取规范化 plate（纯函数，便于单测；与 arg_precheck 归一化同口径）。
+fn normalized_plate_from_args(args: &serde_json::Value) -> Option<String> {
+    let normalized = crate::arg_precheck::norm_str_value(args.get("plate"));
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
 /// T1 工具改前状态抓取（撤销依据）。首批 manage_whitelist 行级；其余 None。
 async fn capture_before_state(
     agent: &Arc<agent_core::agent::AgentCore>,
@@ -424,10 +452,15 @@ async fn capture_before_state(
     args: &serde_json::Value,
     allowed_ns: &[String],
 ) -> Option<serde_json::Value> {
-    if tool != "manage_whitelist" {
+    // 工具名判定走共享谓词（去首尾空白 + ASCII 忽略大小写），不把正确性押在
+    // 调用方不变量上：空白变体同样能抓到改前状态。内部 query 也传去空白后的
+    // tool，避免空白变体在 call_tool_routed 解析阶段失败；不转小写——大小写
+    // 变体交给既有解析/纠错路径，且 to_lowercase 可能对非 ASCII 做 Unicode 折叠。
+    if !agent_core::gateway_approval::is_whitelist_tool_name(tool) {
         return None;
     }
-    let plate = args.get("plate")?.as_str()?.to_string();
+    let tool = tool.trim();
+    let plate = normalized_plate_from_args(args)?;
     // confirmed=true 过受控写红线（boundary 对 manage_whitelist 全动作黄线，query 也拦）
     let q = serde_json::json!({"action": "query", "plate": plate, "confirmed": true});
     // allowed_ns 不能为空：源级门控拒空授权域（网关 R2 同坑）
@@ -697,5 +730,128 @@ pub(crate) async fn handle_auto_write_undo(
         }))
         .into_response(),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-failed", &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 预检必须在「tool 不能为空」之后、工具分级 / check_tool / create_request_for_session 之前。
+    /// 不下手起假 AppState：test_support::build_state 的 agent 字段为 None，
+    /// handle_tool_execute 在预检之前就返回 503；带完整 AgentCore 的假环境成本过高。
+    /// 故用源码顺序断言锁定网关接线位置。
+    fn strip_comment_lines(src: &str) -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn whitelist_arg_precheck_wired_before_approval() {
+        const SOURCE: &str = include_str!("gateway.rs");
+        let prod_owned = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
+        let empty_check = prod
+            .find(concat!("body.tool.trim()", ".is_empty()"))
+            .expect("tool empty check");
+        let precheck = prod
+            .find(concat!("precheck_tool_args", "("))
+            .expect("gateway must call precheck_tool_args");
+        let check_tool = prod
+            .find(concat!("check_tool", "("))
+            .expect("check_tool call site");
+        let judge = prod
+            .find(concat!("judge_risk_with", "("))
+            .expect("judge_risk_with call site");
+        let approval = prod
+            .find(concat!("create_request_for_session", "("))
+            .expect("create_request_for_session call site");
+        assert!(
+            empty_check < precheck,
+            "precheck must run after tool-empty check (empty={empty_check}, precheck={precheck})"
+        );
+        assert!(
+            precheck < check_tool,
+            "precheck must run before check_tool (precheck={precheck}, check_tool={check_tool})"
+        );
+        assert!(
+            precheck < judge,
+            "precheck must run before judge_risk_with (precheck={precheck}, judge={judge})"
+        );
+        assert!(
+            precheck < approval,
+            "precheck must run before create_request_for_session (precheck={precheck}, approval={approval})"
+        );
+        let window: String = prod[precheck..].chars().take(400).collect();
+        assert!(
+            window.contains(concat!("\"invalid-", "params\"")),
+            "precheck failure must return invalid-params"
+        );
+    }
+
+    #[test]
+    fn normalized_plate_from_args_handles_array_and_whitespace() {
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":[" 苏B ","12345 "]})),
+            Some("苏B12345".to_string())
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":" 苏B12345 "})),
+            Some("苏B12345".to_string())
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":[]})),
+            None
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({})),
+            None
+        );
+    }
+
+    #[test]
+    fn precheck_error_message_prefixes_field_paths() {
+        let problems = vec![
+            crate::arg_precheck::ArgProblem {
+                field: "plate".to_string(),
+                message: "车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345".to_string(),
+            },
+            crate::arg_precheck::ArgProblem {
+                field: "$".to_string(),
+                message: "顶层缺参".to_string(),
+            },
+            crate::arg_precheck::ArgProblem {
+                field: "plates[2]".to_string(),
+                message: "参数含未还原的脱敏占位符（车牌1）".to_string(),
+            },
+        ];
+        let msg = super::precheck_error_message(&problems);
+        assert_eq!(
+            msg,
+            "[plate] 车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345；顶层缺参；[plates[2]] 参数含未还原的脱敏占位符（车牌1）"
+        );
+    }
+
+    #[test]
+    fn debug_default_mask_path_is_temp_not_production() {
+        let path = agent_core::privacy::debug_default_mask_path();
+        let rendered = path.to_string_lossy().to_string();
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
     }
 }

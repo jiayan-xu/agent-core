@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MCP_PATH = r"C:\Users\user\agent-core\plugins\agentcore-mcp\mcp_server.py"
+MCP_PATH = os.path.join(HERE, "..", "mcp_server.py")
 PROXY_PATH = r"C:\Users\user\office_proxy\proxy.py"
 MARKER = os.path.join(os.path.expanduser("~"), ".agent-core-mask-off")
 MARKER_ABS = r"C:\Users\user\.agent-core-mask-off"
@@ -65,13 +65,13 @@ PLATES_HIT = ["苏E12345", "苏ED1234", "苏E123456", "苏E·1A2B3", "苏E·1234
               "苏A.D1234", "沪C•2B345", "皖P・D6789"]
 PLATES_MISS_OK = ["苏E··12345", "苏E123"]            # 双分隔/超短：本就不该命中
 ORGS_SUFFIX = ["[scrub-hist-2]", "[scrub-hist-1]",
-               "[scrub-org-17]", "[scrub-org-14]",
+               "示例环保服务有限公司", "示例环境科技有限公司",
                "[scrub-hist-3]", "[scrub-hist-10]"]
-ORGS_DICT = ["[scrub-hist-4]", "[scrub-org-23]", "[scrub-hist-5]", "[scrub-hist-9]", "[scrub-hist-11]",
+ORGS_DICT = ["江苏示例生态科技", "示例生态科技", "[scrub-hist-5]", "[scrub-hist-9]", "[scrub-hist-11]",
              "[scrub-hist-6]", "[scrub-hist-13]", "[scrub-hist-7]", "[scrub-hist-8]", "[scrub-hist-14]", "[scrub-hist-15]"]
-PHONES_HIT = ["[scrub-map-1]", "+86[scrub-map-1]", "86[scrub-map-1]"]
+PHONES_HIT = ["13900000001", "+8613900000001", "8613900000001"]
 PHONES_MISS_OK = ["1234567890123", "1381234567"]     # 13 位长串/10 位短串：不误伤
-IDS_HIT = ["320581199001011234", "32058119900101123X", "32058119900101123x"]
+IDS_HIT = ["320102199001010010", "32010219900101007X", "32010219900101007x"]
 TOKEN_RE = None  # 运行时编译：「(车牌|公司|手机|证件)N」
 
 
@@ -90,13 +90,22 @@ def main():
     ap.add_argument("--json", dest="json_out", default=None)
     args = ap.parse_args()
 
+    # 自包含夹具：临时目录承载 AGENTS_ROOT / 组织词典 / 映射，不读写生产路径
+    tmp = tempfile.mkdtemp(prefix="mask_audit_")
+    agents_root = os.path.join(tmp, "agents_root")
+    os.makedirs(agents_root, exist_ok=True)
+    os.environ["PFAIX_AGENTS_ROOT"] = agents_root
+    org_dict_path = os.path.join(tmp, "org_dict.json")
+    with open(org_dict_path, "w", encoding="utf-8") as f:
+        json.dump(ORGS_DICT, f, ensure_ascii=False)
+    os.environ["AGENTCORE_ORG_DICT"] = org_dict_path
+
     mcp = _import("acm_audit", MCP_PATH)
     proxy = _import("opx_audit", PROXY_PATH)
     global TOKEN_RE
     TOKEN_RE = __import__("re").compile(r"「(车牌|公司|手机|证件)\d+」")
 
     a = Audit()
-    tmp = tempfile.mkdtemp(prefix="mask_audit_")
     mcp_map = os.path.join(tmp, "mcp_map.json")
     # office_proxy 的 mask_file 有 AGENTS_ROOT 越界防护（T7 实证项）——
     # 测试映射必须按真实约定放 <AGENTS_ROOT>/<tag>/work/ 下，用专用 tag 隔离
@@ -163,8 +172,8 @@ def main():
             a.check("T4", "%s 证件命中（含X/x尾号）" % name, not leaks, leaks)
 
         # T5 roundtrip（office_proxy unmask；agentcore-mcp unmask pairs 路径）
-        sample = ("苏E·1A2B3 [scrub-hist-4] +86[scrub-map-1] "
-                  "32058119900101123X [scrub-org-17] 计量吨位23.5")
+        sample = ("苏E·1A2B3 江苏示例生态科技 +8613900000001 "
+                  "32010219900101007X 示例环保服务有限公司 计量吨位23.5")
         masked = proxy.mask_text(sample, proxy_map)
         restored = proxy.unmask_text(masked, proxy_map)
         a.check("T5", "office_proxy roundtrip 无损还原", restored == sample,
