@@ -1857,7 +1857,7 @@ mod tray_bootstrap_tests {
         assert_safe_server(&env.st).await;
         let headers = tray_headers("some-agent", Some("wrong-key"));
         let t0 = std::time::Instant::now();
-        let res = authenticate_with(&headers, &env.st, true).await;
+        let res = authenticate_with_lookup_budget(&headers, &env.st, true, None).await;
         let elapsed = t0.elapsed();
         assert!(res.is_err(), "无预算慢 memoria 也应按其结论拒绝");
         let resp = res.err().expect("checked is_err");
