@@ -7,6 +7,8 @@
 
 use serde_json::Value;
 
+pub(crate) use agent_core::gateway_approval::norm_str_value;
+
 const PLACEHOLDER_KINDS: [&str; 4] = ["车牌", "公司", "手机", "证件"];
 const WHITELIST_TOOL: &str = "manage_whitelist";
 const WHITELIST_ACTIONS: [&str; 5] = [
@@ -136,6 +138,20 @@ fn walk_placeholders(v: &Value, path: &str, whitelist_tool: bool, out: &mut Vec<
             }
         }
         Value::Array(items) => {
+            let all_scalar = items.iter().all(|item| {
+                matches!(
+                    item,
+                    Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null
+                )
+            });
+            if whitelist_tool && all_scalar {
+                let joined = norm_str_value(Some(v));
+                if let Some(tok) = find_placeholder(&joined) {
+                    let field = if path.is_empty() { "$" } else { path };
+                    out.push(ArgProblem::new(field, placeholder_message(&tok, true)));
+                    return;
+                }
+            }
             for (i, item) in items.iter().enumerate() {
                 let child = if path.is_empty() {
                     format!("[{}]", i)
@@ -167,47 +183,8 @@ fn walk_placeholders(v: &Value, path: &str, whitelist_tool: bool, out: &mut Vec<
 
 // ── 白名单工具参数契约（仅 manage_whitelist）────────────────────────────────
 
-/// 近似 Python `str(v)`（仅用于 `_norm_str` 归一化元素/非标量值）。
-fn python_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_string(),
-        Value::Bool(b) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(_) | Value::Object(_) => v.to_string(),
-    }
-}
-
-/// 对齐 dashboard `WhitelistSkill._norm_str`（只用于校验，不改写下游参数）：
-/// str -> strip；list/tuple -> 各元素 str(x).strip() 拼接非空项；None -> ""；
-/// 其余 -> str(v).strip()。
-fn norm_str(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Array(items)) => {
-            let mut out = String::new();
-            for item in items {
-                let piece = python_str(item);
-                let t = piece.trim();
-                if !t.is_empty() {
-                    out.push_str(t);
-                }
-            }
-            out
-        }
-        Some(other) => python_str(other).trim().to_string(),
-    }
-}
-
 fn normalized_field(map: &serde_json::Map<String, Value>, field: &str) -> String {
-    norm_str(map.get(field))
+    norm_str_value(map.get(field))
 }
 
 fn missing_plain_message(map: &serde_json::Map<String, Value>, field: &str) -> String {
@@ -238,39 +215,13 @@ fn missing_field_problem(
     Some(ArgProblem::new(field, message))
 }
 
-fn has_placeholder_problem_for(problems: &[ArgProblem], field: &str) -> bool {
-    problems.iter().any(|p| {
-        p.message.contains("未还原的脱敏占位符")
-            && (p.field == field
-                || p.field
-                    .strip_prefix(field)
-                    .map(|rest| rest.starts_with('['))
-                    .unwrap_or(false))
-    })
-}
-
-/// 对归一化拼接后的有效值复查占位符（防跨数组元素拆分 `「公司`+`12」` 绕过）。
-fn check_normalized_placeholder(
-    map: &serde_json::Map<String, Value>,
-    field: &str,
-    problems: &mut Vec<ArgProblem>,
-) {
-    if has_placeholder_problem_for(problems, field) {
-        return;
-    }
-    let normalized = normalized_field(map, field);
-    if let Some(tok) = find_placeholder(&normalized) {
-        problems.push(ArgProblem::new(field, placeholder_message(&tok, true)));
-    }
-}
-
 fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
     let Value::Object(map) = args else {
         problems.push(ArgProblem::new("arguments", "arguments 必须为 JSON 对象"));
         return;
     };
 
-    let action_norm = norm_str(map.get("action"));
+    let action_norm = norm_str_value(map.get("action"));
     let valid_action = if action_norm.is_empty() {
         None
     } else {
@@ -294,11 +245,6 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
             problems.push(ArgProblem::new("action", msg));
         }
     }
-
-    // 归一化拼接后再复查占位符（原始树扫描无法看到跨元素拼出的完整占位符）。
-    check_normalized_placeholder(map, "plate", problems);
-    check_normalized_placeholder(map, "company_name", problems);
-    check_normalized_placeholder(map, "waste_type", problems);
 
     let plate = normalized_field(map, "plate");
     if plate.is_empty() {
@@ -331,14 +277,14 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
             // 下游 _add_plate 读 kwargs.get("waste_type", kwargs.get("waste", ""))
             let uses_waste_alias = !map.contains_key("waste_type");
             let waste_value = if uses_waste_alias {
-                check_normalized_placeholder(map, "waste", problems);
                 normalized_field(map, "waste")
             } else {
                 normalized_field(map, "waste_type")
             };
             if waste_value.is_empty() {
-                let alias = if uses_waste_alias { Some("waste") } else { None };
-                if let Some(p) = missing_field_problem(map, "waste_type", alias) {
+                if uses_waste_alias && map.contains_key("waste") {
+                    problems.push(ArgProblem::new("waste_type", "waste_type 不能为空"));
+                } else if let Some(p) = missing_field_problem(map, "waste_type", None) {
                     problems.push(p);
                 }
             }
@@ -627,7 +573,7 @@ mod tests {
         });
         assert_eq!(precheck_tool_args("manage_whitelist", &args), Ok(()));
 
-        // 数组里含占位符仍然必须被拒，字段路径落到元素。
+        // 数组里含占位符仍然必须被拒，字段路径落到数组路径。
         let p = problems(
             "manage_whitelist",
             &json!({
@@ -640,8 +586,8 @@ mod tests {
         let m = joined(&p);
         assert!(m.contains("车牌137"), "数组内占位符应被拒，got: {m}");
         assert!(
-            p.iter().any(|x| x.field == "plate[0]"),
-            "field 应为 plate[0]: {p:?}"
+            p.iter().any(|x| x.field == "plate"),
+            "field 应为 plate: {p:?}"
         );
 
         // 空数组 / 空白元素归一化为空 -> 视为缺少必填。

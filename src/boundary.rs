@@ -891,7 +891,7 @@ impl ComplianceBoundary {
         {
             return true;
         }
-        let l = name.to_lowercase();
+        let l = trimmed.to_lowercase();
         l.starts_with("delete_")
             || l.starts_with("batch_delete")
             || l.starts_with("shutdown_")
