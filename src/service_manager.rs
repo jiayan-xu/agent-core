@@ -1154,7 +1154,8 @@ impl ServiceManager {
     async fn tick_with_log_cap(&self, log_hard_cap: u64) -> Vec<String> {
         // 运行期日志硬上限独立巡检：不区分重启策略与探活结果，先对所有
         // 挂着 log_path 的 slot 检查一遍。锁内只收集 (key, 服务名, log_path, 已告警)，
-        // 锁外做文件系统操作，最后用一次短锁回写告警标志。
+        // 锁外做文件系统操作，最后用一次短锁回写告警标志（按采集时的 log_path 核对，
+        // 路径已被并发替换则不写）。
         let log_slots: Vec<(String, String, PathBuf, bool)> = {
             let rt = self.rt.lock().await;
             rt.iter()
@@ -1176,7 +1177,7 @@ impl ServiceManager {
                 })
                 .collect()
         };
-        let mut flag_updates: Vec<(String, bool)> = Vec::new();
+        let mut flag_updates: Vec<(String, PathBuf, bool)> = Vec::new();
         for (key, name, path, warned) in log_slots {
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
@@ -1188,7 +1189,7 @@ impl ServiceManager {
                 // 运行期硬上限：达到即原地清空，并复位软上限告警标志，
                 // 这样再次涨到软上限时还能重新告警。
                 if enforce_svc_log_hard_cap(&path, log_hard_cap) {
-                    flag_updates.push((key, false));
+                    flag_updates.push((key, path.clone(), false));
                     tracing::warn!(
                         target: "agent.services",
                         "服务 {} 日志 {} 达到运行期硬上限（{} 字节），已原地清空；再次达到软上限会重新告警",
@@ -1204,7 +1205,7 @@ impl ServiceManager {
             } else if !warned && meta.len() >= SVC_LOG_MAX_BYTES {
                 // 软上限只告警一次（不截断）：运行期到硬上限才清空，
                 // 下次拉起会换用 `.n.log` 新分卷。
-                flag_updates.push((key, true));
+                flag_updates.push((key, path.clone(), true));
                 tracing::warn!(
                     target: "agent.services",
                     "服务 {} 日志 {} 已达单文件软上限（{} 字节）；运行期达到硬上限（{} 字节）将由保活 tick 原地清空，下次拉起换用新文件",
@@ -1214,9 +1215,13 @@ impl ServiceManager {
         }
         if !flag_updates.is_empty() {
             let mut rt = self.rt.lock().await;
-            for (key, warned) in flag_updates {
+            for (key, path, warned) in flag_updates {
                 if let Some(slot) = rt.get_mut(&key) {
-                    slot.log_over_limit_warned = warned;
+                    // 采集与回写之间若并发 start/stop 重建了 slot（log_path 已被替换），
+                    // 旧路径的结果不得写到新 slot 上，避免新日志漏一次软上限告警。
+                    if slot.log_path.as_ref() == Some(&path) {
+                        slot.log_over_limit_warned = warned;
+                    }
                 }
             }
         }
