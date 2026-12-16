@@ -214,13 +214,13 @@ mod tests {
             "table": "vehicle_whitelist",
             "columns": "license_plate,company_name",
             "where_column": "license_plate",
-            "where_value": "[scrub-plate-109]"
+            "where_value": "苏A10004"
         });
         let (sql, params) = build_select(&args).unwrap();
         assert!(sql.contains("SELECT license_plate,company_name FROM vehicle_whitelist"));
         assert!(sql.contains("WHERE license_plate = ?"));
-        assert!(!sql.contains("[scrub-plate-109]")); // 值不在 SQL 文本中
-        assert_eq!(params, vec!["[scrub-plate-109]".to_string()]);
+        assert!(!sql.contains("苏A10004")); // 值不在 SQL 文本中
+        assert_eq!(params, vec!["苏A10004".to_string()]);
     }
 
     #[test]
@@ -250,14 +250,14 @@ mod tests {
             "column": "company_name",
             "value": "[scrub-short-2]环境",
             "where_column": "license_plate",
-            "where_value": "[scrub-plate-109]",
+            "where_value": "苏A10004",
             "confirmed": true
         });
         let out = validate_write_args(&args).unwrap();
         assert_eq!(out["table"], "vehicle_whitelist");
         assert_eq!(out["column"], "company_name");
         assert_eq!(out["value"], "[scrub-short-2]环境");
-        assert_eq!(out["where_value"], "[scrub-plate-109]");
+        assert_eq!(out["where_value"], "苏A10004");
         assert_eq!(out["confirmed"], true);
     }
 

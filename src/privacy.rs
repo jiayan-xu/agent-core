@@ -774,7 +774,7 @@ mod tests {
             let dict = dir.join("org_dict.json");
             let _ = std::fs::write(
                 &dict,
-                "[\"[scrub-hist-4]\",\"[scrub-org-23]\",\"[scrub-hist-5]\",\"[scrub-hist-9]\",\"[scrub-hist-11]\",\"[scrub-hist-6]\"]",
+                "[\"江苏示例生态科技\",\"示例生态科技\",\"[scrub-hist-5]\",\"[scrub-hist-9]\",\"[scrub-hist-11]\",\"[scrub-hist-6]\"]",
             );
             std::env::set_var("AGENTCORE_ORG_DICT", &dict);
         });
@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn phone_variants() {
-        for p in ["[scrub-map-1]", "+86[scrub-map-1]", "86[scrub-map-1]"] {
+        for p in ["13900000001", "+8613900000001", "8613900000001"] {
             let out = mask(&format!("联系{}即可", p));
             assert!(!out.contains(p), "{} 应被掩码，got {}", p, out);
         }
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn idcard_variants() {
-        for p in ["320581199001011234", "32058119900101123X", "32058119900101123x"] {
+        for p in ["320102199001010010", "32010219900101007X", "32010219900101007x"] {
             let out = mask(p);
             assert!(!out.contains(p), "got {}", out);
             assert!(out.contains("「证件"), "got {}", out);
@@ -822,7 +822,7 @@ mod tests {
         let out = mask("[scrub-hist-2]进场");
         assert!(out.contains("「公司"), "got {}", out);
         // roundtrip：mask 后 unmask 应还原原文
-        let src = "苏E·1A2B3 [scrub-hist-4] +86[scrub-map-1] 32058119900101123X [scrub-org-17] 吨位23.5";
+        let src = "苏E·1A2B3 江苏示例生态科技 +8613900000001 32010219900101007X 示例环保服务有限公司 吨位23.5";
         let m = mask(src);
         let back = unmask_text(&m).unwrap_or_else(|| m.clone());
         assert_eq!(back, src, "roundtrip 失败: {}", m);

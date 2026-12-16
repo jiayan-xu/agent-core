@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn sanitize_plate_ok() {
-        assert_eq!(sanitize_plate("[scrub-plate-109]").as_deref(), Some("[scrub-plate-109]"));
+        assert_eq!(sanitize_plate("苏A10004").as_deref(), Some("苏A10004"));
         assert!(sanitize_plate("'; DROP").is_none());
     }
 
@@ -613,14 +613,14 @@ mod tests {
     fn registry_whitelist_plans_safe_sql() {
         let args = serde_json::json!({
             "action": "update_company",
-            "plate": "[scrub-plate-109]",
+            "plate": "苏A10004",
             "company_name": "[scrub-short-2]环境工程有限公司"
         });
         let plan = plan_post_verify("sync_whitelist_plates", &args, r#"{"success":true}"#);
         match plan {
             PostVerifyPlan::ReadSql { sql, expected, .. } => {
                 assert!(sql.contains("license_plate"));
-                assert!(sql.contains("[scrub-plate-109]"));
+                assert!(sql.contains("苏A10004"));
                 assert!(!sql.to_lowercase().contains("drop"));
                 assert_eq!(expected, "[scrub-short-2]环境工程有限公司");
             }
@@ -640,7 +640,7 @@ mod tests {
             "manage_whitelist",
             &serde_json::json!({
                 "action": "update_waste_type",
-                "plate": "[scrub-plate-109]",
+                "plate": "苏A10004",
                 "waste_type": "农林垃圾"
             }),
             "{}",
@@ -683,15 +683,15 @@ mod tests {
                 "column": "company_name",
                 "value": "[scrub-short-2]环境",
                 "where_column": "license_plate",
-                "where_value": "[scrub-plate-109]"
+                "where_value": "苏A10004"
             }),
             "{}",
         );
         match db {
             PostVerifyPlan::ReadSql { sql, params, expected, .. } => {
                 assert!(sql.contains("WHERE license_plate = ?"));
-                assert!(!sql.contains("[scrub-plate-109]"));
-                assert_eq!(params, vec!["[scrub-plate-109]".to_string()]);
+                assert!(!sql.contains("苏A10004"));
+                assert_eq!(params, vec!["苏A10004".to_string()]);
                 assert_eq!(expected, "[scrub-short-2]环境");
             }
             other => panic!("{:?}", other),
@@ -720,7 +720,7 @@ mod tests {
     fn normalize_dedup_args_strips_confirm_keys() {
         let args = serde_json::json!({
             "action": "update_company",
-            "plate": "[scrub-plate-109]",
+            "plate": "苏A10004",
             "company_name": "[scrub-short-2]环境",
             "confirmed": true,
             "dry_run": false,
@@ -731,7 +731,7 @@ mod tests {
         assert!(n.get("dry_run").is_none());
         assert!(n.get("reason").is_none());
         assert_eq!(n["action"], "update_company");
-        assert_eq!(n["plate"], "[scrub-plate-109]");
+        assert_eq!(n["plate"], "苏A10004");
         // 嵌套对象不受影响（只剥顶层）
         let nested = normalize_dedup_args(
             "t",
@@ -779,7 +779,7 @@ mod tests {
         assert!(!dedup_applicable(mw, &serde_json::json!({"action": "query"})));
         assert!(dedup_applicable(
             mw,
-            &serde_json::json!({"action": "update_waste_type", "plate": "[scrub-plate-109]"})
+            &serde_json::json!({"action": "update_waste_type", "plate": "苏A10004"})
         ));
         // dry_run=true 预览不占坑（保证审批后实写可执行）
         let edit = lookup("edit_code").unwrap();
