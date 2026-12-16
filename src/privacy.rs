@@ -96,15 +96,20 @@ fn marker_exists() -> bool {
     std::path::Path::new(r"C:\Users\user\.agent-core-mask-off").exists()
 }
 
+/// 默认 mask 映射路径。判据用 debug_assertions 而非 cfg(test)：`--bin` 测试与
+/// `tests/` 集成测试把库 crate 作为依赖编译（不带 cfg(test)）；所有测试 profile
+/// （lib 单测、主程序单测、集成测试）都带调试断言，而生产部署固定用
+/// `cargo build --release --locked`（调试断言关闭，生产逻辑逐字不变），故默认
+/// 路径在全部测试二进制中都落临时目录。AGENTCORE_MASK_FILE 环境变量仍优先。
 fn default_mask_map_path() -> std::path::PathBuf {
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     {
-        // 测试构建绝不回落生产默认路径（其他模块单测也可能触达 persist_map）。
+        // 所有测试 profile 默认落临时目录（与 init_env 一致），绝不回落生产默认路径。
         return std::env::temp_dir()
             .join("agent_core_privacy_tests")
             .join("mask_map.json");
     }
-    #[cfg(not(test))]
+    #[cfg(not(debug_assertions))]
     {
         let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
         std::path::Path::new(&root)
@@ -190,14 +195,17 @@ fn org_dict(state: &mut State) -> Arc<Vec<String>> {
     arc
 }
 
-#[cfg(test)]
+/// 默认组织词典路径：判据同 default_mask_map_path 用 debug_assertions，
+/// 覆盖主程序/集成测试等全部测试 profile；release（debug_assertions 关闭）
+/// 逻辑逐字不变。AGENTCORE_ORG_DICT 环境变量仍优先。
+#[cfg(debug_assertions)]
 fn default_org_dict_path() -> std::path::PathBuf {
     std::env::temp_dir()
         .join("agent_core_privacy_tests")
         .join("org_dict.json")
 }
 
-#[cfg(not(test))]
+#[cfg(not(debug_assertions))]
 fn default_org_dict_path() -> std::path::PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     std::path::Path::new(&home).join(".pfaix_org_dict.json")
