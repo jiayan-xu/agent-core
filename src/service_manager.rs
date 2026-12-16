@@ -599,13 +599,24 @@ impl ServiceManager {
                 let mut rt = self.rt.lock().await;
                 match rt.get_mut(key) {
                     Some(s) => {
-                        // 宽限期只在「有活句柄且未超时」时生效：保护慢启动进程；
-                        // spawn 失败残留的孤儿 started_at（child=None）不受保护，
-                        // 否则无进程可管却拒绝重启（2026-11-03 三审）
-                        let fresh = s.child.is_some()
-                            && s.started_at
-                                .map(|t| t.elapsed() < Duration::from_secs(c.startup_grace_sec))
-                                .unwrap_or(false);
+                        // 宽限期只保护「仍存活且未超时」的慢启动子进程：
+                        // - spawn 失败残留的孤儿 started_at（child=None）不受保护，
+                        //   否则无进程可管却拒绝重启（2026-11-03 三审）；
+                        // - 拉起后立即退出的子进程不算慢启动（try_wait 返回
+                        //   Ok(Some)），否则配了大宽限期时会白等满宽限期才重新拉起；
+                        // - try_wait 出错视为存活未知，保守保持现状（仍算 fresh）。
+                        let started_at = s.started_at;
+                        let fresh = match s.child.as_mut() {
+                            Some(ch) => {
+                                let within_grace = started_at
+                                    .map(|t| {
+                                        t.elapsed() < Duration::from_secs(c.startup_grace_sec)
+                                    })
+                                    .unwrap_or(false);
+                                within_grace && !matches!(ch.try_wait(), Ok(Some(_)))
+                            }
+                            None => false,
+                        };
                         // 宽限期内不下手：句柄留在 slot，慢启动进程不失去管理
                         // （三审 HIGH 修：此前 take 后早退把句柄丢成孤儿）
                         if fresh {
