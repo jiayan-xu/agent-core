@@ -97,14 +97,18 @@ fn marker_exists() -> bool {
 }
 
 /// 默认 mask 映射路径。判据用 debug_assertions 而非 cfg(test)：`--bin` 测试与
-/// `tests/` 集成测试把库 crate 作为依赖编译（不带 cfg(test)）；所有测试 profile
-/// （lib 单测、主程序单测、集成测试）都带调试断言，而生产部署固定用
-/// `cargo build --release --locked`（调试断言关闭，生产逻辑逐字不变），故默认
-/// 路径在全部测试二进制中都落临时目录。AGENTCORE_MASK_FILE 环境变量仍优先。
+/// `tests/` 集成测试把库 crate 作为依赖编译（不带 cfg(test)）；默认的 dev 与 test
+/// profile 都带调试断言，所以 lib 单测、主程序单测、集成测试的默认路径都落临时目录。
+/// 生产部署固定用 `cargo build --release --locked`（调试断言关闭，逻辑逐字不变）。
+/// 未覆盖的范围：`cargo test --release` 不带调试断言。release profile 的单元测试会因
+/// 缺少 `debug_default_mask_path` 编译失败，这是有意的护栏。release profile 的集成测试
+/// （如手工启用的 `tests/eval_*.rs`）仍会回落生产默认路径，不得在生产机上运行，除非
+/// 显式设置 AGENTCORE_MASK_FILE 与 AGENTCORE_ORG_DICT。带调试断言的非测试构建
+/// （`cargo run`）同样落临时目录。AGENTCORE_MASK_FILE 环境变量仍优先。
 fn default_mask_map_path() -> std::path::PathBuf {
     #[cfg(debug_assertions)]
     {
-        // 所有测试 profile 默认落临时目录（与 init_env 一致），绝不回落生产默认路径。
+        // dev 与 test profile 默认落临时目录（与 init_env 一致），绝不回落生产默认路径。
         return std::env::temp_dir()
             .join("agent_core_privacy_tests")
             .join("mask_map.json");
@@ -121,6 +125,7 @@ fn default_mask_map_path() -> std::path::PathBuf {
 
 /// 调试断言构建下暴露“环境变量未设时 mask_map_path 会用的默认路径”，
 /// 供测试二进制验证默认路径隔离（直接复用内部默认分支，不复制逻辑）。
+/// 只在调试断言下存在：release profile 的单元测试因此编译失败，而不是去碰生产路径。
 #[cfg(debug_assertions)]
 pub fn debug_default_mask_path() -> std::path::PathBuf {
     default_mask_map_path()
