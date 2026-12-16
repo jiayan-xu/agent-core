@@ -1700,7 +1700,11 @@ mod tray_bootstrap_tests {
         assert!(allowed_ns.is_empty(), "引导放行不得授予命名空间");
         assert!(!from_usertag);
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed >= Duration::from_millis(200),
+            "放行必须等满预算才按不可达走引导，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
             "必须在假 memoria 2s 延迟结束前返回，实际耗时 {elapsed:?}"
         );
         assert!(
@@ -1719,6 +1723,7 @@ mod tray_bootstrap_tests {
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
         let headers = tray_headers("tray-local", Some("wrong-tray-key"));
+        let t0 = std::time::Instant::now();
         let res = authorize_request_with_budget(
             &headers,
             &env.st,
@@ -1728,10 +1733,15 @@ mod tray_bootstrap_tests {
             Duration::from_millis(200),
         )
         .await;
+        let elapsed = t0.elapsed();
         match res {
             Ok(_) => panic!("非候选（密钥错误）不得走引导放行"),
             Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
         }
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "非候选请求必须等 memoria 的结论（2s）再 401，实际耗时 {elapsed:?}"
+        );
     }
 
     /// 慢 memoria（延迟 2s、预算 200ms）下正确密钥但非服务编排路由（非候选）：
@@ -1744,6 +1754,7 @@ mod tray_bootstrap_tests {
         let env = build_state(&fake.addr).await;
         assert_safe_server(&env.st).await;
         let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
         let res = authorize_request_with_budget(
             &headers,
             &env.st,
@@ -1753,8 +1764,114 @@ mod tray_bootstrap_tests {
             Duration::from_millis(200),
         )
         .await;
+        let elapsed = t0.elapsed();
         match res {
             Ok(_) => panic!("非服务路由不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "非候选请求必须等 memoria 的结论（2s）再 401，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 候选请求在宽预算内快速收到 memoria 的明确拒绝（空授予 / JSON-RPC 错误）
+    /// 必须 401：预算只限制查询等待，不得把明确拒绝改写成不可达引导放行。
+    #[tokio::test]
+    async fn bootstrap_budget_rejects_fast_memoria_denial_within_wide_budget() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+
+        // 空授予（假 memoria 对非 TEST_KEY 回 []）
+        let fake_empty = FakeMemoria::spawn();
+        let env = build_state(&fake_empty.addr).await;
+        assert_safe_server(&env.st).await;
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_secs(30),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("明确拒绝（空授予）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+
+        // JSON-RPC 错误
+        let fake_rpc = FakeMemoria::spawn();
+        fake_rpc.set_transport_fail("get_allowed_ns");
+        let env2 = build_state(&fake_rpc.addr).await;
+        assert_safe_server(&env2.st).await;
+        let res = authorize_request_with_budget(
+            &headers,
+            &env2.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_secs(30),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("明确拒绝（JSON-RPC 错误）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 无预算（lookup_budget = None，经原签名 authenticate_with 薄委托）时慢 memoria：
+    /// 必须等到 memoria 的结论再 401，不得提前按不可达返回。
+    #[tokio::test]
+    async fn authenticate_with_without_budget_waits_for_slow_memoria_conclusion() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let t0 = std::time::Instant::now();
+        let res = authenticate_with(&headers, &env.st, true).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "无预算慢 memoria 也应按其结论拒绝");
+        let resp = res.err().expect("checked is_err");
+        assert_eq!(resp.response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "lookup_budget=None 必须等 memoria 的结论返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 预算只能包住 memoria 查询本身：明确拒绝（空授予）已得出结论后，
+    /// 在 `st.agent` 锁上等待的时间不得被预算截断改写成 `Unavailable`
+    /// （否则候选请求会被引导放行，违反「memoria 明确拒绝必须 401」）。
+    #[tokio::test]
+    async fn bootstrap_budget_does_not_cancel_after_denied_determined() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        // 持住 st.agent 锁：模拟 Denied 已得出、但后续 st.agent.lock().await 被挡住。
+        let guard = env.st.agent.lock().await;
+        let t0 = std::time::Instant::now();
+        let call = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(150),
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(guard);
+        };
+        let (res, ()) = tokio::join!(call, release);
+        let elapsed = t0.elapsed();
+        match res {
+            Ok(_) => panic!(
+                "memoria 明确拒绝不得因预算取消被改写成不可达而放行引导（elapsed={elapsed:?}）"
+            ),
             Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
         }
     }
