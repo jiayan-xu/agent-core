@@ -899,6 +899,10 @@ fn extract_tools(data: &serde_json::Value) -> Vec<(String, String, serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::thread;
 
     #[test]
     fn test_mcp_call_error_display_matches_legacy_message() {
@@ -999,5 +1003,236 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.0.as_str()).collect();
         assert!(names.contains(&"memory_remember"));
         assert!(names.contains(&"dashboard_ping"));
+    }
+
+    // ── McpCallError 分类（call_json_typed 安全边界）──
+    //
+    // 假 MCP HTTP 服务：initialize 固定 200 成功（让 ensure_initialized 不干扰），
+    // tools/call 按 mode 应答。只用回环临时端口与假凭据。
+
+    enum FakeHttpMode {
+        Status(u16),
+        Body(String),
+        SlowMs(u64),
+    }
+
+    struct FakeMcpHttp {
+        addr: String,
+        _mode: Arc<FakeHttpMode>,
+    }
+
+    fn spawn_fake_http(mode: FakeHttpMode) -> FakeMcpHttp {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake mcp http");
+        let addr = format!(
+            "http://{}",
+            listener.local_addr().expect("fake mcp http addr")
+        );
+        let mode = Arc::new(mode);
+        let mode_for_accept = mode.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let mode = mode_for_accept.clone();
+                thread::spawn(move || {
+                    let _ = serve_fake_http(&mut stream, &mode);
+                });
+            }
+        });
+        FakeMcpHttp { addr, _mode: mode }
+    }
+
+    fn serve_fake_http(stream: &mut TcpStream, mode: &FakeHttpMode) -> std::io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut content_length = 0usize;
+        for line in header_text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf.get(header_end..header_end + content_length).unwrap_or(&[]);
+        let req: serde_json::Value =
+            serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+        if req.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+            write_fake_http(
+                stream,
+                200,
+                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            );
+            return Ok(());
+        }
+        match mode {
+            FakeHttpMode::Status(status) => {
+                write_fake_http(
+                    stream,
+                    *status,
+                    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"status override"}}"#,
+                );
+            }
+            FakeHttpMode::Body(raw) => write_fake_http(stream, 200, raw),
+            FakeHttpMode::SlowMs(ms) => {
+                thread::sleep(Duration::from_millis(*ms));
+                write_fake_http(
+                    stream,
+                    200,
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}]}}"#,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn write_fake_http(stream: &mut TcpStream, status: u16, body: &str) {
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
+            _ => "Status",
+        };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+    }
+
+    async fn call_json_err(server: &FakeMcpHttp) -> McpCallError {
+        let client = McpClient::new(&server.addr, "test-agent", "test-badge");
+        client
+            .call_json_typed("get_allowed_ns", &serde_json::json!({}))
+            .await
+            .expect_err("fake server must produce an error")
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_http_5xx_is_transport() {
+        for status in [500u16, 503] {
+            let server = spawn_fake_http(FakeHttpMode::Status(status));
+            let err = call_json_err(&server).await;
+            match err {
+                McpCallError::Transport(msg) => {
+                    assert!(
+                        msg.starts_with(&format!("HTTP {status}")),
+                        "unexpected message: {msg}"
+                    );
+                }
+                other => panic!("HTTP {status} must be Transport, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_http_4xx_is_rpc() {
+        for status in [401u16, 403, 404] {
+            let server = spawn_fake_http(FakeHttpMode::Status(status));
+            let err = call_json_err(&server).await;
+            match err {
+                McpCallError::Rpc(msg) => {
+                    assert!(
+                        msg.starts_with(&format!("HTTP {status}")),
+                        "unexpected message: {msg}"
+                    );
+                }
+                other => panic!("HTTP {status} must be Rpc, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_malformed_body_is_rpc() {
+        let server = spawn_fake_http(FakeHttpMode::Body("not a json response".to_string()));
+        let err = call_json_err(&server).await;
+        assert!(
+            matches!(err, McpCallError::Rpc(_)),
+            "malformed body must be Rpc, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_missing_result_is_rpc() {
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#,
+        ] {
+            let server = spawn_fake_http(FakeHttpMode::Body(raw.to_string()));
+            let err = call_json_err(&server).await;
+            match err {
+                McpCallError::Rpc(msg) => {
+                    assert!(msg.contains("empty MCP response"), "unexpected message: {msg}");
+                }
+                other => panic!("missing result must be Rpc, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_jsonrpc_error_is_rpc() {
+        let server = spawn_fake_http(FakeHttpMode::Body(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"unauthorized"}}"#
+                .to_string(),
+        ));
+        let err = call_json_err(&server).await;
+        match err {
+            McpCallError::Rpc(msg) => {
+                assert!(msg.starts_with("MCP error:"), "unexpected message: {msg}");
+            }
+            other => panic!("JSON-RPC error must be Rpc, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_malformed_result_text_is_rpc() {
+        let server = spawn_fake_http(FakeHttpMode::Body(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"not-json"}]}}"#
+                .to_string(),
+        ));
+        let err = call_json_err(&server).await;
+        match err {
+            McpCallError::Rpc(msg) => {
+                assert!(msg.starts_with("parse result:"), "unexpected message: {msg}");
+            }
+            other => panic!("malformed result text must be Rpc, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn call_json_typed_timeout_is_transport() {
+        let server = spawn_fake_http(FakeHttpMode::SlowMs(1500));
+        let client = McpClient::with_timeout(&server.addr, "test-agent", "test-badge", 1);
+        let err = client
+            .call_json_typed("get_allowed_ns", &serde_json::json!({}))
+            .await
+            .expect_err("slow server must time out");
+        assert!(
+            matches!(err, McpCallError::Transport(_)),
+            "timeout must be Transport, got {err:?}"
+        );
     }
 }
