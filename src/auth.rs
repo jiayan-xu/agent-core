@@ -1129,6 +1129,32 @@ mod tray_bootstrap_tests {
         }
     }
 
+    /// 反向对照：同一组请求在「其余条件全满足（回环 + 服务路由 + tray-local +
+    /// 正确 key + memoria 不可达）」时必须放行，证明被拒用例不是被无关条件空转挡住。
+    async fn assert_bootstrap_allowed(
+        headers: &axum::http::HeaderMap,
+        path: &str,
+        peer: Option<IpAddr>,
+        server: &str,
+    ) {
+        let env = build_state(server).await;
+        assert_safe_server(&env.st).await;
+        let (agent_id, allowed_ns, from_usertag) =
+            authorize_request(headers, &env.st, path, peer, false)
+                .await
+                .unwrap_or_else(|resp| {
+                    panic!(
+                        "reverse control must allow bootstrap (status={})",
+                        resp.status()
+                    )
+                });
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+        assert!(!from_usertag);
+        let cached = env.st.ns_cache.lock().await.contains_key("tray-local");
+        assert!(!cached, "引导放行不得写入 ns_cache");
+    }
+
     /// 不可达 + 正确密钥 + 回环 + 服务编排路由 → 放行；allowed_ns 为空且不写 ns_cache。
     #[tokio::test]
     async fn bootstrap_passes_when_memoria_unreachable_on_service_route() {
@@ -1148,42 +1174,56 @@ mod tray_bootstrap_tests {
 
     #[tokio::test]
     async fn bootstrap_rejects_wrong_key() {
-        let headers = tray_headers("tray-local", Some("wrong-tray-key"));
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let wrong = tray_headers("tray-local", Some("wrong-tray-key"));
         assert_bootstrap_rejected(
-            &headers,
+            &wrong,
             SERVICE_ROUTE,
             loopback(),
             "http://127.0.0.1:1",
         )
         .await;
+        // 反向对照：只把 key 换成正确值即放行，证明拒绝只因 key 不符。
+        let good = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_allowed(&good, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     #[tokio::test]
     async fn bootstrap_rejects_missing_key() {
-        let headers = tray_headers("tray-local", None);
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let missing = tray_headers("tray-local", None);
         assert_bootstrap_rejected(
-            &headers,
+            &missing,
             SERVICE_ROUTE,
             loopback(),
             "http://127.0.0.1:1",
         )
         .await;
+        // 反向对照：补上正确 key 即放行，证明拒绝只因缺 key。
+        let good = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_allowed(&good, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     #[tokio::test]
     async fn bootstrap_rejects_non_service_routes() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
         let headers = tray_headers("tray-local", Some(TRAY_KEY));
         for path in ["/api/chat", "/api/services", "/api/services/mem/restart/extra"] {
             assert_bootstrap_rejected(&headers, path, loopback(), "http://127.0.0.1:1").await;
         }
+        // 反向对照：同一组请求换到受保护服务路由即放行，证明拒绝只因路径不符。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     #[tokio::test]
     async fn bootstrap_rejects_non_loopback_peer() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
         let headers = tray_headers("tray-local", Some(TRAY_KEY));
         let remote = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
         assert_bootstrap_rejected(&headers, SERVICE_ROUTE, remote, "http://127.0.0.1:1").await;
         assert_bootstrap_rejected(&headers, SERVICE_ROUTE, None, "http://127.0.0.1:1").await;
+        // 反向对照：同一组请求改为回环对端即放行，证明拒绝只因对端非回环。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     #[tokio::test]
@@ -1215,18 +1255,26 @@ mod tray_bootstrap_tests {
     /// memoria 明确拒绝（空授予）即便密钥与环境都正确也必须 401，不得触发引导。
     #[tokio::test]
     async fn bootstrap_rejects_memoria_empty_grant() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
         let fake = FakeMemoria::spawn();
         let headers = tray_headers("tray-local", Some(TRAY_KEY));
         assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+        // 反向对照：同组请求换成不可达 memoria（Unavailable）即放行，
+        // 证明拒绝只因对端明确拒绝（空授予），不是环境/key/路由。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     /// memoria 明确拒绝（JSON-RPC 错误，如鉴权错误 -32001）同样 401。
     #[tokio::test]
     async fn bootstrap_rejects_memoria_jsonrpc_error() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
         let fake = FakeMemoria::spawn();
         fake.set_transport_fail("get_allowed_ns");
-        let headers = tray_headers("tray-local", Some(TEST_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
         assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+        // 反向对照：同组请求换成不可达 memoria（Unavailable）即放行，
+        // 证明拒绝只因 JSON-RPC 错误被判为明确拒绝（Denied）。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
     }
 
     #[test]
