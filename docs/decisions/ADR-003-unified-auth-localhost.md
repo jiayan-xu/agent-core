@@ -36,3 +36,20 @@ W1（P0）之前，agent-core 的鉴权分散在各 handler，且默认监听可
 ## Future Work
 - 可选 mTLS / OIDC 接入企业 IdP。
 - 审计事件 `AuthFail` 统一上报（见 P2-2）。
+
+## 本地引导通道（2026-12-16）
+
+Memoria 不可达时，鉴权链路此前把 `get_allowed_ns` 的传输失败与明确拒绝一律判 401，
+导致托盘无法经 agent-core 重启 Memoria（`POST /api/services/mem/restart` 401）。
+现仅在以下条件**全部**成立时放行本地引导通道，返回空 `allowed_ns`：
+
+1. `get_allowed_ns` 失败分类为 `Transport`（连接失败 / 超时 / 读响应失败 / HTTP 5xx）；
+2. 对端是回环地址（`ConnectInfo<SocketAddr>` 的 IP `is_loopback()`）；
+3. `x-agent-id` 严格等于 `tray-local`；
+4. `x-agent-key` 与环境变量 `TRAY_AGENT_KEY` 常量时间相等；`TRAY_AGENT_KEY` 未配置或为空时通道整体停用（fail-closed）；
+5. 请求路径属于服务编排受保护路由：`/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
+
+- Memoria 明确拒绝（空授予、JSON-RPC 错误如 -32001、身份不存在或被吊销）仍 401，绝不触发引导。
+- 引导放行不写 `ns_cache`（不形成可缓存的空授予/冒充身份）；每次放行打 WARN（path、agent_id、原因「memoria 不可达」）并记 `auth_bootstrap` 审计。
+- 该通道只影响 `auth_middleware` 路径（`authorize_request`）；handler 内直接调用 `authenticate` 的路径行为不变。
+- 主服务默认只绑 127.0.0.1；局域网 updates-only 路由不含服务编排路由。
