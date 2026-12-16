@@ -1627,4 +1627,90 @@ mod tray_bootstrap_tests {
             "::ffff:10.0.0.1 不是回环，必须拒绝"
         );
     }
+
+    /// 假 memoria 超过预算才回复（延迟 2s > 预算 200ms）：候选请求超时按
+    /// 不可达进入引导放行，且在延迟结束前返回。
+    #[tokio::test]
+    async fn bootstrap_budget_allows_when_memoria_replies_after_budget() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let (agent_id, allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("超预算未答复应按不可达进入引导放行"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予命名空间");
+        assert!(!from_usertag);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "必须在假 memoria 2s 延迟结束前返回，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            !env.st.ns_cache.lock().await.contains_key("tray-local"),
+            "引导放行不得写入 ns_cache"
+        );
+    }
+
+    /// 慢 memoria（延迟 2s、预算 200ms）下密钥错误（非候选）：不得走引导，
+    /// 仍按原路径等待结论并 401。
+    #[tokio::test]
+    async fn slow_memoria_wrong_key_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some("wrong-tray-key"));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("非候选（密钥错误）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 慢 memoria（延迟 2s、预算 200ms）下正确密钥但非服务编排路由（非候选）：
+    /// 不得走引导，仍按原路径等待结论并 401。
+    #[tokio::test]
+    async fn slow_memoria_correct_key_non_service_route_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            "/api/chat",
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("非服务路由不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
 }
