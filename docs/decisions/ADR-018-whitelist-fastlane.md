@@ -25,12 +25,15 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
 
 1. **配置**（`[gateway_approval]` 新增三个键，serde 默认值保证老配置零行为变化）：
    - `whitelist_fastlane`（bool，默认 `false`）：总开关；关闭时本功能不存在。
-     仅在 `mode = "llm_auto"` 时生效，否则静默走原流程。
-   - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道的调用方身份名单；默认填
-     完整 id（与调用方 id 完全相等），只给确认过命名规则的场景用 `*` 开头通配后缀；
-     空条目与只有 `*` 的条目忽略；为空等于无人生效。
-   - `fastlane_notify`（bool，默认 `true`）：执行完成后是否往调用方收件箱发结果通知；
-     仅在 `whitelist_fastlane` 开启时有意义。
+     快速通道直通判定与人工审批结果通知都要求总开关开启且 `mode = "llm_auto"`，
+     否则静默走原流程（不产生任何通知）。
+   - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道并接收人工审批结果通知的
+     调用方身份名单（对 `p.requester_id` 判，网关审批单的 `requester_id` 即调用方
+     `agent_id`）；默认填完整 id（与调用方 id 完全相等），只给确认过命名规则的场景用
+     `*` 开头通配后缀；空条目与只有 `*` 的条目忽略；为空等于无人生效；名单外调用方
+     行为零变化（不直通、不通知）。
+   - `fastlane_notify`（bool，默认 `true`）：结果通知子开关（仅总开关且 `mode="llm_auto"`
+     时生效）；`false` 时静音通知但保留直通执行。
 2. **纯规则函数**（`src/gateway_approval.rs`）：
    - `fastlane_caller_allowed(caller, allow)`：大小写敏感；空调用方、空条目、只有 `*`
      的条目一律忽略（永不为真）。条目不含 `*` 时只认调用方 id 与条目完全相等（取消
@@ -78,9 +81,14 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      `type=message` 消息（PFAiX 私信页与通讯录聊天浮层只拉 `types=message`，`notify`
      在界面看不到；保留 `"kind": "whitelist-write-result"` 供程序过滤）；经
      `tokio::spawn` 脱离响应，不在持锁时 await 网络，发送超时 10s。
-   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且
-     `should_notify_rejected_approval(p, cfg)` 为真时，在 `handle_approval_respond` 里
-     批准后执行完（成功/失败）或驳回后，也向原调用方（`requester_id`）发结果通知。
+   - **人工回落结果通知**（批准执行完与驳回共用同一谓词）：
+     `should_notify_approval_result(p, cfg)` 五条件全真才通知：`cfg.whitelist_fastlane` 开；
+     `cfg.llm_auto_enabled()`；`fastlane_caller_allowed(&p.requester_id, &cfg.fastlane_callers)`
+     （网关审批单的 `requester_id` 即调用方 `agent_id`）；`is_whitelist_tool_name(&p.tool_name)`；
+     `is_gateway_approval_notice(p)`。批准分支只在 `should_resume_gateway_approval(p)` 为真
+     进入恢复执行时，在 `tokio::spawn` 任务之前算好该布尔值并带入任务；驳回分支直接用它；
+     `spawn_whitelist_result_notice` 入口的 `fastlane_notify_enabled()` 再控制
+     `fastlane_notify` 子开关。
      网关审批判据拆成两个分开命名的小函数（避免有人拿通知判据去做恢复执行）：
      - 恢复执行判据 `should_resume_gateway_approval(p)`：恢复为基线原样
        `p.session_id.starts_with("gateway/")`；**不看 `execution_id`**——审批权威表
@@ -88,24 +96,35 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
        重启后 `hydrate_from_record` 会把 `execution_id` 置回 `None`，只看它会让重启前
        创建的网关待审批单批准后不再恢复执行（基线 session 前缀判据能命中 restart 单）。
        批准恢复执行分支使用此判据。
-     - 驳回通知判据 `is_gateway_approval_notice(p)`：`session_id` 以 `gateway/` 开头，
-       或 `execution_id` 存在，二者满足其一即为真；`should_notify_rejected_approval`
-       用它并叠加快速通道总开关与 `is_whitelist_tool_name`。
-     - **既有缺口（本分支不修，另案处理）**：`execution_id` / `allowed_ns` 不落审批表；
-       调用方自定义 `session_id`（不以 `gateway/` 开头）的网关审批单重启后批准不会恢复
-       执行，且 `allowed_ns` 也会丢；重启 hydrate 后的网关单即使进入恢复执行也缺
-       `allowed_ns`。本轮只把恢复执行判据恢复基线，不改 `approvals` 表结构。
+     - 通知判据 `is_gateway_approval_notice(p)`：`session_id` 以 `gateway/` 开头，
+       或 `execution_id` 存在，二者满足其一即为真（批准与驳回通知均经
+       `should_notify_approval_result` 间接使用）。
+     - **既有缺口（本分支不修，另案处理；随 `approvals` 表补 `execution_id` 与
+       `allowed_ns` 两列一并解决）**：
+       1. 调用方自定义会话号（不以 `gateway/` 开头）的网关审批单，批准后不会恢复执行；
+          基线就是这样，与是否重启无关（重启 hydrate 后仍不恢复）。
+       2. 重启后从审批权威表恢复出来的网关单缺 `allowed_ns` 与 `execution_id`；即使进了
+          恢复执行分支，也会在工具源声明了命名空间时被拒（`allowed_ns` 丢失），执行记录
+          也拿不到终态（`execution_id=None` 无法 `update_status`）。
+       3. 重启后自定义会话号（无 `gateway/` 前缀且 hydrate 后 `execution_id=None`）的单子
+          被驳回时，通知谓词为假，驳回通知发不出。
+       4. 撤销接口不校验操作是否执行过（不检查 `response_json`/执行状态），且先
+          `mark_undone` 标记已撤销后执行反向操作；本分支不修。
    - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只来自
-     调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要 + undo 路径或
-     `approval_id`，**禁止加入工具返回文本**。失败结果（`NoticeOutcome::Failure`）结构上
-     不携带内部错误原文（无 reason 字段），只写通用文案「失败：执行未完成，详情见服务端
-     日志」加 approval_id/undo 路径；原始 `call_tool_routed` 错误改记服务端日志
-     `tracing::error!`（带 approval_id 与 execution_id），同步 500 响应里的错误保持原样。
-     驳回原因来自审批人手输，保留（截断 200 字符 + 脱敏）。标题与正文各自过注入的脱敏
-     函数：生产路径传 `crate::privacy::mask_text`（与发给模型前同一函数），单测传假脱敏器；
-     发送经可注入异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问
-     网络/Memoria/生产路径。真实脱敏专门用例按 `privacy::disabled()` 分支断言：开关正常
-     时脱敏，被关闭时回退原文（ADR 已披露，不静默跳过）。
+     调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要 + 参考信息，
+     **禁止加入工具返回文本**。失败结果（`NoticeOutcome::Failure { approval_id, execution_id }`）
+     不带 undo 路径（撤销接口不校验执行状态，失败时通常会误引导反向写），结构上也不带
+     内部错误原文；正文为「失败：执行未完成」+ `approval_id` + 有执行号时一行
+     「执行号：<execution_id>」+ 结尾「如数据状态存疑，请联系管理员凭 approval_id 核对或
+     撤销」。原始 `call_tool_routed` 错误仅当通知条件为真时记服务端日志 `tracing::error!`
+     （快速通道失败仅在 `fastlane_notice=true` 时、审批恢复失败仅在
+     `should_notify_approval_result` 为真时；错误文本先过 `mask_notice_text` 再截断到
+     500 字符，不整段落盘），同步 500 响应里的错误保持原样。驳回原因来自审批人手输，
+     保留（截断 200 字符 + 脱敏）。标题与正文各自过注入的脱敏函数：生产路径传
+     `crate::privacy::mask_text`（与发给模型前同一函数），单测传假脱敏器；发送经可注入
+     异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问网络/Memoria/生产路径。
+     真实脱敏专门用例按 `privacy::disabled()` 分支断言：开关正常时脱敏，被关闭时回退原文
+     （ADR 已披露，不静默跳过）。
    - 并发上限：通知后台任务走 `NoticeLimiter`（计数器 + limit，静态实例生产上限 16）；
      `try_acquire` 失败时 `tracing::warn` 并丢弃本次通知（尽力而为），任务结束经 RAII
      `Drop` 归还许可；单测使用独立 limiter 实例，不依赖全局静态计数。
@@ -157,7 +176,8 @@ handle_tool_execute
 ## Consequences
 
 - **正面**：名单内调用方的单牌增删改确定性放行，不再等待 LLM judge / 人工审批；行为可
-  预测、可审计、可撤销；名单外调用方与总开关关闭时行为零变化。
+  预测、可审计、可撤销；名单外调用方与总开关关闭时行为零变化（直通判定与人工审批结果
+  通知均不触发）。
 - **代价**：新增 3 个配置键与名单维护成本；通知多一次后台收件箱投递；需要 tests 锁定
   判定顺序与脱敏（真实脱敏专门用例在 privacy 测试隔离合并后已启用并通过）。
 - **风险**：
@@ -181,6 +201,7 @@ handle_tool_execute
 7. 不把通知构造与脱敏移进超时保护：同步文件 IO 不受 tokio 超时中断；在途上限（16）
    已把任务堆积封顶，故本轮不动构造/脱敏的位置。
 8. 不修改 `approvals` 表结构补 `execution_id` / `allowed_ns`：该既有缺口另案处理。
+9. 不修改撤销接口“不校验操作是否执行过、先标记后执行”的既有行为：另案处理。
 
 ## Rollback
 
