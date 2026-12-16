@@ -835,4 +835,23 @@ mod tests {
             "[plate] 车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345；顶层缺参；[plates[2]] 参数含未还原的脱敏占位符（车牌1）"
         );
     }
+
+    #[test]
+    fn debug_default_mask_path_is_temp_not_production() {
+        let path = agent_core::privacy::debug_default_mask_path();
+        let rendered = path.to_string_lossy().to_string();
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
+    }
 }
