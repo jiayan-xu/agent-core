@@ -998,4 +998,67 @@ mod tests {
         assert_eq!(recognize, validate, "识别与校验省份集合应完全一致");
         assert_eq!(recognize, ALL_31.chars().collect::<BTreeSet<char>>());
     }
+
+    #[test]
+    fn mask_map_default_path_in_test_build_is_temp_not_production() {
+        if let Ok(v) = std::env::var("AGENTCORE_MASK_FILE") {
+            if !v.trim().is_empty() {
+                eprintln!(
+                    "skip mask_map_default_path_in_test_build_is_temp_not_production: AGENTCORE_MASK_FILE 已设置"
+                );
+                return;
+            }
+        }
+        let path = mask_map_path();
+        let rendered = path.to_string_lossy().to_string();
+        let expected = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        let lower = rendered.to_ascii_lowercase();
+        assert_eq!(
+            path, expected,
+            "测试构建默认 mask_map 路径应为临时目录路径，got: {rendered}"
+        );
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn mask_text_without_init_env_writes_default_map_into_temp() {
+        // 不调用 init_env：模拟其他模块单元测试直接走默认路径。
+        let out = mask_text("苏B12345");
+        assert!(out.is_some(), "合成车牌应被脱敏");
+        let map_path = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        // 与其他测试并行时 init_env 的 Once 可能恰好重置文件，短暂轮询等落盘稳定。
+        let mut last = String::new();
+        let mut found = false;
+        for _ in 0..100 {
+            if let Ok(body) = std::fs::read_to_string(&map_path) {
+                last = body;
+                if last.contains("苏B12345") {
+                    found = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            found,
+            "临时目录 mask_map.json 应含合成车牌条目: {}; last={}",
+            map_path.display(),
+            last
+        );
+    }
 }
