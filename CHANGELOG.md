@@ -17,9 +17,11 @@
     `ns_cache`；`TRAY_AGENT_KEY` 未配置/为空时通道停用。放行打 WARN（path、
     agent_id、原因 memoria 不可达）并记 `auth_bootstrap` 审计；`Unavailable`
     的 `auth_fail` 审计文案改为「Memoria 不可达，未能校验身份」。引导候选
-    请求等待 Memoria 鉴权结论有时间预算 `TRAY_BOOTSTRAP_LOOKUP_BUDGET`（5s）：
-    预算内答复则以其结论为准（明确拒绝仍 401），超预算未答复按不可达处理并
-    走引导分支；非候选请求不加超时。回环判定改用 `to_canonical()` 兼容
+    请求等待 Memoria 鉴权结论有时间预算 `TRAY_BOOTSTRAP_LOOKUP_BUDGET`（5s，
+    `authenticate_with` 参数 `lookup_budget: Option<Duration>`，`None` 不限时）：
+    预算只对 `get_allowed_ns` 查询本身套超时，预算内答复则以其结论为准（明确
+    拒绝仍 401），超预算未答复按不可达处理并走引导分支；查询之后的审计、缓存
+    与返回逻辑都在超时外执行，不会被取消改写；非候选请求不加超时。回环判定改用 `to_canonical()` 兼容
     IPv4 映射地址 `::ffff:127.0.0.1`。
   - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器。
   - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。

@@ -137,10 +137,24 @@ pub(crate) async fn authenticate(
         .map_err(|e| e.response)
 }
 
+/// 旧签名薄委托：参照 [`authenticate_with_lookup_budget`]，`lookup_budget = None`（不限时）。
 async fn authenticate_with(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
     require_key: bool,
+) -> Result<(String, Vec<String>, bool), AuthError> {
+    authenticate_with_lookup_budget(headers, st, require_key, None).await
+}
+
+/// 同 [`authenticate_with`]，但 `get_allowed_ns` 查询可受 `lookup_budget` 限时：
+/// `None` 不限时；`Some(budget)` 只对 `mcp.call_json_typed("get_allowed_ns", ...)`
+/// 这一个查询套超时，超时按传输不可达（`Unavailable`）处理。查询得出明确拒绝
+/// 之后的所有逻辑（回滚通道、审计、缓存、返回）都在超时之外执行，不会被取消改写。
+async fn authenticate_with_lookup_budget(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    require_key: bool,
+    lookup_budget: Option<Duration>,
 ) -> Result<(String, Vec<String>, bool), AuthError> {
     // 身份：优先 x-agent-id；否则回退 x-user-tag（默认仍须有效 x-agent-key，仅回滚开关置 0 时走旧自动开户）。
     let raw_agent_id = headers
@@ -210,10 +224,24 @@ async fn authenticate_with(
     if allowed_ns.is_empty() {
         let mut ns_failure: Option<AuthFailure> = None;
         let mcp = McpClient::new(&server, &agent_id, &agent_key);
-        match mcp
-            .call_json_typed("get_allowed_ns", &serde_json::json!({}))
-            .await
-        {
+        let query_args = serde_json::json!({});
+        let query_result = match lookup_budget {
+            Some(budget) => {
+                match tokio::time::timeout(
+                    budget,
+                    mcp.call_json_typed("get_allowed_ns", &query_args),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(McpCallError::Transport(
+                        "get_allowed_ns 查询超过引导预算".to_string(),
+                    )),
+                }
+            }
+            None => mcp.call_json_typed("get_allowed_ns", &query_args).await,
+        };
+        match query_result {
             Ok(v) => {
                 allowed_ns = v
                     .get("allowed_ns")
@@ -350,9 +378,10 @@ pub(crate) async fn authorize_request(
 /// 鉴权结论的时间预算由调用方给定（生产传 [`TRAY_BOOTSTRAP_LOOKUP_BUDGET`]，
 /// 单测可调短）。
 ///
-/// 预算语义：仅对引导候选请求套预算；Memoria 在预算内答复则以其结论为准
-/// （明确拒绝仍 401），超过预算未答复按 `Unavailable` 处理并进入既有本地
-/// 引导分支。非候选请求保持原路径、不加超时。
+/// 预算语义：仅对引导候选请求的 `get_allowed_ns` 查询套预算；Memoria 在预算内
+/// 答复则以其结论为准（明确拒绝仍 401），超过预算未答复按 `Unavailable` 处理
+/// 并进入既有本地引导分支。查询之后的审计/缓存/返回逻辑都在超时之外执行。
+/// 非候选请求保持原路径、不加超时（`lookup_budget = None`）。
 async fn authorize_request_with_budget(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
@@ -364,17 +393,7 @@ async fn authorize_request_with_budget(
     // 纯本地检查、无副作用：先算候选再决定是否给 authenticate_with 套预算。
     let candidate = tray_bootstrap_allowed(headers, path, peer, identity_from_query);
     let auth_result = if candidate {
-        match tokio::time::timeout(budget, authenticate_with(headers, st, xtag_require_key()))
-            .await
-        {
-            Ok(res) => res,
-            // 超时按不可达处理：被取消的 authenticate_with 不会写 auth_fail 审计，
-            // 后续引导分支的 WARN 与 auth_bootstrap 审计覆盖本次放行。
-            Err(_) => Err(AuthError {
-                failure: AuthFailure::Unavailable,
-                response: unauthorized("身份校验失败，请稍后重试"),
-            }),
-        }
+        authenticate_with_lookup_budget(headers, st, xtag_require_key(), Some(budget)).await
     } else {
         authenticate_with(headers, st, xtag_require_key()).await
     };
@@ -766,12 +785,12 @@ mod ns_cache_gate_tests {
     #[test]
     fn authenticate_cache_read_goes_through_usable_gate() {
         let source: &str = include_str!("auth.rs");
-        // 只取 authenticate 函数体（止于其后的 AuthContext 定义），
-        // 排除本测试模块内对 ns_cache_usable 的正常调用
+        // 只取 authenticate_with_lookup_budget 函数体（止于其后的 AuthContext
+        // 定义），排除本测试模块内对 ns_cache_usable 的正常调用
         let auth_body: &str = source
-            .split("pub(crate) async fn authenticate(")
+            .split("async fn authenticate_with_lookup_budget(")
             .nth(1)
-            .expect("authenticate")
+            .expect("authenticate_with_lookup_budget")
             .split("pub(crate) struct AuthContext")
             .next()
             .expect("auth_body end anchor");
