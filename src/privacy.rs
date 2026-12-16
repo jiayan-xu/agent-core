@@ -31,6 +31,11 @@ use std::sync::{Arc, Mutex};
 const PROVINCES: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新";
 /// 车牌分隔符（P0-2 审计修订：苏E·1A2B3 等写法此前漏脱敏）
 const PLATE_SEPS: &str = "·•.・";
+/// 参数校验用车牌省份简称（31 个）：脱敏识别 `PROVINCES` 为 28 个（已知漏掩
+/// 边界，口径不动），校验不能把晋/琼/蒙的合法车牌误判成格式错误。两者用途
+/// 不同——识别求不漏掩的既有口径，校验求不误拒真实车牌（生产白名单存在这
+/// 三省启用车辆）。
+const PLATE_PROVINCES_VALIDATE: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
 const ORG_SUFFIXES: [&str; 4] = ["有限公司", "股份公司", "集团", "合伙企业"];
 /// org 字典加载结果（含空表与失败负缓存）的重试间隔——ocr perf·medium 修复：
 /// 无字典部署此前每次 mask_text 持全局锁做阻塞 FS 读，探测/应用双扫再翻倍。
@@ -271,6 +276,40 @@ fn match_plate(chars: &[char], i: usize) -> Option<(PiiKind, String, usize)> {
         return None;
     }
     Some((PiiKind::Car, chars[i..j].iter().collect(), j - i))
+}
+
+fn is_plate_letter_ci(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c.to_ascii_uppercase(), 'I' | 'O')
+}
+
+fn is_plate_body_char_ci(c: char) -> bool {
+    c.is_ascii_digit() || is_plate_letter_ci(c)
+}
+
+/// 白名单参数校验用车牌格式：31 省份简称 + 无 I/O 英文字母 + 可选一位分隔符
+/// （·•.・）+ 5-6 位字母数字，整串匹配，忽略大小写（仅允许首尾 trim，不做其它
+/// 归一化）。注意与识别用的 `match_plate` 口径不同：不误拒真实车牌优先。
+pub fn is_plate(s: &str) -> bool {
+    let chars: Vec<char> = s.trim().chars().collect();
+    let n = chars.len();
+    if n == 0 || !PLATE_PROVINCES_VALIDATE.contains(chars[0]) {
+        return false;
+    }
+    if n < 2 || !is_plate_letter_ci(chars[1]) {
+        return false;
+    }
+    let mut i = 2;
+    if i < n && PLATE_SEPS.contains(chars[i]) {
+        i += 1;
+    }
+    let body_start = i;
+    while i < n {
+        if !is_plate_body_char_ci(chars[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    (5..=6).contains(&(i - body_start))
 }
 
 fn match_phone(chars: &[char], i: usize) -> Option<(PiiKind, String, usize)> {

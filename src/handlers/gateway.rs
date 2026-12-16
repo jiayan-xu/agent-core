@@ -63,6 +63,14 @@ pub(crate) async fn handle_tool_execute(
     if body.tool.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "invalid-params", "tool 不能为空");
     }
+    if let Err(problems) = crate::arg_precheck::precheck_tool_args(&body.tool, &body.arguments) {
+        let message = problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect::<Vec<_>>()
+            .join("；");
+        return err_json(StatusCode::BAD_REQUEST, "invalid-params", &message);
+    }
     let persona = body.persona_id.clone().unwrap_or_else(|| "default".into());
     let session_id = body
         .session_id
