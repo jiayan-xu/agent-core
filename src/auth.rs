@@ -179,8 +179,9 @@ async fn authenticate_with_lookup_budget(
     } else if !user_tag.is_empty() {
         (user_tag, true)
     } else {
-        // P2-2：鉴权失败审计（无身份）
-        if let Some(ref a) = *st.agent.lock().await {
+        // P2-2：鉴权失败审计（无身份）；先 clone 锁内 Option 再锁外审计，不跨 await 持锁
+        let agent = st.agent.lock().await.clone();
+        if let Some(a) = agent {
             a.audit_logger
                 .auth_fail("", "缺少身份标识（x-agent-id / x-user-tag 均未提供）")
                 .await;
