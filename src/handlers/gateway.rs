@@ -657,13 +657,6 @@ async fn execute_auto_approved(
                 .into_response()
         }
         Err(e) => {
-            tracing::error!(
-                target: "agent.gateway.fastlane",
-                approval_id = %approval_id,
-                execution_id = %execution_id,
-                error = %e,
-                "白名单快速通道执行失败"
-            );
             agent_core::gateway::update_status(
                 &execution_id,
                 GatewayStatus::Failed,
@@ -671,6 +664,13 @@ async fn execute_auto_approved(
                 Some(e.clone()),
             );
             if fastlane_notice {
+                tracing::error!(
+                    target: "agent.gateway.fastlane",
+                    approval_id = %approval_id,
+                    execution_id = %execution_id,
+                    error = %redacted_error_log_text(e),
+                    "白名单快速通道执行失败"
+                );
                 spawn_whitelist_result_notice(
                     Arc::clone(&agent),
                     agent.config.gateway_approval.clone(),
@@ -678,10 +678,6 @@ async fn execute_auto_approved(
                     arguments.clone(),
                     NoticeOutcome::Failure {
                         approval_id: approval_id.clone(),
-                        undo_path: Some(format!(
-                            "/api/tool/auto-writes/{}/undo",
-                            approval_id
-                        )),
                         execution_id: Some(execution_id.clone()),
                     },
                 );
@@ -777,7 +773,6 @@ pub(crate) enum NoticeOutcome {
     },
     Failure {
         approval_id: String,
-        undo_path: Option<String>,
         execution_id: Option<String>,
     },
     Rejected {
@@ -791,8 +786,13 @@ fn truncate_notice_chars(s: &str, max: usize) -> String {
 }
 
 /// 外发通知副本脱敏：与发给模型前同一个 `privacy::mask_text`。
-fn mask_notice_text(text: &str) -> String {
+pub(crate) fn mask_notice_text(text: &str) -> String {
     agent_core::privacy::mask_text(text).unwrap_or_else(|| text.to_string())
+}
+
+/// 失败日志文本：先过脱敏，再截断到 500 字符，避免内部错误原文整段落盘。
+pub(crate) fn redacted_error_log_text(err: &str) -> String {
+    truncate_notice_chars(&mask_notice_text(err), 500)
 }
 
 impl FastlaneNotice {
@@ -840,21 +840,18 @@ where
         }
         NoticeOutcome::Failure {
             approval_id,
-            undo_path,
-            execution_id: _,
+            execution_id,
         } => {
-            let reference = match undo_path
+            let mut reference = format!("approval_id：{}", approval_id);
+            if let Some(eid) = execution_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|p| !p.is_empty())
+                .filter(|s| !s.is_empty())
             {
-                Some(path) => format!("撤销路径：{}\napproval_id：{}", path, approval_id),
-                None => format!("approval_id：{}", approval_id),
-            };
-            (
-                "失败：执行未完成，详情见服务端日志".to_string(),
-                reference,
-            )
+                reference.push_str(&format!("\n执行号：{}", eid));
+            }
+            reference.push_str("\n如数据状态存疑，请联系管理员凭 approval_id 核对或撤销");
+            ("失败：执行未完成".to_string(), reference)
         }
         NoticeOutcome::Rejected {
             approval_id,
@@ -1483,13 +1480,14 @@ mod tests {
                 Some("ex_gateway_before_restart")
             );
         }
-        let store2 = agent_core::approval_store::ApprovalStore::open(&db_path)
-            .expect("reopen temp approvals sqlite");
-        let am2 = agent_core::approval::ApprovalManager::new_with_sqlite(Some(store2), None);
-        let hydrated = am2
-            .get_pending(&approval_id)
-            .await
-            .expect("hydrated pending after reopen");
+        let hydrated = {
+            let store2 = agent_core::approval_store::ApprovalStore::open(&db_path)
+                .expect("reopen temp approvals sqlite");
+            let am2 = agent_core::approval::ApprovalManager::new_with_sqlite(Some(store2), None);
+            am2.get_pending(&approval_id)
+                .await
+                .expect("hydrated pending after reopen")
+        };
         assert!(
             hydrated.execution_id.is_none(),
             "execution_id 未落库，hydrate_from_record 应置回 None"
@@ -1540,7 +1538,6 @@ mod tests {
         let args = notice_args();
         let with_exec = super::NoticeOutcome::Failure {
             approval_id: "auto_r4_2_manage_whitelist".to_string(),
-            undo_path: Some("/api/tool/auto-writes/auto_r4_2_manage_whitelist/undo".to_string()),
             execution_id: Some("ex_r4_2_123".to_string()),
         };
         let notice = super::build_whitelist_notice_with("u_admin01", &args, &with_exec, fake_mask);
@@ -1561,7 +1558,6 @@ mod tests {
         );
         let no_exec = super::NoticeOutcome::Failure {
             approval_id: "auto_r4_2_no_exec".to_string(),
-            undo_path: None,
             execution_id: None,
         };
         let notice2 = super::build_whitelist_notice_with("u_admin01", &args, &no_exec, fake_mask);
@@ -1581,10 +1577,13 @@ mod tests {
                 .next()
                 .expect("gateway production part"),
         );
-        let err_start = gw_prod.find("Err(e) =>").expect("Err branch");
-        let err_end = gw_prod[err_start..]
+        let log_abs = gw_prod.find("tracing::error!").expect("failure log");
+        let err_start = gw_prod[..log_abs]
+            .rfind("Err(e) =>")
+            .expect("Err branch containing failure log");
+        let err_end = gw_prod[log_abs..]
             .find("StatusCode::INTERNAL_SERVER_ERROR")
-            .map(|e| err_start + e)
+            .map(|e| log_abs + e)
             .expect("500 response");
         let err_slice = &gw_prod[err_start..err_end];
         let gate = err_slice
@@ -1748,7 +1747,6 @@ mod tests {
         let args = notice_args();
         let outcome = super::NoticeOutcome::Failure {
             approval_id: "auto_real_manage_whitelist".to_string(),
-            undo_path: None,
             execution_id: None,
         };
         let notice = super::build_whitelist_notice_with(

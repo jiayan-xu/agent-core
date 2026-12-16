@@ -190,15 +190,23 @@ pub(crate) fn is_gateway_approval_notice(
     p.session_id.starts_with("gateway/") || p.execution_id.is_some()
 }
 
-/// 人工审批结果通知判据（批准后执行完 / 驳回共用同一谓词）。
-/// R4 RED STUB：暂保留旧条件（缺 mode 与调用方名单校验），待实现五条件。
+/// 人工审批结果通知判据（批准后执行完 / 驳回共用同一谓词）：
+/// 五个条件全真才通知——总开关开启；mode=llm_auto；调用方在名单内（对 requester_id 判
+/// `fastlane_caller_allowed`，网关审批单的 requester_id 即调用方 agent_id）；白名单工具；
+/// 审批单属于网关链路（is_gateway_approval_notice）。`fastlane_notify` 子开关仍在
+/// `spawn_whitelist_result_notice` 入口二次门控。
 pub(crate) fn should_notify_approval_result(
     p: &agent_core::approval::PendingApproval,
     cfg: &agent_core::gateway_approval::GatewayApprovalConfig,
 ) -> bool {
-    is_gateway_approval_notice(p)
-        && cfg.whitelist_fastlane
+    cfg.whitelist_fastlane
+        && cfg.llm_auto_enabled()
+        && agent_core::gateway_approval::fastlane_caller_allowed(
+            &p.requester_id,
+            &cfg.fastlane_callers,
+        )
         && agent_core::gateway_approval::is_whitelist_tool_name(&p.tool_name)
+        && is_gateway_approval_notice(p)
 }
 
 /// 审批人（admin）对某项审批做出决定（批准/拒绝）；校验 operation_hash 防偷换
@@ -334,11 +342,11 @@ pub(crate) async fn handle_approval_respond(
                     let tool_name_gw = p.tool_name.clone();
                     let execution_id = p.execution_id.clone();
                     let agent_clone = Arc::clone(&agent);
-                    // 快速通道人工回落：批准执行完 / 驳回后都通知原调用方（开关关闭时不发）
+                    // 人工审批结果通知：进恢复任务前按统一五条件谓词算好布尔值带入任务。
                     let notify_cfg = agent.config.gateway_approval.clone();
+                    let notify_result = should_notify_approval_result(p, &agent.config.gateway_approval);
                     let notify_to = p.requester_id.clone();
                     let notify_args = p.arguments.clone();
-                    let notify_tool = p.tool_name.clone();
                     let notify_approval_id = p.approval_id.clone();
                     tokio::spawn(async move {
                         // 与 chat 恢复执行同语义：注入 confirmed=true（受控写红线）
@@ -356,15 +364,6 @@ pub(crate) async fn handle_approval_respond(
                         let result = agent_clone
                             .call_tool_routed(&tool_name_gw, "default", &exec_args, &allowed_ns, "", None)
                             .await;
-                        if let Err(e) = &result {
-                            tracing::error!(
-                                target: "agent.gateway.fastlane",
-                                approval_id = %notify_approval_id,
-                                execution_id = ?execution_id,
-                                error = %e,
-                                "网关审批恢复执行失败"
-                            );
-                        }
                         if let Some(exe_id) = &execution_id {
                             match &result {
                                 Ok(text) => agent_core::gateway::update_status(
@@ -381,9 +380,16 @@ pub(crate) async fn handle_approval_respond(
                                 ),
                             }
                         }
-                        if notify_cfg.whitelist_fastlane
-                            && agent_core::gateway_approval::is_whitelist_tool_name(&notify_tool)
-                        {
+                        if notify_result {
+                            if let Err(e) = &result {
+                                tracing::error!(
+                                    target: "agent.gateway.fastlane",
+                                    approval_id = %notify_approval_id,
+                                    execution_id = ?execution_id,
+                                    error = %crate::handlers::gateway::redacted_error_log_text(e),
+                                    "网关审批恢复执行失败"
+                                );
+                            }
                             let outcome = match &result {
                                 Ok(_) => crate::handlers::gateway::NoticeOutcome::Success {
                                     approval_id: notify_approval_id,
@@ -391,7 +397,6 @@ pub(crate) async fn handle_approval_respond(
                                 },
                                 Err(_) => crate::handlers::gateway::NoticeOutcome::Failure {
                                     approval_id: notify_approval_id,
-                                    undo_path: None,
                                     execution_id: execution_id.clone(),
                                 },
                             };
