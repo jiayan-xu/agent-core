@@ -609,7 +609,12 @@ impl StreamUnmasker {
         Self { carry: String::new() }
     }
     /// 测试接缝：与 `push` 同一实现，映射表由参数注入（`push` 传全局映射）。
-    fn push_with_map(&mut self, chunk: &str, map: &BTreeMap<String, String>) -> String {
+    fn push_with_map(
+        &mut self,
+        chunk: &str,
+        map: &BTreeMap<String, String>,
+        _disabled: bool,
+    ) -> String {
         if chunk.is_empty() {
             return String::new();
         }
@@ -655,10 +660,10 @@ impl StreamUnmasker {
             return String::new();
         }
         let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        self.push_with_map(chunk, &guard.map)
+        self.push_with_map(chunk, &guard.map, disabled())
     }
     /// 测试接缝：与 `flush` 同一实现，映射表由参数注入（`flush` 传全局映射）。
-    fn flush_with_map(&mut self, map: &BTreeMap<String, String>) -> String {
+    fn flush_with_map(&mut self, map: &BTreeMap<String, String>, _disabled: bool) -> String {
         let s = std::mem::take(&mut self.carry);
         if disabled() {
             return s;
@@ -667,7 +672,7 @@ impl StreamUnmasker {
     }
     pub fn flush(&mut self) -> String {
         let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        self.flush_with_map(&guard.map)
+        self.flush_with_map(&guard.map, disabled())
     }
 }
 
@@ -870,19 +875,67 @@ mod tests {
         ]);
         // push 路径半截裸写法不得按「车牌13」误还原成另一辆车
         let mut u = StreamUnmasker::new();
-        assert_eq!(u.push_with_map("车牌13", &map), "车牌13");
+        assert_eq!(u.push_with_map("车牌13", &map, false), "车牌13");
         // 闭合方括号 token 在 push 路径照常还原
         let mut u2 = StreamUnmasker::new();
-        assert_eq!(u2.push_with_map("[车牌137]", &map), "苏B22222");
+        assert_eq!(u2.push_with_map("[车牌137]", &map, false), "苏B22222");
         // flush 路径（bare = true）可做裸写法还原
         let mut u3 = StreamUnmasker {
             carry: "车牌137".to_string(),
         };
-        assert_eq!(u3.flush_with_map(&map), "苏B22222");
+        assert_eq!(u3.flush_with_map(&map, false), "苏B22222");
         let company_map = local_map(&[("示例环境科技有限公司", "「公司1」")]);
         let mut u4 = StreamUnmasker {
             carry: "公司1".to_string(),
         };
-        assert_eq!(u4.flush_with_map(&company_map), "示例环境科技有限公司");
+        assert_eq!(
+            u4.flush_with_map(&company_map, false),
+            "示例环境科技有限公司"
+        );
+    }
+
+    #[test]
+    fn stream_seams_respect_disabled_flag() {
+        let map = local_map(&[("苏B22222", "「车牌137」")]);
+        // disabled=true：push/flush 都不得做任何还原
+        let mut u = StreamUnmasker::new();
+        assert_eq!(u.push_with_map("「车牌137」", &map, true), "「车牌137」");
+        let mut u2 = StreamUnmasker {
+            carry: "「车牌137」".to_string(),
+        };
+        assert_eq!(u2.flush_with_map(&map, true), "「车牌137」");
+        // disabled=false：正常还原
+        let mut u3 = StreamUnmasker::new();
+        assert_eq!(u3.push_with_map("「车牌137」", &map, false), "苏B22222");
+    }
+
+    #[test]
+    fn unmask_bracket_forms_multiple_occurrences() {
+        let map = local_map(&[("苏B12345", "「车牌137」")]);
+        assert_eq!(
+            unmask_in(&map, "「车牌137」与[车牌137]"),
+            "苏B12345与苏B12345"
+        );
+    }
+
+    #[test]
+    fn is_plate_boundaries() {
+        // 31 个省份逐个通过
+        assert_eq!(PLATE_PROVINCES_VALIDATE.chars().count(), 31);
+        for p in PLATE_PROVINCES_VALIDATE.chars() {
+            let s = format!("{p}A12345");
+            assert!(is_plate(&s), "{s} 应通过");
+        }
+        // 字母位含 I/O、全角数字、内部空白、多余字符、4/7 位均不通过
+        assert!(!is_plate("苏I12345"));
+        assert!(!is_plate("苏O12345"));
+        assert!(!is_plate("苏B１２３４５"));
+        assert!(is_plate("苏B·12345"));
+        assert!(is_plate("苏b12345"));
+        assert!(!is_plate("苏B 12345"));
+        assert!(!is_plate("x苏B12345"));
+        assert!(!is_plate("苏B12345#"));
+        assert!(!is_plate("苏B1234"));
+        assert!(!is_plate("苏B1234567"));
     }
 }

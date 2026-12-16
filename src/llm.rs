@@ -2712,3 +2712,53 @@ mod sanitize_messages_tests {
         assert_eq!(u3.effective_total(), u64::MAX); // saturating 不溢出
     }
 }
+
+#[cfg(test)]
+mod stream_flush_tests {
+    #[test]
+    fn stream_flushes_unmaskers_before_done() {
+        const SOURCE: &str = include_str!("llm.rs");
+        let prod = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let think_needle = concat!("think_unmasker", ".flush()");
+        let text_needle = concat!("text_unmasker", ".flush()");
+        let done_needle = concat!("SseEvent::", "DoneEvt");
+        let think_positions: Vec<usize> = prod
+            .match_indices(think_needle)
+            .map(|(i, _)| i)
+            .collect();
+        let text_positions: Vec<usize> = prod.match_indices(text_needle).map(|(i, _)| i).collect();
+        let done_positions: Vec<usize> = prod.match_indices(done_needle).map(|(i, _)| i).collect();
+        assert!(
+            think_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush think_unmasker, got {}",
+            think_positions.len()
+        );
+        assert!(
+            text_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush text_unmasker, got {}",
+            text_positions.len()
+        );
+        assert!(done_positions.len() >= 2, "expected two DoneEvt sites");
+        let first_done = done_positions[0];
+        assert!(
+            think_positions[0] < first_done && text_positions[0] < first_done,
+            "[DONE] branch must flush before DoneEvt"
+        );
+        let last_done = *done_positions.last().unwrap();
+        assert!(
+            think_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush think_unmasker before DoneEvt"
+        );
+        assert!(
+            text_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush text_unmasker before DoneEvt"
+        );
+    }
+}
