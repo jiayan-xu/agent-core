@@ -505,4 +505,17 @@ mod tests {
         assert_eq!(u["action"], "update_waste_type");
         assert_eq!(u["waste_type"], "旧种类");
     }
+
+    #[test]
+    fn undo_tool_name_case_and_whitespace_matches_canonical() {
+        let args = serde_json::json!({"action":"add","plate":"苏B12345"});
+        let before = serde_json::json!({"found": false});
+        let canonical = build_undo_for("manage_whitelist", &args, Some(&before))
+            .expect("规范名应产出撤销参数");
+        for variant in ["Manage_Whitelist", "manage_whitelist ", "  MANAGE_WHITELIST  "] {
+            let u = build_undo_for(variant, &args, Some(&before))
+                .unwrap_or_else(|| panic!("variant={variant} 应产出撤销参数"));
+            assert_eq!(u, canonical, "variant={variant} 撤销参数应与规范名一致");
+        }
+    }
 }

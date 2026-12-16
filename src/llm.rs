@@ -2731,13 +2731,22 @@ mod sanitize_messages_tests {
 
 #[cfg(test)]
 mod stream_flush_tests {
+    fn strip_comment_lines(src: &str) -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn stream_flushes_unmaskers_before_done() {
         const SOURCE: &str = include_str!("llm.rs");
-        let prod = SOURCE
+        let prod_owned = SOURCE
             .split(concat!("#[cfg(", "test)]"))
             .next()
             .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
         let think_needle = concat!("think_unmasker", ".flush()");
         let text_needle = concat!("text_unmasker", ".flush()");
         let done_needle = concat!("SseEvent::", "DoneEvt");
