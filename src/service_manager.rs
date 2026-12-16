@@ -296,6 +296,34 @@ fn sanitize_log_key(key: &str) -> String {
     }
 }
 
+/// 分卷序号最大位数（`YYYY-MM-DD.<n>.log` 的 n）。
+const SVC_LOG_SEQ_MAX_DIGITS: usize = 9;
+
+/// 严格日期段：恰好 10 字节 `DDDD-DD-DD` 且所有数字位均为 ASCII 数字
+/// （chrono 的日期解析对不补零/前导空白/正负号宽容，不能单独作为文件名合法性依据）。
+fn is_exact_date_segment(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[7] == b'-'
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+/// 符号链接或 Windows 重解析点（日志清理/截断一律跳过）。
+#[cfg(windows)]
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0
+}
+
+/// 符号链接（日志清理/截断一律跳过）。
+#[cfg(not(windows))]
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
 /// 清理该服务超过保留期的日志文件：同目录 `svc_<key>_*.log` 中 mtime 早于 7 天的文件。
 /// 活跃文件 mtime 一直在刷新，天然不会被删。
 fn prune_old_svc_logs(dir: &Path, log_key: &str) {
@@ -319,14 +347,21 @@ fn prune_old_svc_logs(dir: &Path, log_key: &str) {
         else {
             continue;
         };
-        // 严格匹配本模块命名：`YYYY-MM-DD.log` 或 `YYYY-MM-DD.<n>.log` 且日期可解析。
-        // 只做裸前缀+`.log`匹配会误删 `svc_mem_old_2026-01-01.log` 之类的旧文件。
+        // 严格匹配本模块命名：`YYYY-MM-DD.log` 或 `YYYY-MM-DD.<n>.log`，日期段
+        // 恰好 10 字节 `DDDD-DD-DD`（纯 ASCII 数字）且可解析，分卷序号非空、
+        // 纯 ASCII 数字且不超过 9 位。chrono 本身对不补零/前导空白/正负号宽容，
+        // 不能单独作准；只做裸前缀匹配会误删 `svc_mem_old_2026-01-01.log`。
+        let valid_date = |date: &str| {
+            is_exact_date_segment(date)
+                && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+        };
         let valid_name = match rest.split_once('.') {
-            None => chrono::NaiveDate::parse_from_str(rest, "%Y-%m-%d").is_ok(),
+            None => valid_date(rest),
             Some((date, n)) => {
-                !n.is_empty()
+                valid_date(date)
+                    && !n.is_empty()
+                    && n.len() <= SVC_LOG_SEQ_MAX_DIGITS
                     && n.bytes().all(|b| b.is_ascii_digit())
-                    && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
             }
         };
         if !valid_name {
@@ -335,7 +370,7 @@ fn prune_old_svc_logs(dir: &Path, log_key: &str) {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
+        if !meta.is_file() || is_reparse_or_symlink(&meta) {
             continue;
         }
         if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
@@ -372,9 +407,12 @@ fn pick_svc_log_path(dir: &Path, log_key: &str, today: &str, max_bytes: u64) -> 
 /// 为什么可以原地清空：子进程拿到的 stdout/stderr 是追加模式打开的日志文件
 /// 句柄的复制，写入始终落在当前文件末尾；清空后后续写入仍落在文件末尾。
 fn enforce_svc_log_hard_cap(path: &Path, hard_cap: u64) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return false;
+    }
     if meta.len() < hard_cap {
         return false;
     }
@@ -1140,10 +1178,10 @@ impl ServiceManager {
         };
         let mut flag_updates: Vec<(String, bool)> = Vec::new();
         for (key, name, path, warned) in log_slots {
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() {
+            if !meta.is_file() || is_reparse_or_symlink(&meta) {
                 continue;
             }
             if meta.len() >= log_hard_cap {
