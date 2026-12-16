@@ -41,7 +41,13 @@ fn err_json(status: StatusCode, code: &str, message: &str) -> axum::response::Re
 fn precheck_error_message(problems: &[crate::arg_precheck::ArgProblem]) -> String {
     problems
         .iter()
-        .map(|p| p.message.as_str())
+        .map(|p| {
+            if p.field == "$" {
+                p.message.clone()
+            } else {
+                format!("[{}] {}", p.field, p.message)
+            }
+        })
         .collect::<Vec<_>>()
         .join("；")
 }

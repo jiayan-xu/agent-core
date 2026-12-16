@@ -39,9 +39,10 @@ fn is_whitelist_tool(tool: &str) -> bool {
 
 /// 一次报全所有问题，便于调用方一次改对。
 pub fn precheck_tool_args(tool: &str, args: &serde_json::Value) -> Result<(), Vec<ArgProblem>> {
+    let whitelist = is_whitelist_tool(tool);
     let mut problems = Vec::new();
-    walk_placeholders(args, "", &mut problems);
-    if is_whitelist_tool(tool) {
+    walk_placeholders(args, "", whitelist, &mut problems);
+    if whitelist {
         check_whitelist_contract(args, &mut problems);
     }
     if problems.is_empty() {
@@ -53,11 +54,18 @@ pub fn precheck_tool_args(tool: &str, args: &serde_json::Value) -> Result<(), Ve
 
 // ── 未还原脱敏占位符扫描（对所有工具生效）─────────────────────────────────
 
-fn placeholder_message(token: &str) -> String {
-    format!(
-        "参数含未还原的脱敏占位符（{}）：真实值在脱敏还原时丢失，请重试；反复出现请改用白名单管理页手工录入",
-        token
-    )
+fn placeholder_message(token: &str, whitelist_tool: bool) -> String {
+    if whitelist_tool {
+        format!(
+            "参数含未还原的脱敏占位符（{}）：真实值在脱敏还原时丢失，请重试；反复出现请改用白名单管理页手工录入",
+            token
+        )
+    } else {
+        format!(
+            "参数含未还原的脱敏占位符（{}）：真实值在脱敏还原时丢失，请重试",
+            token
+        )
+    }
 }
 
 /// 带括号占位符：「车牌137」或 [车牌137]；类别与数字之间允许空白。
@@ -116,12 +124,15 @@ fn find_placeholder(s: &str) -> Option<String> {
     bracketed_placeholder(s).or_else(|| bare_plate_placeholder(s))
 }
 
-fn walk_placeholders(v: &Value, path: &str, out: &mut Vec<ArgProblem>) {
+fn walk_placeholders(v: &Value, path: &str, whitelist_tool: bool, out: &mut Vec<ArgProblem>) {
     match v {
         Value::String(s) => {
             if let Some(tok) = find_placeholder(s) {
                 let field = if path.is_empty() { "$" } else { path };
-                out.push(ArgProblem::new(field, placeholder_message(&tok)));
+                out.push(ArgProblem::new(
+                    field,
+                    placeholder_message(&tok, whitelist_tool),
+                ));
             }
         }
         Value::Array(items) => {
@@ -131,7 +142,7 @@ fn walk_placeholders(v: &Value, path: &str, out: &mut Vec<ArgProblem>) {
                 } else {
                     format!("{}[{}]", path, i)
                 };
-                walk_placeholders(item, &child, out);
+                walk_placeholders(item, &child, whitelist_tool, out);
             }
         }
         Value::Object(map) => {
@@ -144,10 +155,10 @@ fn walk_placeholders(v: &Value, path: &str, out: &mut Vec<ArgProblem>) {
                 if let Some(tok) = find_placeholder(key) {
                     out.push(ArgProblem::new(
                         key_path.clone(),
-                        placeholder_message(&tok),
+                        placeholder_message(&tok, whitelist_tool),
                     ));
                 }
-                walk_placeholders(val, &key_path, out);
+                walk_placeholders(val, &key_path, whitelist_tool, out);
             }
         }
         _ => {}
@@ -156,15 +167,54 @@ fn walk_placeholders(v: &Value, path: &str, out: &mut Vec<ArgProblem>) {
 
 // ── 白名单工具参数契约（仅 manage_whitelist）────────────────────────────────
 
-fn non_empty_str_value(v: &Value) -> Option<&str> {
-    v.as_str().filter(|s| !s.trim().is_empty())
+/// 近似 Python `str(v)`（仅用于 `_norm_str` 归一化元素/非标量值）。
+fn python_str(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) | Value::Object(_) => v.to_string(),
+    }
+}
+
+/// 对齐 dashboard `WhitelistSkill._norm_str`（只用于校验，不改写下游参数）：
+/// str -> strip；list/tuple -> 各元素 str(x).strip() 拼接非空项；None -> ""；
+/// 其余 -> str(v).strip()。
+fn norm_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                let piece = python_str(item);
+                let t = piece.trim();
+                if !t.is_empty() {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        Some(other) => python_str(other).trim().to_string(),
+    }
+}
+
+fn normalized_field(map: &serde_json::Map<String, Value>, field: &str) -> String {
+    norm_str(map.get(field))
 }
 
 fn missing_plain_message(map: &serde_json::Map<String, Value>, field: &str) -> String {
-    match map.get(field) {
-        None => format!("缺少必填字段 {}", field),
-        Some(Value::String(s)) if s.trim().is_empty() => format!("{} 不能为空", field),
-        Some(_) => format!("{} 必须为非空字符串", field),
+    if map.get(field).is_none() {
+        format!("缺少必填字段 {}", field)
+    } else {
+        format!("{} 不能为空", field)
     }
 }
 
@@ -173,7 +223,7 @@ fn missing_field_problem(
     field: &str,
     alias: Option<&str>,
 ) -> Option<ArgProblem> {
-    if map.get(field).and_then(non_empty_str_value).is_some() {
+    if !normalized_field(map, field).is_empty() {
         return None;
     }
     let message = if let Some(alias) = alias {
@@ -218,24 +268,19 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
         }
     }
 
-    match map.get("plate") {
-        Some(v) if non_empty_str_value(v).is_some() => {
-            let raw = v.as_str().unwrap_or("");
-            if !agent_core::privacy::is_plate(raw) {
-                problems.push(ArgProblem::new(
-                    "plate",
-                    format!(
-                        "车牌格式不正确：{}。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345",
-                        raw
-                    ),
-                ));
-            }
+    let plate = normalized_field(map, "plate");
+    if plate.is_empty() {
+        if let Some(p) = missing_field_problem(map, "plate", Some("license_plate")) {
+            problems.push(p);
         }
-        _ => {
-            if let Some(p) = missing_field_problem(map, "plate", Some("license_plate")) {
-                problems.push(p);
-            }
-        }
+    } else if !agent_core::privacy::is_plate(&plate) {
+        problems.push(ArgProblem::new(
+            "plate",
+            format!(
+                "车牌格式不正确：{}。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345",
+                plate
+            ),
+        ));
     }
 
     if let Some(action) = valid_action.filter(|a| WHITELIST_ACTIONS.contains(a)) {
@@ -244,9 +289,27 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
                 problems.push(p);
             }
         }
-        if matches!(action, "add" | "update_waste_type") {
-            if let Some(p) = missing_field_problem(map, "waste_type", None) {
+        if action == "update_waste_type" {
+            // 下游 update_waste_type 不读 waste：缺 waste_type 而收到 waste 时给易混提示。
+            if let Some(p) = missing_field_problem(map, "waste_type", Some("waste")) {
                 problems.push(p);
+            }
+        } else if action == "add" {
+            // 下游 _add_plate 读 kwargs.get("waste_type", kwargs.get("waste", ""))
+            let waste_value = if map.contains_key("waste_type") {
+                normalized_field(map, "waste_type")
+            } else {
+                normalized_field(map, "waste")
+            };
+            if waste_value.is_empty() {
+                let alias = if map.contains_key("waste_type") {
+                    None
+                } else {
+                    Some("waste")
+                };
+                if let Some(p) = missing_field_problem(map, "waste_type", alias) {
+                    problems.push(p);
+                }
             }
         }
     }
