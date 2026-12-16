@@ -20,8 +20,11 @@
     请求等待 Memoria 鉴权结论有时间预算 `TRAY_BOOTSTRAP_LOOKUP_BUDGET`（5s，
     `authenticate_with` 参数 `lookup_budget: Option<Duration>`，`None` 不限时）：
     预算只对 `get_allowed_ns` 查询本身套超时，预算内答复则以其结论为准（明确
-    拒绝仍 401），超预算未答复按不可达处理并走引导分支；查询之后的审计、缓存
-    与返回逻辑都在超时外执行，不会被取消改写；非候选请求不加超时。回环判定改用 `to_canonical()` 兼容
+    拒绝仍 401），超预算未答复按不可达处理并走引导分支；有预算的候选查询只尝试
+    一次（`McpClient::call_json_typed_once`，无重试与退避，慢 4xx / 畸形响应不会
+    耗尽预算被改写成不可达）；查询之后的审计、缓存
+    与返回逻辑都在超时外执行，不会被取消改写；非候选请求不加超时（仍走
+    `call_json_typed` 三次重试）。回环判定改用 `to_canonical()` 兼容
     IPv4 映射地址 `::ffff:127.0.0.1`。
   - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器；`AuditLogger` 拆出本地落盘与远程上报，新增 `record_event_detached` 把远程上报放入后台任务（失败丢弃），`auth_bootstrap` 与不可达分支的 `auth_fail_detached` 使用该路径不阻塞调用方。`src/auth.rs` 的鉴权失败与引导放行两处改为先 clone `st.agent` 锁内 Option 再在锁外审计，不跨 await 持有全局锁。
   - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。

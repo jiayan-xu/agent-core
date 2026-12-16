@@ -224,6 +224,18 @@ impl HttpMcpClient {
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<String, McpCallError> {
+        self.call_typed_inner(tool, args, 3).await
+    }
+
+    /// 同 [`call_typed`](Self::call_typed)，但尝试次数由调用方给定：
+    /// 既有路径传 3（0/1/2 秒退避逐字不变）；鉴权查询传 1（无重试无退避，
+    /// 预算超时只可能意味着这一次答复没能在预算内到达）。
+    async fn call_typed_inner(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        attempts: u32,
+    ) -> Result<String, McpCallError> {
         self.ensure_initialized().await;
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -231,7 +243,7 @@ impl HttpMcpClient {
         });
         let url = format!("{}/mcp", self.base_url);
         let mut last_err = McpCallError::Transport(String::from("no response"));
-        for attempt in 0..3 {
+        for attempt in 0..attempts {
             // 联调：为每次 MCP 调用生成 x-trace-id（与 http.request trace_id 独立，携带跨服务 trace 链）。
             let trace_id = format!("{:x}", rand::thread_rng().gen::<u128>());
             let result = self
@@ -257,7 +269,7 @@ impl HttpMcpClient {
                         } else {
                             McpCallError::Rpc(msg)
                         };
-                        if attempt < 2 {
+                        if attempt + 1 < attempts {
                             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                             continue;
                         }
@@ -268,7 +280,7 @@ impl HttpMcpClient {
                         Ok(t) => t,
                         Err(e) => {
                             last_err = McpCallError::Transport(format!("read body: {}", e));
-                            if attempt < 2 {
+                            if attempt + 1 < attempts {
                                 tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                                 continue;
                             }
@@ -279,7 +291,7 @@ impl HttpMcpClient {
                         Ok(d) => d,
                         Err(e) => {
                             last_err = McpCallError::Rpc(e);
-                            if attempt < 2 {
+                            if attempt + 1 < attempts {
                                 tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                                 continue;
                             }
@@ -306,7 +318,7 @@ impl HttpMcpClient {
                 Err(e) => {
                     // 传输层错误（连接失败 / 超时）：可重试
                     last_err = McpCallError::Transport(format!("MCP transport error: {}", e));
-                    if attempt < 2 {
+                    if attempt + 1 < attempts {
                         tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                         continue;
                     }
@@ -358,6 +370,18 @@ impl HttpMcpClient {
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, McpCallError> {
         let text = self.call_typed(tool, args).await?;
+        serde_json::from_str(&text).map_err(|e| McpCallError::Rpc(format!("parse result: {}", e)))
+    }
+
+    /// 只尝试一次的 [`call_json_typed`](Self::call_json_typed)：无重试无退避。
+    /// 仅供鉴权查询（带预算的 `get_allowed_ns`）使用，让预算超时只表示这一答复
+    /// 没能在预算内到达，而不会把 4xx / 畸形响应拖成超时改写为不可达。
+    pub async fn call_json_typed_once(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpCallError> {
+        let text = self.call_typed_inner(tool, args, 1).await?;
         serde_json::from_str(&text).map_err(|e| McpCallError::Rpc(format!("parse result: {}", e)))
     }
 }
@@ -820,6 +844,19 @@ impl McpClient {
     ) -> Result<serde_json::Value, McpCallError> {
         match self {
             McpClient::Http(c) => c.call_json_typed(tool, args).await,
+            McpClient::Stdio(c) => c.call_json_typed(tool, args).await,
+        }
+    }
+
+    /// 只尝试一次的 [`call_json_typed`](Self::call_json_typed)，仅供鉴权查询使用。
+    /// Stdio 传输本身无重试循环，行为与 `call_json_typed` 一致。
+    pub async fn call_json_typed_once(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpCallError> {
+        match self {
+            McpClient::Http(c) => c.call_json_typed_once(tool, args).await,
             McpClient::Stdio(c) => c.call_json_typed(tool, args).await,
         }
     }
