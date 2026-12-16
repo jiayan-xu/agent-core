@@ -74,7 +74,7 @@ mod tests {
     fn test_json_leak_detected() {
         assert!(needs_polish(r#"{"success":true,"total":12,"vehicles":[]}"#));
         assert!(needs_polish("[1,2,3]"));
-        assert!(needs_polish(r#"{"results":[{"plate":"[scrub-plate-45]"}]}"#));
+        assert!(needs_polish(r#"{"results":[{"plate":"苏A10002"}]}"#));
     }
 
     #[test]
@@ -87,7 +87,7 @@ mod tests {
     fn test_normal_reply_not_flagged() {
         assert!(!needs_polish("7月共进厂 123 车次，合计 456.7 吨。"));
         assert!(!needs_polish("您好，请问需要什么帮助？"));
-        assert!(!needs_polish("| 车牌 | 公司 |\n| --- | --- |\n| [scrub-plate-45] | [scrub-short-8] |"));
+        assert!(!needs_polish("| 车牌 | 公司 |\n| --- | --- |\n| 苏A10002 | [scrub-short-8] |"));
     }
 
     #[test]
