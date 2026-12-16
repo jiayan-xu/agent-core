@@ -873,4 +873,129 @@ mod tests {
         );
         assert_eq!(shown, "A".repeat(40));
     }
+
+    #[test]
+    fn normalized_array_placeholders_are_key_agnostic() {
+        // effective_date
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"update_waste_type",
+                "plate":"苏B12345",
+                "waste_type":"示例废料SW00",
+                "confirmed":true,
+                "effective_date":["「公司","12」"]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "effective_date")
+            .unwrap_or_else(|| panic!("应按 effective_date 报占位符: {p:?}"));
+        assert!(
+            hit.message.contains("公司12") && hit.message.contains("白名单管理页手工录入"),
+            "got: {}",
+            hit.message
+        );
+
+        // remark
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":"示例环境科技有限公司",
+                "waste_type":"示例废料SW00",
+                "remark":["「车牌","137」"]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "remark")
+            .unwrap_or_else(|| panic!("应按 remark 报占位符: {p:?}"));
+        assert!(hit.message.contains("车牌137"), "got: {}", hit.message);
+
+        // short_name
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"update_company",
+                "plate":"苏B12345",
+                "company_name":"示例环境科技有限公司",
+                "short_name":["「","公司","12」"]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "short_name")
+            .unwrap_or_else(|| panic!("应按 short_name 报占位符: {p:?}"));
+        assert!(hit.message.contains("公司12"), "got: {}", hit.message);
+
+        // 任意预检不认识的键
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"remove",
+                "plate":"苏B12345",
+                "any_unknown_field":["车牌", 137]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "any_unknown_field")
+            .unwrap_or_else(|| panic!("应按 any_unknown_field 报占位符: {p:?}"));
+        assert!(hit.message.contains("车牌137"), "got: {}", hit.message);
+
+        // 合法日期数组不受影响
+        let args = json!({
+            "action":"update_waste_type",
+            "plate":"苏B12345",
+            "waste_type":"示例废料SW00",
+            "confirmed":true,
+            "effective_date":["2026-12-","16"]
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &args), Ok(()));
+    }
+
+    #[test]
+    fn nested_array_and_object_values_do_not_assemble_clean_placeholder() {
+        // 外层混合嵌套数组：结构字符隔断，拼不出干净占位符
+        let nested = json!({
+            "action":"add",
+            "plate":"苏B12345",
+            "company_name":["「公司",["12」"]],
+            "waste_type":"示例废料SW00"
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &nested), Ok(()));
+        // 对象值：键值分隔结构字符隔断
+        let object = json!({
+            "action":"add",
+            "plate":"苏B12345",
+            "company_name":{"a":"「公司","b":"12」"},
+            "waste_type":"示例废料SW00"
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &object), Ok(()));
+    }
+
+    #[test]
+    fn add_empty_waste_alias_reports_cannot_be_empty() {
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":"示例环境科技有限公司",
+                "waste":"  "
+            }),
+        );
+        assert!(
+            p.iter()
+                .any(|x| x.field == "waste_type" && x.message == "waste_type 不能为空"),
+            "{p:?}"
+        );
+        assert!(
+            !joined(&p).contains("收到 waste"),
+            "不应再提示收到 waste: {}",
+            joined(&p)
+        );
+    }
 }

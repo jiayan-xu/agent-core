@@ -518,4 +518,36 @@ mod tests {
             assert_eq!(u, canonical, "variant={variant} 撤销参数应与规范名一致");
         }
     }
+
+    #[test]
+    fn undo_normalizes_array_plate_and_spaced_action() {
+        let before = serde_json::json!({"found": false});
+        let canonical_args = serde_json::json!({"action":"add","plate":"苏B12345"});
+        let canonical = build_undo_for("manage_whitelist", &canonical_args, Some(&before))
+            .expect("规范输入应产出撤销参数");
+
+        let arr_plate = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":"add","plate":["苏B","12345"]}),
+            Some(&before),
+        )
+        .expect("数组 plate 应产出撤销参数");
+        assert_eq!(arr_plate, canonical);
+
+        let spaced = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":"  ADD  ","plate":"苏B12345"}),
+            Some(&before),
+        )
+        .expect("带首尾空白 action 应产出撤销参数");
+        assert_eq!(spaced, canonical);
+
+        let both_arrays = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":[" ad","d "],"plate":[" 苏B ","12345"]}),
+            Some(&before),
+        )
+        .expect("数组 action/plate 应产出撤销参数");
+        assert_eq!(both_arrays, canonical);
+    }
 }
