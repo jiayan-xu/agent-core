@@ -2667,4 +2667,67 @@ mod tests {
         assert!(!missing.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 采集与回写之间并发换掉 slot.log_path（如 start/stop 重建 slot）：
+    /// 旧路径的告警结果不得写到新 slot 的日志标志上（否则新日志漏一次软上限告警）。
+    #[tokio::test]
+    async fn tick_log_flag_update_skips_slot_whose_log_path_changed() {
+        let dir = unique_tmp_dir("tickpathrace");
+        let old_log = dir.join("svc_old_2026-12-16.log");
+        let new_log = dir.join("svc_new_2026-12-16.log");
+        let f = std::fs::File::create(&old_log).expect("create old log");
+        f.set_len(SVC_LOG_MAX_BYTES)
+            .expect("size old log to soft limit");
+        drop(f);
+        std::fs::write(&new_log, b"x").expect("write new log");
+
+        let mut c = cfg("pathrace", 0);
+        c.restart = "off".into();
+        let m = std::sync::Arc::new(ServiceManager::new(vec![c]));
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(old_log.clone());
+            rt.insert("pathrace".into(), slot);
+        }
+
+        // 先持住 rt 锁：tick 在采集锁上排队；随后让「换路径」任务排在其后。
+        // tokio Mutex 公平排队：tick 采集完释放锁后，换路径任务先拿到锁并停住，
+        // tick 在回写锁上等待——确定性地制造「采集后、回写前换路径」窗口。
+        let guard = m.rt.lock().await;
+        let m_tick = m.clone();
+        let tick_task = tokio::spawn(async move { m_tick.tick().await });
+        tokio::task::yield_now().await;
+        let m_swap = m.clone();
+        let new_log_swap = new_log.clone();
+        let swap_task = tokio::spawn(async move {
+            let mut rt = m_swap.rt.lock().await;
+            if let Some(slot) = rt.get_mut("pathrace") {
+                slot.log_path = Some(new_log_swap);
+            }
+            // 保持锁一会儿，确保 tick 已完成采集并排在回写锁上。
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        tokio::task::yield_now().await;
+        drop(guard);
+
+        let actions = tick_task.await.expect("tick task");
+        swap_task.await.expect("swap task");
+        assert!(
+            actions.is_empty(),
+            "restart=off 不触发保活动作: {actions:?}"
+        );
+        let rt = m.rt.lock().await;
+        let slot = rt.get("pathrace").expect("slot");
+        assert_eq!(
+            slot.log_path.as_deref(),
+            Some(new_log.as_path()),
+            "并发换路径应已生效"
+        );
+        assert!(
+            !slot.log_over_limit_warned,
+            "旧日志路径采集到的告警结果不得写到已换路径的新 slot 上"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
