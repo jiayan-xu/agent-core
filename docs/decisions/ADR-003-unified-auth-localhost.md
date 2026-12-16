@@ -45,7 +45,7 @@ Memoria 不可达时，鉴权链路此前把 `get_allowed_ns` 的传输失败与
 
 1. `get_allowed_ns` 失败分类为 `Transport`（连接失败 / 超时 / 读响应失败 / HTTP 5xx）；
 2. 对端是回环地址（`ConnectInfo<SocketAddr>` 的 IP `is_loopback()`）；
-3. `x-agent-id` 严格等于 `tray-local`；
+3. 身份来自 HTTP 头（`auth_middleware` 从 query 注入的 `agent_id` / `agent_key` 不参与引导，避免密钥进 URL 与访问日志），且 `x-agent-id` 严格等于 `tray-local`；
 4. `x-agent-key` 与环境变量 `TRAY_AGENT_KEY` 常量时间相等；`TRAY_AGENT_KEY` 未配置或为空时通道整体停用（fail-closed）；
 5. 请求路径属于服务编排受保护路由：`/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
 
