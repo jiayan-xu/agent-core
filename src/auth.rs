@@ -1870,8 +1870,8 @@ mod tray_bootstrap_tests {
         );
     }
 
-    /// 源码锚定：两条新增审计路径（鉴权失败与引导放行）不得跨 await 持有
-    /// `st.agent` 全局锁——先 clone 出 Option 再在锁外审计。
+    /// 源码锚定：鉴权路径的三处审计站点（无身份 / 鉴权失败 / 引导放行）不得跨
+    /// await 持有 `st.agent` 全局锁——先 clone 出 Option 再在锁外审计。
     #[test]
     fn auth_audit_lock_scope_does_not_hold_agent_guard_across_await() {
         let source: &str = include_str!("auth.rs");
@@ -1880,12 +1880,12 @@ mod tray_bootstrap_tests {
         let new = concat!("let agent = st.agent", ".lock().await.clone();");
         assert_eq!(
             prod.matches(old).count(),
-            1,
-            "仅 NoIdentity 既有站点（本分支未触及）允许跨 await 持锁"
+            0,
+            "不得跨 await 持有 st.agent 全局锁（先 clone 再锁外审计）"
         );
         assert!(
-            prod.matches(new).count() >= 2,
-            "鉴权失败与引导放行两处须先 clone 再锁外审计"
+            prod.matches(new).count() >= 3,
+            "无身份 / 鉴权失败 / 引导放行三处须先 clone 再锁外审计"
         );
     }
 
