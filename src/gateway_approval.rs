@@ -342,7 +342,7 @@ pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
 /// 改前状态抓取：返回 (before_state, undo_args)。
 /// 首批仅 manage_whitelist（行级可逆）；其余自动区工具返回 None（不可撤销但可审计）。
 pub fn build_undo_for(tool: &str, executed_args: &serde_json::Value, before: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    if tool != "manage_whitelist" {
+    if !tool.trim().eq_ignore_ascii_case("manage_whitelist") {
         return None;
     }
     let action = executed_args.get("action").and_then(|a| a.as_str())?.to_lowercase();
