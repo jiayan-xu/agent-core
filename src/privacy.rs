@@ -201,7 +201,8 @@ fn org_dict(state: &mut State) -> Arc<Vec<String>> {
 }
 
 /// 默认组织词典路径：判据同 default_mask_map_path 用 debug_assertions，
-/// 覆盖主程序/集成测试等全部测试 profile；release（debug_assertions 关闭）
+/// 覆盖 dev 与 test profile 下的主程序单测与集成测试；release profile 不在
+/// 保护范围内（见 default_mask_map_path 的说明），release（debug_assertions 关闭）
 /// 逻辑逐字不变。AGENTCORE_ORG_DICT 环境变量仍优先。
 #[cfg(debug_assertions)]
 fn default_org_dict_path() -> std::path::PathBuf {
