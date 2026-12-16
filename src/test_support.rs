@@ -257,6 +257,8 @@ pub(crate) struct FakeShared {
     pub(crate) block_cv: std::sync::Condvar,
     /// HTTP 状态码覆盖（None=正常 200）；模拟 memoria 网关 5xx / 明确 4xx。
     pub(crate) http_status_override: Mutex<Option<u16>>,
+    /// 响应前的延迟（零=立即回复）；模拟 memoria 挂住不应答。
+    pub(crate) response_delay: Mutex<Duration>,
 }
 
 /// 本机回环临时端口上的最小 MCP HTTP 服务（协议照 mcp_client.rs）。
@@ -402,6 +404,11 @@ impl FakeMemoria {
         *self.shared.http_status_override.lock().unwrap() = Some(status);
     }
 
+    /// 让所有 MCP HTTP 响应延迟 `delay` 再返回（模拟 memoria 挂住不应答）。
+    pub(crate) fn set_delay(&self, delay: Duration) {
+        *self.shared.response_delay.lock().unwrap() = delay;
+    }
+
     /// P2-7：把 `tool` 设为**一次性**阻塞点——该工具第一次被调用时先停住，
     /// 直到 `release_block` 被调用；后续调用直接通过。用于让第一个轮换请求
     /// 确定性地停在 agent_revoke 上，第二个请求（无论是否被锁挡住）都不会
@@ -479,6 +486,7 @@ impl FakeMemoria {
             block_cv_mutex: Mutex::new(()),
             block_cv: std::sync::Condvar::new(),
             http_status_override: Mutex::new(None),
+            response_delay: Mutex::new(Duration::ZERO),
         });
         let srv = shared.clone();
         std::thread::spawn(move || {
@@ -552,6 +560,10 @@ pub(crate) fn handle_conn(
         Err(_) => return Ok(()),
     };
     let resp = dispatch(shared, &req, &x_agent_key, &x_agent_id);
+    let delay = *shared.response_delay.lock().unwrap();
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
 
     let override_status = *shared.http_status_override.lock().unwrap();
     if let Some(status) = override_status {
