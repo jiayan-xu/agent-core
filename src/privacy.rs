@@ -970,4 +970,37 @@ mod tests {
         assert!(!is_plate("苏B1234"));
         assert!(!is_plate("苏B1234567"));
     }
+
+    #[test]
+    fn new_province_plates_mask_unmask_bracket_and_bare_forms() {
+        for (province, plate) in [("晋", "晋A12345"), ("琼", "琼B12345"), ("蒙", "蒙C123456")] {
+            let src = format!("车辆{}进场签到", plate);
+            // 脱敏
+            let masked = mask(&src);
+            assert!(!masked.contains(plate), "{province} 车牌未脱敏: {masked}");
+            assert!(masked.contains("「车牌"), "{province} 缺占位符: {masked}");
+            // 反掩码
+            let back = unmask_text(&masked).unwrap_or_else(|| masked.clone());
+            assert_eq!(back, src, "{province} 反掩码还原失败: {masked}");
+
+            // 括号互认（「」/[  ]）+ 裸写法容错（本地映射隔离）
+            let map = local_map(&[(plate, "「车牌137」")]);
+            assert_eq!(unmask_in(&map, "「车牌137」"), plate);
+            assert_eq!(unmask_in(&map, "[车牌137]"), plate);
+            assert_eq!(unmask_in(&map, "车牌：车牌137"), plate);
+        }
+    }
+
+    #[test]
+    fn recognition_and_validation_province_sets_match() {
+        use std::collections::BTreeSet;
+        const ALL_31: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
+        let recognize: BTreeSet<char> = PROVINCES.chars().collect();
+        let validate: BTreeSet<char> = ALL_31
+            .chars()
+            .filter(|p| is_plate(&format!("{}A12345", p)))
+            .collect();
+        assert_eq!(recognize, validate, "识别与校验省份集合应完全一致");
+        assert_eq!(recognize, ALL_31.chars().collect::<BTreeSet<char>>());
+    }
 }
