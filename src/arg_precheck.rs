@@ -520,4 +520,103 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn normalizes_array_fields_like_downstream() {
+        // _norm_str: list/tuple 每个元素 str(x).strip() 后拼接非空项（只用于校验）。
+        let args = json!({
+            "action": "add",
+            "plate": [" 苏B ", "12345 "],
+            "company_name": ["示例环境", "科技有限公司"],
+            "waste_type": ["示例废料", "SW00"],
+            "confirmed": true
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &args), Ok(()));
+
+        // 数组里含占位符仍然必须被拒，字段路径落到元素。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":["车牌137"],
+                "company_name":"示例环境科技有限公司",
+                "waste_type":"示例废料SW00"
+            }),
+        );
+        let m = joined(&p);
+        assert!(m.contains("车牌137"), "数组内占位符应被拒，got: {m}");
+        assert!(
+            p.iter().any(|x| x.field == "plate[0]"),
+            "field 应为 plate[0]: {p:?}"
+        );
+
+        // 空数组 / 空白元素归一化为空 -> 视为缺少必填。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":["", "  "],
+                "waste_type":"示例废料SW00"
+            }),
+        );
+        assert!(
+            joined(&p).contains("company_name"),
+            "got: {}",
+            joined(&p)
+        );
+    }
+
+    #[test]
+    fn waste_alias_matches_downstream() {
+        // add: 下游 _add_plate 读取 kwargs.get("waste_type", kwargs.get("waste", ""))
+        let args = json!({
+            "action":"add",
+            "plate":"苏B12345",
+            "company_name":"示例环境科技有限公司",
+            "waste":"示例废料SW00"
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &args), Ok(()));
+
+        // add + waste 数组同样归一化
+        let args_arr = json!({
+            "action":"add",
+            "plate":["苏B","12345"],
+            "company_name":["示例环境","科技有限公司"],
+            "waste":["示例废料","SW00"]
+        });
+        assert_eq!(precheck_tool_args("manage_whitelist", &args_arr), Ok(()));
+
+        // update_waste_type: 下游不读 waste，缺 waste_type 给易混提示
+        let p = problems(
+            "manage_whitelist",
+            &json!({"action":"update_waste_type","plate":"苏B12345","waste":"示例废料SW00"}),
+        );
+        assert!(
+            joined(&p).contains("缺少 waste_type（收到 waste，字段名应为 waste_type）"),
+            "got: {}",
+            joined(&p)
+        );
+    }
+
+    #[test]
+    fn placeholder_message_suffix_only_for_whitelist_tool() {
+        let p = problems("some_other_tool", &json!({"note":"「车牌137」"}));
+        let m = joined(&p);
+        assert!(
+            m.contains("参数含未还原的脱敏占位符（车牌137）：真实值在脱敏还原时丢失，请重试"),
+            "got: {m}"
+        );
+        assert!(
+            !m.contains("白名单管理页手工录入"),
+            "非白名单工具不应带白名单页提示: {m}"
+        );
+
+        let p = problems("manage_whitelist", &json!({"action":"query","plate":"车牌137"}));
+        let m = joined(&p);
+        assert!(
+            m.contains("；反复出现请改用白名单管理页手工录入"),
+            "白名单工具应带白名单页提示: {m}"
+        );
+    }
 }
