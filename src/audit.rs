@@ -721,6 +721,26 @@ mod tests {
         assert_eq!(events[0].agent_id, "tray-local");
     }
 
+    /// 鉴权不可达（memory 不可达原因此触发的 auth_fail）不得等待远程上报：
+    /// `auth_fail_detached` 必须在远小于延迟的时间内返回，且本地环形缓冲已有事件。
+    #[tokio::test]
+    async fn auth_fail_detached_is_non_blocking_and_records_locally() {
+        let addr = spawn_delayed_mcp(std::time::Duration::from_secs(2));
+        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        logger
+            .auth_fail_detached("tray-local", "Memoria 不可达，未能校验身份")
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "不可达 auth_fail 不得等待远程上报，实际耗时 {elapsed:?}"
+        );
+        let events = logger.recent_events(None, Some("auth_fail"), 10);
+        assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
+        assert_eq!(events[0].agent_id, "tray-local");
+    }
+
     #[test]
     fn ring_buffer_query_by_trace() {
         // 单测不触发网络写入（recent_events 只读本地缓冲），mcp 用占位构造
