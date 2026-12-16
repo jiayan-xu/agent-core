@@ -775,6 +775,125 @@ mod tests {
         assert_eq!(events[0].agent_id, "tray-local");
     }
 
+    /// 计数版延迟假 MCP：`tools/call` 延迟 `delay` 并计入返回的计数器，
+    /// 其它请求（initialize 等）立即成功回复。用于观察后台审计任务的在飞数。
+    fn spawn_counting_delayed_tools_call(
+        delay: std::time::Duration,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind counting fake");
+        let addr = format!(
+            "http://{}",
+            listener.local_addr().expect("counting fake addr")
+        );
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let calls = calls_srv.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                        if buf.len() > 64 * 1024 {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut content_length = 0usize;
+                    for line in head.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let body_end = header_end + content_length;
+                    while buf.len() < body_end {
+                        let Ok(n) = stream.read(&mut tmp) else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let is_tools_call = buf
+                        .get(header_end..body_end)
+                        .map(|b| b.windows(b"tools/call".len()).any(|w| w == b"tools/call"))
+                        .unwrap_or(false);
+                    if is_tools_call {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(delay);
+                    }
+                    let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// 后台审计远程上报必须有界：延迟假 memoria 下连续触发超过上限的次数，
+    /// 实际发出的 memory_observe 不得超过在飞上限，本地落盘完整保留，调用方不阻塞。
+    #[tokio::test]
+    async fn detached_audit_remote_tasks_are_bounded_and_non_blocking() {
+        const LIMIT: usize = 8;
+        const TOTAL: usize = 30;
+        let (addr, calls) = spawn_counting_delayed_tools_call(std::time::Duration::from_secs(2));
+        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
+        for i in 0..TOTAL {
+            let t0 = std::time::Instant::now();
+            logger.record_event_detached(AuditEvent {
+                ts: now_ts(),
+                trace_id: format!("bounded-{i}"),
+                agent_id: "tray-local".into(),
+                session_id: None,
+                event_type: AuditEventType::AuthFail,
+                detail: "bounded-test".into(),
+            });
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(100),
+                "record_event_detached 不得阻塞调用方，实际耗时 {elapsed:?}"
+            );
+        }
+        assert_eq!(
+            logger
+                .recent_events(None, Some("auth_fail"), TOTAL + 1)
+                .len(),
+            TOTAL,
+            "超限丢弃远程上报时本地落盘必须完整保留"
+        );
+        // 等已 spawn 的任务把请求发到假服务器（或超时），统计实际发出的 memory_observe。
+        let mut observed = 0usize;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            observed = calls.load(std::sync::atomic::Ordering::SeqCst);
+            if observed >= LIMIT {
+                break;
+            }
+        }
+        assert_eq!(
+            observed, LIMIT,
+            "后台远程上报在飞任务数不得超过上限 {LIMIT}（实际发出 {observed}）"
+        );
+    }
+
     #[test]
     fn ring_buffer_query_by_trace() {
         // 单测不触发网络写入（recent_events 只读本地缓冲），mcp 用占位构造
