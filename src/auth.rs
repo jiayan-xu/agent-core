@@ -147,9 +147,9 @@ async fn authenticate_with(
 }
 
 /// 同 [`authenticate_with`]，但 `get_allowed_ns` 查询可受 `lookup_budget` 限时：
-/// `None` 不限时；`Some(budget)` 只对 `mcp.call_json_typed("get_allowed_ns", ...)`
-/// 这一个查询套超时，超时按传输不可达（`Unavailable`）处理。查询得出明确拒绝
-/// 之后的所有逻辑（回滚通道、审计、缓存、返回）都在超时之外执行，不会被取消改写。
+/// `None` 不限时；`Some(budget)` 只对 `mcp.call_json_typed_once("get_allowed_ns", ...)`
+/// 这一个单次尝试查询套超时，超时按传输不可达（`Unavailable`）处理。查询得出明确
+/// 拒绝之后的所有逻辑（回滚通道、审计、缓存、返回）都在超时之外执行，不会被取消改写。
 async fn authenticate_with_lookup_budget(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
@@ -227,9 +227,11 @@ async fn authenticate_with_lookup_budget(
         let query_args = serde_json::json!({});
         let query_result = match lookup_budget {
             Some(budget) => {
+                // 有预算的引导候选查询只尝试一次（无重试与退避）：预算超时只表示
+                // 这一次答复没能在预算内到达，4xx / 畸形响应当场按其答复分类。
                 match tokio::time::timeout(
                     budget,
-                    mcp.call_json_typed("get_allowed_ns", &query_args),
+                    mcp.call_json_typed_once("get_allowed_ns", &query_args),
                 )
                 .await
                 {

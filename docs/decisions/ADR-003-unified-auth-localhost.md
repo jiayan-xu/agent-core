@@ -49,7 +49,7 @@ Memoria 不可达时，鉴权链路此前把 `get_allowed_ns` 的传输失败与
 4. `x-agent-key` 与环境变量 `TRAY_AGENT_KEY` 常量时间相等；`TRAY_AGENT_KEY` 未配置或为空时通道整体停用（fail-closed）；
 5. 请求路径属于服务编排受保护路由：`/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
 
-- **判定时间预算（2026-12-16 追加）**：仅对引导候选请求（以上 2–5 条本地条件先全部成立）给 Memoria 鉴权查询 `authenticate_with` 的 `get_allowed_ns` 这一个查询加 5 秒预算（`TRAY_BOOTSTRAP_LOOKUP_BUDGET`；参数 `lookup_budget: Option<Duration>`，`None` 不限时）。Memoria 在预算内答复则以其结论为准（明确拒绝仍 401）；超过预算未答复（如进程挂住、端口在听但不应答）按传输不可达（`Unavailable`）处理并进入本地引导分支。**超时只作用于查询本身**：查询之后的审计、`ns_cache` 写入与返回逻辑都在超时之外执行，不会被取消改写；因此超时路径也会如实写入不可达的 `auth_fail` 审计，随后由引导分支的 WARN 与 `auth_bootstrap` 审计记录本次放行。非候选请求保持原路径、不加超时（`lookup_budget = None`）。
+- **判定时间预算（2026-12-16 追加）**：仅对引导候选请求（以上 2–5 条本地条件先全部成立）给 Memoria 鉴权查询 `authenticate_with` 的 `get_allowed_ns` 这一个查询加 5 秒预算（`TRAY_BOOTSTRAP_LOOKUP_BUDGET`；参数 `lookup_budget: Option<Duration>`，`None` 不限时）。有预算的候选查询只尝试一次（`McpClient::call_json_typed_once`，无重试与退避），4xx / 畸形响应等明确答复当场按其分类处理，不会在 0/1/2 秒重试退避链里耗尽预算被改写成不可达。Memoria 在预算内答复则以其结论为准（明确拒绝仍 401）；超过预算未答复（如进程挂住、端口在听但不应答）按传输不可达（`Unavailable`）处理并进入本地引导分支。**超时只作用于查询本身**：查询之后的审计、`ns_cache` 写入与返回逻辑都在超时之外执行，不会被取消改写；因此超时路径也会如实写入不可达的 `auth_fail` 审计，随后由引导分支的 WARN 与 `auth_bootstrap` 审计记录本次放行。非候选请求保持原路径、不加超时（`lookup_budget = None`，仍走 `call_json_typed` 三次重试）。
 - 回环判定用 `IpAddr::to_canonical().is_loopback()`，兼容 IPv4 映射地址 `::ffff:127.0.0.1`。
 - Memoria 明确拒绝（空授予、JSON-RPC 错误如 -32001、身份不存在或被吊销）仍 401，绝不触发引导。
 - 引导放行不写 `ns_cache`（不形成可缓存的空授予/冒充身份）；每次放行打 WARN（path、agent_id、原因「memoria 不可达」）并记 `auth_bootstrap` 审计。memoria 不可达触发的 `auth_fail` 与 `auth_bootstrap` 审计本地落盘后远程上报在后台进行（失败丢弃），不阻塞响应；两处审计均先 clone `st.agent` 锁内 Option 再在锁外执行，不跨 await 持有全局锁。
