@@ -19,6 +19,38 @@ pub struct McpResult {
     pub text: String,
 }
 
+/// MCP 调用失败分类（2026-12-16）。
+///
+/// 旧 `call_json` 把一切失败压成 `String`，鉴权层无法区分「对端不可达」与
+/// 「对端明确拒绝」。最小类型化只分两类；`Display` 输出与旧错误字符串逐字一致
+/// （`call` / `call_json` 委托到底层 typed 方法后映射回 String，调用方零改动）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpCallError {
+    /// 传输层不可达：连接被拒 / 超时 / 读响应失败 / HTTP 5xx
+    Transport(String),
+    /// 对端明确答复但非成功：JSON-RPC error（含鉴权错误如 -32001）/ HTTP 4xx /
+    /// 响应体缺失或无法解析 / 空结果
+    Rpc(String),
+}
+
+impl McpCallError {
+    pub fn message(&self) -> &str {
+        match self {
+            McpCallError::Transport(s) | McpCallError::Rpc(s) => s,
+        }
+    }
+
+    pub fn is_transport(&self) -> bool {
+        matches!(self, McpCallError::Transport(_))
+    }
+}
+
+impl std::fmt::Display for McpCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 // ── HTTP 传输 ──
 
 // MCP Streamable HTTP (stateless, 2026-07-28 RC) 协议对齐：
@@ -182,13 +214,23 @@ impl HttpMcpClient {
     }
 
     pub async fn call(&self, tool: &str, args: &serde_json::Value) -> Result<String, String> {
+        self.call_typed(tool, args).await.map_err(|e| e.to_string())
+    }
+
+    /// 同 [`call`](Self::call)，但返回类型化失败（Transport / Rpc）。
+    /// 重试节奏、成功判据与错误文案均与旧实现逐字一致。
+    pub async fn call_typed(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<String, McpCallError> {
         self.ensure_initialized().await;
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": tool, "arguments": args }
         });
         let url = format!("{}/mcp", self.base_url);
-        let mut last_err = String::from("no response");
+        let mut last_err = McpCallError::Transport(String::from("no response"));
         for attempt in 0..3 {
             // 联调：为每次 MCP 调用生成 x-trace-id（与 http.request trace_id 独立，携带跨服务 trace 链）。
             let trace_id = format!("{:x}", rand::thread_rng().gen::<u128>());
@@ -206,8 +248,15 @@ impl HttpMcpClient {
             match result {
                 Ok(resp) => {
                     if !resp.status().is_success() {
-                        // HTTP 层错误（5xx / 网关）：视为可重试的传输错误
-                        last_err = format!("HTTP {}", resp.status());
+                        // HTTP 层错误（5xx / 网关）：视为可重试的传输错误；
+                        // 4xx 是对端明确答复（非传输不可达），同样按旧节奏重试。
+                        let status = resp.status();
+                        let msg = format!("HTTP {}", status);
+                        last_err = if status.is_server_error() {
+                            McpCallError::Transport(msg)
+                        } else {
+                            McpCallError::Rpc(msg)
+                        };
                         if attempt < 2 {
                             tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                             continue;
@@ -218,7 +267,7 @@ impl HttpMcpClient {
                     let raw = match resp.text().await {
                         Ok(t) => t,
                         Err(e) => {
-                            last_err = format!("read body: {}", e);
+                            last_err = McpCallError::Transport(format!("read body: {}", e));
                             if attempt < 2 {
                                 tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                                 continue;
@@ -229,7 +278,7 @@ impl HttpMcpClient {
                     let data: serde_json::Value = match parse_mcp_response_body(&raw) {
                         Ok(d) => d,
                         Err(e) => {
-                            last_err = e;
+                            last_err = McpCallError::Rpc(e);
                             if attempt < 2 {
                                 tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                                 continue;
@@ -240,7 +289,7 @@ impl HttpMcpClient {
                     // JSON-RPC 业务错误（鉴权失败 / 参数错误等）：不重试，直接返回
                     // 否则会把一次鉴权失败当成传输错误重试 3 次，放大对端的调用量（如 Memoria CPU 飙升）。
                     if let Some(err) = data.get("error") {
-                        return Err(format!("MCP error: {}", err));
+                        return Err(McpCallError::Rpc(format!("MCP error: {}", err)));
                     }
                     // 成功：抽取文本结果
                     return match data
@@ -251,12 +300,12 @@ impl HttpMcpClient {
                         .and_then(|t| t.as_str())
                     {
                         Some(t) => Ok(t.to_string()),
-                        None => Err("empty MCP response".to_string()),
+                        None => Err(McpCallError::Rpc("empty MCP response".to_string())),
                     };
                 }
                 Err(e) => {
                     // 传输层错误（连接失败 / 超时）：可重试
-                    last_err = format!("MCP transport error: {}", e);
+                    last_err = McpCallError::Transport(format!("MCP transport error: {}", e));
                     if attempt < 2 {
                         tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                         continue;
@@ -298,8 +347,18 @@ impl HttpMcpClient {
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let text = self.call(tool, args).await?;
-        serde_json::from_str(&text).map_err(|e| format!("parse result: {}", e))
+        self.call_json_typed(tool, args)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn call_json_typed(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpCallError> {
+        let text = self.call_typed(tool, args).await?;
+        serde_json::from_str(&text).map_err(|e| McpCallError::Rpc(format!("parse result: {}", e)))
     }
 }
 
@@ -641,8 +700,23 @@ impl StdioMcpClient {
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let text = self.call(tool, args).await?;
-        serde_json::from_str(&text).map_err(|e| format!("parse result: {}", e))
+        self.call_json_typed(tool, args)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stdio 客户端不参与鉴权反查路径；错误统一归为 Rpc（对端为本地子进程，
+    /// 明确报错/失败），旧字符串映射保持不变。
+    pub async fn call_json_typed(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpCallError> {
+        let text = self
+            .call(tool, args)
+            .await
+            .map_err(McpCallError::Rpc)?;
+        serde_json::from_str(&text).map_err(|e| McpCallError::Rpc(format!("parse result: {}", e)))
     }
 }
 
@@ -734,9 +808,19 @@ impl McpClient {
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.call_json_typed(tool, args)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn call_json_typed(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpCallError> {
         match self {
-            McpClient::Http(c) => c.call_json(tool, args).await,
-            McpClient::Stdio(c) => c.call_json(tool, args).await,
+            McpClient::Http(c) => c.call_json_typed(tool, args).await,
+            McpClient::Stdio(c) => c.call_json_typed(tool, args).await,
         }
     }
 
@@ -815,6 +899,16 @@ fn extract_tools(data: &serde_json::Value) -> Vec<(String, String, serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mcp_call_error_display_matches_legacy_message() {
+        let t = McpCallError::Transport("HTTP 503 Service Unavailable".to_string());
+        assert!(t.is_transport());
+        assert_eq!(t.to_string(), "HTTP 503 Service Unavailable");
+        let r = McpCallError::Rpc("MCP error: {\"code\":-32001}".to_string());
+        assert!(!r.is_transport());
+        assert_eq!(r.to_string(), "MCP error: {\"code\":-32001}");
+    }
 
     #[test]
     fn test_http_client_creation() {
