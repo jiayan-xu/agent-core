@@ -1,0 +1,153 @@
+# ADR-018: 白名单写操作快速通道（规则判定，不经 LLM judge）
+
+## Status
+Accepted（2026-12-16 实现；默认关闭，按 `[gateway_approval]` 配置启停）
+
+## Date
+2026-12-16
+
+## Context
+
+ADR-016 把 `manage_whitelist` 放进 `[gateway_approval]` 的 `llm_auto` 自动判定区后，
+单牌增删改（`add` / `update_company` / `update_waste_type` / `remove`）仍要经过一次
+LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
+
+- 历史 6 次 judge 判定，0 次放行；
+- 5 单人工审批等待中位数 45 秒；
+- 名单内的固定调用方（按安装标签识别）执行的是**单条、可逆、可撤销、可审计**的白名单
+  行级写操作，判定属于确定性规则，LLM judge 没有带来额外安全收益，只增加延迟与不确定性。
+
+同时，`manage_whitelist` 的硬人工红线（红线工具、硬人工名单）、参数预检、写门、
+边界检查、审计、审批权威表与撤销路径都必须保持不变；名单外调用方（以及客户端自报的
+部门/角色）不得因本功能改变行为。
+
+## Decision
+
+1. **配置**（`[gateway_approval]` 新增三个键，serde 默认值保证老配置零行为变化）：
+   - `whitelist_fastlane`（bool，默认 `false`）：总开关；关闭时本功能不存在。
+   - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道的调用方身份名单，按安装
+     标签填写；为空等于无人生效。
+   - `fastlane_notify`（bool，默认 `true`）：执行完成后是否往调用方收件箱发结果通知；
+     仅在 `whitelist_fastlane` 开启时有意义。
+2. **纯规则函数**（`src/gateway_approval.rs`）：
+   - `fastlane_caller_allowed(caller, allow)`：仅认完整条目相等或 `_<条目>` 后缀；大小写
+     敏感；空调用方、空条目一律假；`xu_tag` / `xu_admin01` 这类缺少下划线边界的伪后缀为假。
+   - `decide_whitelist_fastlane(tool, args, caller, cfg, in_auto_zone, quota_used, red)`
+     返回 `FastlaneDecision::{NotApplicable, Auto(reason), Human(reason)}`。
+   - 判定顺序（每一步都有明确归属）：
+     1. 总开关关闭 → `NotApplicable`；
+     2. 非白名单工具（共享谓词 `is_whitelist_tool_name`）→ `NotApplicable`；
+     3. `action` 经 `norm_str_value` 归一化（trim + 小写）后不在 `add` /
+        `update_company` / `update_waste_type` / `remove`（query 等）→ `NotApplicable`；
+     4. 调用方不在允许名单（只认服务端鉴权得到的 `auth.agent_id`，不认客户端自报的
+        部门/角色）→ `NotApplicable`；
+     5. 红线（`red`）→ `Human("红线工具不进快速通道")`；
+     6. 不在自动区（`in_auto_zone=false`，硬人工名单照旧由原流程处理）→ `NotApplicable`；
+     7. 配额满（`quota_used >= daily_quota`）→ `Human("每日自动批准配额已满")`；
+     8. 其余 → `Auto("fastlane: allowlisted caller action=<action>")`。
+3. **接线**（`src/handlers/gateway.rs::handle_tool_execute`）：
+   - 仅在 `check.level != Some(BlockLevel::Red)` 且
+     `agent.config.gateway_approval.llm_auto_enabled()` 的既有入口分支内、judge 之前判定；
+     复用 `count_auto_today(&auth.agent_id)` 与 `AutoPolicy::in_auto_zone`。
+   - `Auto(reason)`：构造 `RiskVerdict { auto: true, reason, model:
+     "rule:whitelist-fastlane", elapsed_ms: 0 }`，直接进入既有 `execute_auto_approved`
+     （改前状态采集 → 审批权威表 `AutoApproved` 记录 → 审计 → `confirmed=true` 注入 →
+     `call_tool_routed` → 200 带 undo 路径），不走 LLM judge。
+   - `Human(reason)`：`check_reason_auto = "<原原因> | 快速通道转人工: <reason>"` 并跳过
+     judge，直接落既有 `create_request_for_session("dashboard-admin")` 人工审批单（202）。
+   - `NotApplicable`：进入原有 judge 代码，行为一字不改。
+   - 执行失败（`execute_auto_approved` 返回 500）：不转人工审批单，失败原因原样同步返回
+     调用方修正后重试。
+4. **结果通知**（尽力而为，失败只 `tracing::warn`，不改变 HTTP 响应）：
+   - 快速通道**执行完成后**（成功与失败都算），向调用方（`auth.agent_id`）收件箱发一条
+     `type=notify` 消息；经 `tokio::spawn` 脱离响应，不在持锁时 await 网络，发送超时 10s。
+   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且是网关会话
+     （`session_id` 以 `gateway/` 开头）的审批单，在 `handle_approval_respond` 里
+     批准后执行完（成功/失败）或驳回后，也向原调用方（`requester_id`）发结果通知。
+   - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只含
+     调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要（失败/驳回原因截断
+     200 字符）+ undo 路径或 `approval_id`；**绝不拼入工具返回文本**。标题与正文各自过
+     注入的脱敏函数：生产路径传 `crate::privacy::mask_text`（与发给模型前同一函数），
+     单测传假脱敏器；发送经可注入异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问
+     网络/Memoria/生产路径。
+   - 通知只对规则快速通道与人工回落路径生效；既有 judge 自动批准（其他模型）不触发。
+5. **文档**：本 ADR、`agent.toml.example` 的 `[gateway_approval]` 注释、`CHANGELOG.md`。
+
+## Design
+
+### 判定流程
+
+```text
+handle_tool_execute
+  └─ check.level != Red && llm_auto_enabled()   （既有入口，未放宽）
+       ├─ decide_whitelist_fastlane(...)
+       │    ├─ Auto(reason) ──▶ execute_auto_approved（审计/撤销/undo 路径照旧）
+       │    │                      └─ 成功/失败 ──▶ spawn 调用方结果通知（best-effort）
+       │    ├─ Human(reason) ──▶ 跳过 judge，落人工审批单（202）
+       │    │                      └─ 批准执行完/驳回 ──▶ 网关会话回发结果通知
+       │    └─ NotApplicable ──▶ 原 judge 代码（逐字保持）
+```
+
+### 关键安全不变式
+
+- 不直接控制门岗：快速通道只替换「自动判定」这一步，仍走 `precheck_tool_args`、
+  写门、`check_tool` 边界、`call_tool_routed`、审计与审批权威表；`confirmed=true`
+  注入与改前状态/撤销沿用 `execute_auto_approved`。
+- 红线与硬人工名单优先：Red 不进入该分支；`in_auto_zone` 仍受 `AutoPolicy` 硬人工名单
+  与动作白名单约束；配额按调用方每日计数并照旧落审计。
+- 客户端自报身份不作为依据：名单匹配只作用于服务端鉴权得到的 `auth.agent_id`。
+- 失败不制造不可执行审批单：执行失败原样 500 返回，由调用方修正重试。
+- 外发通知只改外发副本：标题/正文经脱敏后发送，不回写历史/存储/审计副本。
+
+### 通知通道与局限
+
+收件箱投递走既有 `AgentCore::collab_send_raw`（Memoria A2A `agent/{to}`），属**拉取式**
+通道：调用方下次读取收件箱才能看到通知，不做桌面弹窗/实时推送；发送失败只留 warn，
+不影响主响应。`fastlane_notify=false` 可静音通知但保留执行。
+
+## Alternatives Considered
+
+| 方案 | 结论 |
+|---|---|
+| A. 规则快速通道（本 ADR）：名单调用方 + 四个单牌动作 + 红线/配额/自动区兜底 | **采纳**（默认关闭，按配置开启） |
+| B. 维持现状（全量 judge / 人工等待） | 否决：6 次判定 0 放行、人工等待中位数 45 秒，单牌可逆操作成本过高 |
+| C. 把 `manage_whitelist` 直接移出审批区（所有调用方直接执行） | 否决：放开面过大，绕开配额、红线与人工回落，违背最小权限 |
+| D. 信任客户端自报部门/角色或名单参数 | 否决：客户端身份可伪造，只认服务端鉴权 `agent_id` |
+| E. 快速通道失败也转人工审批单 | 否决：注定无法执行的审批单徒增审批噪音，失败原因同步返回更有效 |
+
+## Consequences
+
+- **正面**：名单内调用方的单牌增删改确定性放行，不再等待 LLM judge / 人工审批；行为可
+  预测、可审计、可撤销；名单外调用方与总开关关闭时行为零变化。
+- **代价**：新增 3 个配置键与名单维护成本；通知多一次后台收件箱投递；需要 tests 锁定
+  判定顺序与脱敏（真实脱敏专门用例待 privacy 测试隔离修复合并后运行）。
+- **风险**：
+  1. 规则放宽：仅限四个单牌动作与 `in_auto_zone`，新增动作或工具需另行评审。
+  2. 配置误填：名单大小写敏感、必须按安装标签完整填写；为空时无人生效（fail-closed）。
+  3. 通知内容泄漏：标题/正文依赖 `privacy::mask_text`；若全局 `AGENTCORE_MASK_DISABLE`
+     或关闭标记开启，脱敏会被显式停用（与现有出站脱敏同语义）。
+  4. 收件箱为拉取式，非实时触达；失败仅 warn，可观测需查日志/审计。
+
+## Non-Goals
+
+1. 不修改红线工具、硬人工名单、审批闸门、权限判定模型与审批权威表。
+2. 不把快速通道扩展到其他工具或其他动作（如批量同步、删除记录）。
+3. 不绕过 `precheck_tool_args`、写门、边界检查、配额或审计。
+4. 不做实时推送/弹窗通知，不在通知里携带工具返回全文。
+5. 不改 judge 配置与既有 judge 自动批准路径的行为。
+6. 不改变人工审批流程本身（仅在其终态回发结果通知）。
+
+## Rollback
+
+- 配置回滚：`[gateway_approval].whitelist_fastlane = false`（或删除新增键）立即回到
+  原 judge / 人工流程；`fastlane_notify = false` 单独静音通知。
+- 代码回滚：回退本分支即可；未修改数据库 schema、审批表结构或历史存储格式，
+  `execute_auto_approved` 的 `approvals` 记录与 `auto-writes` 撤销接口保持通用。
+- 回退前置：相关规则函数单测、网关接线源码断言与通知用例全绿。
+
+## References
+
+- ADR-015 审批单一真相源
+- ADR-016 agent-core 作为 Tool Gateway
+- `src/gateway_approval.rs`、`src/handlers/gateway.rs`、`src/handlers/approval.rs`
+- `src/privacy.rs`（`mask_text`）、`src/agent.rs::collab_send_raw`
