@@ -4932,7 +4932,7 @@ impl AgentCore {
         const PLATE_PROVINCES: &str = "京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼";
         const COMPANIES: &[&str] = &[
             "[scrub-short-7]", "[scrub-short-8]", "[scrub-short-3]", "[scrub-short-4]", "[scrub-short-9]", "[scrub-short-5]", "[scrub-short-11]", "[scrub-short-12]",
-            "[scrub-short-2]", "[scrub-short-1]", "[scrub-short-10]", "示例环境工程", "[scrub-short-6]",
+            "[scrub-short-2]", "[scrub-short-1]", "[scrub-short-10]", "[scrub-org-27]", "[scrub-short-6]",
         ];
         const DAY_TOKENS: &[&str] = &["昨天", "昨日", "今天", "今日", "前天", "后天", "大前天", "大后天"];
         // 这些窗口/开放范围没有对应的单工具语义，必须回退 nl_query
