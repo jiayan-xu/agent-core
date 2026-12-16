@@ -13,6 +13,7 @@ test_unmask_arguments_plate_restored 验证 plate 裸占位符还原为真实值
 """
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -164,3 +165,24 @@ def test_unmask_arguments_plate_restored(tmp_path, monkeypatch):
     pairs = _pairs(tmp_path, monkeypatch, MAPPING)
     out = mcp._unmask_arguments({"action": "add", "plate": "车牌137"}, pairs)
     assert out == {"action": "add", "plate": PLATE_137}
+
+# 晋/琼/蒙三个此前缺失的省份简称（车牌均为合成值）
+PROVINCE_CHARS = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙"
+NEW_PROVINCE_PLATES = ["晋A00001", "琼B00002", "蒙C00003"]
+
+
+def test_plate_regex_province_class_exact_31():
+    m = re.match(r"\[([^\]]+)\]", mcp._PLATE_RE.pattern)
+    assert m is not None
+    assert m.group(1) == PROVINCE_CHARS
+
+
+@pytest.mark.parametrize("plate", NEW_PROVINCE_PLATES)
+def test_new_province_plates_masked_and_unmasked(tmp_path, monkeypatch, plate):
+    _pairs(tmp_path, monkeypatch, {})
+    masked = mcp.mask_text("车牌" + plate + "进场")
+    assert plate not in masked
+    assert "「车牌1」" in masked
+    _, pairs = mcp._load_unmask_map()
+    assert mcp.unmask_text(masked, pairs) == "车牌" + plate + "进场"
+    assert mcp.unmask_text("车牌1", pairs) == plate
