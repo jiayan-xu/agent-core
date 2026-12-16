@@ -310,7 +310,23 @@ fn prune_old_svc_logs(dir: &Path, log_key: &str) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(&prefix) || !name.ends_with(".log") {
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_suffix(".log"))
+        else {
+            continue;
+        };
+        // 严格匹配本模块命名：`YYYY-MM-DD.log` 或 `YYYY-MM-DD.<n>.log` 且日期可解析。
+        // 只做裸前缀+`.log`匹配会误删 `svc_mem_old_2026-01-01.log` 之类的旧文件。
+        let valid_name = match rest.split_once('.') {
+            None => chrono::NaiveDate::parse_from_str(rest, "%Y-%m-%d").is_ok(),
+            Some((date, n)) => {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+            }
+        };
+        if !valid_name {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
