@@ -750,18 +750,36 @@ mod tests {
     #[test]
     fn fastlane_caller_allowed_boundaries() {
         let allow = vec!["u_admin01".to_string()];
+        // 不含 * 的条目：只认完整相等，旧的自动下划线后缀匹配取消
         assert!(fastlane_caller_allowed("u_admin01", &allow));
-        assert!(fastlane_caller_allowed("管理员_u_admin01", &allow));
+        assert!(!fastlane_caller_allowed("管理员_u_admin01", &allow));
+        assert!(!fastlane_caller_allowed("xu_u_admin01", &allow));
+        assert!(!fastlane_caller_allowed("xu_admin01", &allow));
         assert!(!fastlane_caller_allowed("", &allow));
         assert!(!fastlane_caller_allowed("   ", &allow));
         assert!(!fastlane_caller_allowed("u_admin01", &[]));
         assert!(!fastlane_caller_allowed("u_admin01", &[String::new()]));
         // 大小写敏感
         assert!(!fastlane_caller_allowed("U_ADMIN01", &allow));
-        // 不完整后缀（缺下划线边界）
-        assert!(!fastlane_caller_allowed("xu_admin01", &allow));
         assert!(!fastlane_caller_allowed("xu_tag", &["u_tag".to_string()]));
         assert!(!fastlane_caller_allowed("调试_u_debug01", &allow));
+        // 以 * 开头：后缀通配（* 之后部分作为后缀；通配的固有代价）
+        let wild = vec!["*_u_admin01".to_string()];
+        assert!(fastlane_caller_allowed("管理员_u_admin01", &wild));
+        assert!(fastlane_caller_allowed("xu_u_admin01", &wild));
+        assert!(!fastlane_caller_allowed("u_admin01", &wild));
+        assert!(!fastlane_caller_allowed("调试_u_debug01", &wild));
+        assert!(!fastlane_caller_allowed("U_ADMIN01", &wild));
+        // 空条目 / 只有 * 的条目永不命中
+        assert!(!fastlane_caller_allowed("u_admin01", &["*".to_string()]));
+        assert!(!fastlane_caller_allowed("", &["*".to_string()]));
+        assert!(!fastlane_caller_allowed("x", &[String::from("*")]));
+        assert!(!fastlane_caller_allowed("u_admin01", &[String::new(), "*".to_string()]));
+        assert!(fastlane_caller_allowed("u_admin01", &[String::new(), "u_admin01".to_string()]));
+        // 非前缀 * 的条目按非法 fail-closed；条目首尾空白 trim
+        assert!(!fastlane_caller_allowed("u_*_admin01", &["u_*_admin01".to_string()]));
+        assert!(fastlane_caller_allowed("u_admin01", &[" u_admin01 ".to_string()]));
+        assert!(!fastlane_caller_allowed("u_admin01", &["*_u_admin01".to_string()]));
     }
 
     #[test]
@@ -800,8 +818,15 @@ mod tests {
         assert!(!fastlane_caller_allowed("u_debug01", &cfg.fastlane_callers));
         assert!(!fastlane_caller_allowed("xu_tag", &["u_tag".to_string()]));
         assert!(!fastlane_caller_allowed("xu_admin01", &cfg.fastlane_callers));
+        assert!(!fastlane_caller_allowed("xu_u_admin01", &cfg.fastlane_callers));
         assert!(!fastlane_caller_allowed("", &cfg.fastlane_callers));
-        for guest in ["", "调试_u_debug01", "u_debug01", "xu_admin01"] {
+        for guest in [
+            "",
+            "调试_u_debug01",
+            "u_debug01",
+            "xu_admin01",
+            "xu_u_admin01",
+        ] {
             assert_eq!(
                 decide_whitelist_fastlane(
                     "manage_whitelist",
@@ -816,7 +841,8 @@ mod tests {
                 "guest={guest:?} 应走原流程"
             );
         }
-        // 4) 管理员：名单内安装标签与 <显示名>_<标签> 变体，四个写动作 Auto；query 不走
+        // 4a) 管理员（完整 id 精确命中）：每个完整条目各自命中，四个写动作 Auto；query 不走
+        let exact_cfg = fastlane_cfg(&["u_admin01", "管理员_u_admin01"]);
         for caller in ["u_admin01", "管理员_u_admin01"] {
             for action in ["add", "update_company", "update_waste_type", "remove"] {
                 assert_eq!(
@@ -824,7 +850,7 @@ mod tests {
                         "manage_whitelist",
                         &fastlane_args(action),
                         caller,
-                        &cfg,
+                        &exact_cfg,
                         true,
                         0,
                         false,
@@ -832,7 +858,7 @@ mod tests {
                     FastlaneDecision::Auto(format!(
                         "fastlane: allowlisted caller action={action}"
                     )),
-                    "caller={caller} action={action}"
+                    "exact caller={caller} action={action}"
                 );
             }
             assert_eq!(
@@ -840,7 +866,40 @@ mod tests {
                     "manage_whitelist",
                     &fastlane_args("query"),
                     caller,
-                    &cfg,
+                    &exact_cfg,
+                    true,
+                    0,
+                    false,
+                ),
+                FastlaneDecision::NotApplicable
+            );
+        }
+        // 4b) 管理员（通配条目命中）：*_u_admin01 命中显示名变体与 xu_u_admin01（通配固有代价）
+        let wild_cfg = fastlane_cfg(&["*_u_admin01"]);
+        for caller in ["管理员_u_admin01", "xu_u_admin01"] {
+            for action in ["add", "update_company", "update_waste_type", "remove"] {
+                assert_eq!(
+                    decide_whitelist_fastlane(
+                        "manage_whitelist",
+                        &fastlane_args(action),
+                        caller,
+                        &wild_cfg,
+                        true,
+                        0,
+                        false,
+                    ),
+                    FastlaneDecision::Auto(format!(
+                        "fastlane: allowlisted caller action={action}"
+                    )),
+                    "wildcard caller={caller} action={action}"
+                );
+            }
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    "manage_whitelist",
+                    &fastlane_args("query"),
+                    caller,
+                    &wild_cfg,
                     true,
                     0,
                     false,

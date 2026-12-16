@@ -172,6 +172,22 @@ pub(crate) async fn handle_approval_history(
     }
 }
 
+/// 判定审批单是否属于网关执行链路（批准恢复执行与驳回结果通知共用同一判据）。
+/// 网关创建审批单时必带 execution_id；调用方可在请求体自定义 session_id，不靠前缀判断。
+pub(crate) fn is_gateway_approval(p: &agent_core::approval::PendingApproval) -> bool {
+    p.session_id.starts_with("gateway/")
+}
+
+/// 驳回后是否向原调用方回发结果通知：与批准分支同判据（网关审批）+ 总开关 + 白名单工具。
+pub(crate) fn should_notify_rejected_approval(
+    p: &agent_core::approval::PendingApproval,
+    cfg: &agent_core::gateway_approval::GatewayApprovalConfig,
+) -> bool {
+    is_gateway_approval(p)
+        && cfg.whitelist_fastlane
+        && agent_core::gateway_approval::is_whitelist_tool_name(&p.tool_name)
+}
+
 /// 审批人（admin）对某项审批做出决定（批准/拒绝）；校验 operation_hash 防偷换
 pub(crate) async fn handle_approval_respond(
     State(st): State<Arc<AppState>>,
@@ -299,7 +315,7 @@ pub(crate) async fn handle_approval_respond(
         //   必须在此处 spawn 恢复执行，否则批准后永远停在 AwaitingApproval）
         if approved {
             if let Some(p) = &pending {
-                if p.session_id.starts_with("gateway/") {
+                if is_gateway_approval(p) {
                     let exec_args = p.arguments.clone();
                     let allowed_ns = p.allowed_ns.clone().unwrap_or_default();
                     let tool_name_gw = p.tool_name.clone();
@@ -368,10 +384,7 @@ pub(crate) async fn handle_approval_respond(
                 }
             }
         } else if let Some(p) = &pending {
-            if p.session_id.starts_with("gateway/")
-                && agent.config.gateway_approval.whitelist_fastlane
-                && agent_core::gateway_approval::is_whitelist_tool_name(&p.tool_name)
-            {
+            if should_notify_rejected_approval(p, &agent.config.gateway_approval) {
                 crate::handlers::gateway::spawn_whitelist_result_notice(
                     Arc::clone(&agent),
                     agent.config.gateway_approval.clone(),
