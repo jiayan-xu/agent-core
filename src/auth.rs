@@ -1863,7 +1863,7 @@ mod tray_bootstrap_tests {
         }
     }
 
-    /// 无预算（lookup_budget = None，经原签名 authenticate_with 薄委托）时慢 memoria：
+    /// 直接钉 `authenticate_with_lookup_budget(..., None)`：无预算（不限时）时慢 memoria
     /// 必须等到 memoria 的结论再 401，不得提前按不可达返回。
     #[tokio::test]
     async fn authenticate_with_without_budget_waits_for_slow_memoria_conclusion() {
@@ -1881,6 +1881,76 @@ mod tray_bootstrap_tests {
         assert!(
             elapsed >= Duration::from_secs(2),
             "lookup_budget=None 必须等 memoria 的结论返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 经原签名薄委托 `authenticate_with` 的慢 memoria 下界用例：薄委托必须绑定
+    /// `lookup_budget = None`（不加预算），仍等 memoria 的结论再 401。
+    #[tokio::test]
+    async fn authenticate_with_thin_delegate_waits_for_slow_memoria_conclusion() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(1));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let t0 = std::time::Instant::now();
+        let res = authenticate_with(&headers, &env.st, true).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "薄委托无预算慢 memoria 也应按其结论拒绝");
+        let resp = res.err().expect("checked is_err");
+        assert_eq!(resp.response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "authenticate_with 必须等 memoria 的结论返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// initialize 快、`tools/call` 慢（延迟 2s、预算 200ms）：超时发生在查询阶段
+    /// 同样归为 `Unavailable` 并进入引导放行；证明锚点在第二阶段而不是 initialize。
+    #[tokio::test]
+    async fn bootstrap_budget_times_out_in_tools_call_phase_as_unavailable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_tools_call_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let (agent_id, allowed_ns, from_usertag) = res
+            .unwrap_or_else(|_| panic!("tools/call 阶段超时同样应归为不可达并进入引导放行"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予命名空间");
+        assert!(!from_usertag);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "放行必须等满预算才按不可达走引导，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "应在 tools/call 阶段超时而不是等完 2s 延迟，实际耗时 {elapsed:?}"
+        );
+        let methods = fake.shared.methods.lock().unwrap().clone();
+        assert!(
+            methods.iter().any(|m| m == "initialize"),
+            "initialize 应已快速完成: {methods:?}"
+        );
+        assert!(
+            methods.iter().any(|m| m == "get_allowed_ns"),
+            "慢点应在 tools/call（get_allowed_ns）阶段: {methods:?}"
+        );
+        assert!(
+            !env.st.ns_cache.lock().await.contains_key("tray-local"),
+            "引导放行不得写入 ns_cache"
         );
     }
 
