@@ -38,6 +38,14 @@ fn err_json(status: StatusCode, code: &str, message: &str) -> axum::response::Re
         .into_response()
 }
 
+fn precheck_error_message(problems: &[crate::arg_precheck::ArgProblem]) -> String {
+    problems
+        .iter()
+        .map(|p| p.message.as_str())
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 pub(crate) async fn handle_tool_execute(
     State(st): State<Arc<AppState>>,
     axum::Extension(auth): axum::Extension<AuthContext>,
@@ -64,11 +72,7 @@ pub(crate) async fn handle_tool_execute(
         return err_json(StatusCode::BAD_REQUEST, "invalid-params", "tool 不能为空");
     }
     if let Err(problems) = crate::arg_precheck::precheck_tool_args(&body.tool, &body.arguments) {
-        let message = problems
-            .iter()
-            .map(|p| p.message.as_str())
-            .collect::<Vec<_>>()
-            .join("；");
+        let message = precheck_error_message(&problems);
         return err_json(StatusCode::BAD_REQUEST, "invalid-params", &message);
     }
     let persona = body.persona_id.clone().unwrap_or_else(|| "default".into());
@@ -749,6 +753,29 @@ mod tests {
         assert!(
             window.contains(concat!("\"invalid-", "params\"")),
             "precheck failure must return invalid-params"
+        );
+    }
+
+    #[test]
+    fn precheck_error_message_prefixes_field_paths() {
+        let problems = vec![
+            crate::arg_precheck::ArgProblem {
+                field: "plate".to_string(),
+                message: "车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345".to_string(),
+            },
+            crate::arg_precheck::ArgProblem {
+                field: "$".to_string(),
+                message: "顶层缺参".to_string(),
+            },
+            crate::arg_precheck::ArgProblem {
+                field: "plates[2]".to_string(),
+                message: "参数含未还原的脱敏占位符（车牌1）".to_string(),
+            },
+        ];
+        let msg = super::precheck_error_message(&problems);
+        assert_eq!(
+            msg,
+            "[plate] 车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345；顶层缺参；[plates[2]] 参数含未还原的脱敏占位符（车牌1）"
         );
     }
 }
