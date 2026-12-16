@@ -446,6 +446,9 @@ fn token_kind(inner: &str) -> Option<&'static str> {
 /// 车牌类裸写法 `车牌N` 还原：前后紧邻字符都不是 ASCII 数字时才替换，
 /// 避免 `车牌13` 误吃 `车牌137` 的一段或吃掉更长数字的一部分。
 fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
+    if !s.contains(bare) {
+        return None;
+    }
     let chars: Vec<char> = s.chars().collect();
     let needle: Vec<char> = bare.chars().collect();
     if needle.is_empty() || needle.len() > chars.len() {
@@ -476,10 +479,13 @@ fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
 fn unmask_with_map(
     map: &BTreeMap<String, String>,
     text: &str,
-    _bare: bool,
+    bare: bool,
 ) -> Option<String> {
     let mut s = text.to_string();
     let mut changed = false;
+    // 两种左括号都不在文本中时，整轮跳过括号 format! 与 contains（常见无括号正文）。
+    let has_curly = s.contains('「');
+    let has_square = s.contains('[');
     // 长值优先替换（防「车牌1」是「车牌10」的前缀）
     let mut pairs: Vec<(&String, &String)> = map.iter().map(|(k, v)| (k, v)).collect();
     pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
@@ -492,30 +498,36 @@ fn unmask_with_map(
             continue;
         };
         // ① 括号写法互认：「X」与 [X] 任意位置均可还原。
-        let curly = format!("「{}」", inner);
-        let square = format!("[{}]", inner);
-        if s.contains(&curly) {
-            s = s.replace(&curly, real);
-            changed = true;
-        }
-        if s.contains(&square) {
-            s = s.replace(&square, real);
-            changed = true;
-        }
-        // ② 裸写法容错。
-        let Some(kind) = token_kind(inner) else {
-            continue;
-        };
-        if kind == "车牌" {
-            if let Some(updated) = replace_bare_plate(&s, inner, real) {
-                s = updated;
+        if has_curly {
+            let curly = format!("「{}」", inner);
+            if s.contains(&curly) {
+                s = s.replace(&curly, real);
                 changed = true;
             }
-        } else if s.trim() == inner {
-            // 公司/手机/证件裸写法只在整串 trim 后恰好等于它时还原，
-            // 避免 `公司1楼`、`手机1个` 这类正文被误改。
-            s = s.replacen(inner, real, 1);
-            changed = true;
+        }
+        if has_square {
+            let square = format!("[{}]", inner);
+            if s.contains(&square) {
+                s = s.replace(&square, real);
+                changed = true;
+            }
+        }
+        // ② 裸写法容错（流式 push 传 bare=false 时完全跳过，避免切段误还原）。
+        if bare {
+            let Some(kind) = token_kind(inner) else {
+                continue;
+            };
+            if kind == "车牌" {
+                if let Some(updated) = replace_bare_plate(&s, inner, real) {
+                    s = updated;
+                    changed = true;
+                }
+            } else if s.trim() == inner {
+                // 公司/手机/证件裸写法只在整串 trim 后恰好等于它时还原，
+                // 避免 `公司1楼`、`手机1个` 这类正文被误改。
+                s = s.replacen(inner, real, 1);
+                changed = true;
+            }
         }
     }
     if changed { Some(s) } else { None }
