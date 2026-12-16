@@ -682,4 +682,164 @@ mod tests {
             "白名单工具应带白名单页提示: {m}"
         );
     }
+
+    #[test]
+    fn rejects_placeholders_reassembled_by_normalization() {
+        // 相邻两个字符串元素拼回「公司12」。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":["「公司","12」"],
+                "waste_type":"示例废料SW00"
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "company_name")
+            .unwrap_or_else(|| panic!("应按字段 company_name 报占位符: {p:?}"));
+        assert!(
+            hit.message.contains("公司12") && hit.message.contains("白名单管理页手工录入"),
+            "应报归一化后占位符且用白名单提示语: {}",
+            hit.message
+        );
+
+        // 拆成三段拼回「手机7」。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":"示例环境科技有限公司",
+                "waste_type":["「","手机","7」"]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "waste_type")
+            .unwrap_or_else(|| panic!("应按字段 waste_type 报占位符: {p:?}"));
+        assert!(
+            hit.message.contains("手机7") && hit.message.contains("白名单管理页手工录入"),
+            "got: {}",
+            hit.message
+        );
+
+        // 归一化后恰好是整串裸占位符（字符串 + 数字元素）。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":["车牌", 137],
+                "waste_type":"示例废料SW00"
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "company_name")
+            .unwrap_or_else(|| panic!("应按字段 company_name 报占位符: {p:?}"));
+        assert!(hit.message.contains("车牌137"), "got: {}", hit.message);
+
+        // add 分支实际采用的 waste 别名。
+        let p = problems(
+            "manage_whitelist",
+            &json!({
+                "action":"add",
+                "plate":"苏B12345",
+                "company_name":"示例环境科技有限公司",
+                "waste":["「车","牌","137」"]
+            }),
+        );
+        let hit = p
+            .iter()
+            .find(|x| x.field == "waste")
+            .unwrap_or_else(|| panic!("应按字段 waste 报占位符: {p:?}"));
+        assert!(hit.message.contains("车牌137"), "got: {}", hit.message);
+    }
+
+    #[test]
+    fn normalizes_action_array_like_downstream() {
+        let cases = [
+            (
+                json!(["add"]),
+                json!({"company_name":"示例环境科技有限公司","waste_type":"示例废料SW00"}),
+            ),
+            (
+                json!([" add "]),
+                json!({"company_name":"示例环境科技有限公司","waste_type":"示例废料SW00"}),
+            ),
+            (
+                json!(["a","dd"]),
+                json!({"company_name":"示例环境科技有限公司","waste_type":"示例废料SW00"}),
+            ),
+            (json!(["query"]), json!({})),
+            (
+                json!(["update_company"]),
+                json!({"company_name":"示例环境科技有限公司"}),
+            ),
+            (
+                json!(["update_waste_type"]),
+                json!({"waste_type":"示例废料SW00"}),
+            ),
+            (json!(["remove"]), json!({})),
+        ];
+        for (action, extra) in cases {
+            let mut args = json!({"action": action, "plate":"苏B12345"});
+            if let (Some(dst), Some(src)) = (args.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            assert_eq!(
+                precheck_tool_args("manage_whitelist", &args),
+                Ok(()),
+                "array action={:?} 应通过",
+                action
+            );
+        }
+
+        // 空值提示语保持不变。
+        let p = problems("manage_whitelist", &json!({"plate":"苏B12345"}));
+        assert!(
+            p.iter()
+                .any(|x| x.field == "action" && x.message == "缺少必填字段 action"),
+            "{p:?}"
+        );
+        let p = problems("manage_whitelist", &json!({"action":"  ","plate":"苏B12345"}));
+        assert!(
+            p.iter()
+                .any(|x| x.field == "action" && x.message == "action 不能为空"),
+            "{p:?}"
+        );
+        let p = problems("manage_whitelist", &json!({"action":[],"plate":"苏B12345"}));
+        assert!(
+            p.iter()
+                .any(|x| x.field == "action" && x.message == "action 必须为字符串"),
+            "{p:?}"
+        );
+        let p = problems("manage_whitelist", &json!({"action":["zzz"],"plate":"苏B12345"}));
+        assert!(joined(&p).contains("action 非法：zzz"), "got: {}", joined(&p));
+    }
+
+    #[test]
+    fn plate_error_echo_is_truncated_to_40_chars() {
+        let long_invalid = "A".repeat(60);
+        let p = problems(
+            "manage_whitelist",
+            &json!({"action":"query","plate": long_invalid}),
+        );
+        let m = joined(&p);
+        let shown = m
+            .split("车牌格式不正确：")
+            .nth(1)
+            .and_then(|s| s.split('。').next())
+            .expect("车牌格式错误消息");
+        assert_eq!(
+            shown.chars().count(),
+            40,
+            "回显应截到 40 字符: {shown}"
+        );
+        assert_eq!(shown, "A".repeat(40));
+    }
 }
