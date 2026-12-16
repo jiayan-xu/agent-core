@@ -23,8 +23,10 @@
     拒绝仍 401），超预算未答复按不可达处理并走引导分支；有预算的候选查询只尝试
     一次（`McpClient::call_json_typed_once`，无重试与退避，慢 4xx / 畸形响应不会
     耗尽预算被改写成不可达）；查询之后的审计、缓存
-    与返回逻辑都在超时外执行，不会被取消改写；非候选请求不加超时（仍走
-    `call_json_typed` 三次重试）。回环判定改用 `to_canonical()` 兼容
+    与返回逻辑都在超时外执行，不会被取消改写；候选路径（有预算）上的审计写入
+    含 `Denied` 的 `auth_fail` 一律走 `auth_fail_detached` 不等待远程
+    `memory_observe`，非候选请求不加超时（仍走
+    `call_json_typed` 三次重试）且 `Denied` 审计保持同步等待远程上报。回环判定改用 `to_canonical()` 兼容
     IPv4 映射地址 `::ffff:127.0.0.1`。
   - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器；`AuditLogger` 拆出本地落盘与远程上报，新增 `record_event_detached` 把远程上报放入后台任务（失败丢弃），`auth_bootstrap` 与不可达分支的 `auth_fail_detached` 使用该路径不阻塞调用方；后台任务在飞数上限 8（`AtomicUsize` + RAII 归还，panic 也归还），超限只保留本地落盘、远程上报丢弃并打 60 秒节流 WARN。`src/auth.rs` 的无身份 / 鉴权失败 / 引导放行三处审计均先 clone `st.agent` 锁内 Option 再在锁外执行，不跨 await 持有全局锁。
   - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。
