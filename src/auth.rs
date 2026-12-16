@@ -1921,4 +1921,56 @@ mod tray_bootstrap_tests {
             Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
         }
     }
+
+    /// 慢 4xx（延迟 150ms、预算 600ms）：候选请求必须仍拿到 memoria 的明确拒绝
+    /// （401），不得因重试与退避耗尽预算被改写成 Unavailable 而放行引导。
+    #[tokio::test]
+    async fn bootstrap_slow_http_401_within_budget_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(401);
+        fake.set_delay(Duration::from_millis(150));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(600),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("慢 4xx 是 memoria 明确拒绝，预算内必须 401，不得放行引导"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 慢畸形响应体（延迟 150ms、预算 600ms）：畸形响应归 Rpc（明确拒绝），
+    /// 候选请求必须 401，不得因重试退避超预算被改写成不可达放行引导。
+    #[tokio::test]
+    async fn bootstrap_slow_malformed_body_within_budget_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_malformed_body();
+        fake.set_delay(Duration::from_millis(150));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(600),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("畸形响应是 memoria 明确答复（Rpc），预算内必须 401"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
 }

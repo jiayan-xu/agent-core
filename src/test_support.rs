@@ -257,6 +257,8 @@ pub(crate) struct FakeShared {
     pub(crate) block_cv: std::sync::Condvar,
     /// HTTP 状态码覆盖（None=正常 200）；模拟 memoria 网关 5xx / 明确 4xx。
     pub(crate) http_status_override: Mutex<Option<u16>>,
+    /// 返回 HTTP 200 但响应体是畸形 JSON（模拟对端明确答复但无法解析）。
+    pub(crate) malformed_body: Mutex<bool>,
     /// 响应前的延迟（零=立即回复）；模拟 memoria 挂住不应答。
     pub(crate) response_delay: Mutex<Duration>,
 }
@@ -409,6 +411,11 @@ impl FakeMemoria {
         *self.shared.response_delay.lock().unwrap() = delay;
     }
 
+    /// 让所有 MCP HTTP 200 响应体变成畸形 JSON（模拟明确答复但不可解析）。
+    pub(crate) fn set_malformed_body(&self) {
+        *self.shared.malformed_body.lock().unwrap() = true;
+    }
+
     /// P2-7：把 `tool` 设为**一次性**阻塞点——该工具第一次被调用时先停住，
     /// 直到 `release_block` 被调用；后续调用直接通过。用于让第一个轮换请求
     /// 确定性地停在 agent_revoke 上，第二个请求（无论是否被锁挡住）都不会
@@ -486,6 +493,7 @@ impl FakeMemoria {
             block_cv_mutex: Mutex::new(()),
             block_cv: std::sync::Condvar::new(),
             http_status_override: Mutex::new(None),
+            malformed_body: Mutex::new(false),
             response_delay: Mutex::new(Duration::ZERO),
         });
         let srv = shared.clone();
@@ -580,6 +588,17 @@ pub(crate) fn handle_conn(
         };
         let head = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(payload.as_bytes())?;
+        return stream.flush();
+    }
+
+    if *shared.malformed_body.lock().unwrap() {
+        let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
         );
         stream.write_all(head.as_bytes())?;
