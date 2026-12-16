@@ -6,6 +6,7 @@
 - **改动**：`[gateway_approval]` 新增 `whitelist_fastlane`（默认 false）/ `fastlane_callers`（默认空）/ `fastlane_notify`（默认 true）；`src/gateway_approval.rs` 新增纯规则 `fastlane_caller_allowed` 与 `decide_whitelist_fastlane`；`src/handlers/gateway.rs` 在 judge 之前按确定性规则放行名单内调用方的单牌四动作（`add` / `update_company` / `update_waste_type` / `remove`），红线/配额满/人工回落转人工，执行失败原样返回不转审批单；执行成功/失败后经 `tokio::spawn` 通知调用方收件箱；`src/handlers/approval.rs` 对网关会话的 `manage_whitelist` 审批（批准执行完/驳回）回发结果通知；通知正文只含请求原始参数与结果摘要，标题/正文过 `privacy::mask_text` 脱敏。
 - **效果**：名单内调用方的白名单单车增删改不再经 LLM judge 或人工等待，直接执行并保留审计与撤销；名单外调用方与总开关关闭时行为零变化。
 - **动机**：历史 6 次 judge 判定 0 次放行、5 单人工等待中位数 45 秒；名单内固定调用方的确定性可逆单牌操作无需 LLM 判定。
+- **追加修正**：名单匹配收紧为「不含 `*` 精确相等 / 以 `*` 开头后缀通配（空与只有 `*` 忽略）」；通知信封 `type` 改为 `message`（保留 `kind=whitelist-write-result`）；驳回与批准分支共用 `execution_id` 存在的网关审批判据；`execute_auto_approved` 改用显式 `bool` 控制快速通道通知；真实脱敏专门用例启用并通过。
 
 ## 2026-08-30
 
