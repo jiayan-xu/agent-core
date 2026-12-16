@@ -1336,6 +1336,21 @@ mod tests {
         }
     }
 
+    /// 拉起后立即正常退出的真实哑进程（用于验证宽限期不能保护已退出的子进程）。
+    fn immediate_exit_cmd() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), "exit".to_string(), "0".to_string()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            ("sh".to_string(), vec!["-c".to_string(), "exit 0".to_string()])
+        }
+    }
+
     /// 通过 TOML 构造 ServiceConfig（不依赖 `startup_grace_sec` 字段，字段未实现前也能编译并跑成红灯）。
     fn cfg_sleeper_toml(key: &str, port: u16, grace: u64) -> ServiceConfig {
         let (exe, args) = sleeper_cmd();
@@ -1842,6 +1857,54 @@ mod tests {
         guard.0 = None;
     }
 
+    /// 拉起后立即退出的子进程不算「慢启动」：宽限期很长也必须重新拉起，
+    /// 不得返回「启动宽限期内…暂不重启」。
+    #[tokio::test]
+    async fn startup_grace_does_not_hold_already_exited_child() {
+        let _ = test_svc_log_dir();
+        let (exe, args) = immediate_exit_cmd();
+        let port = closed_port();
+        let mut c = cfg("graceexited", port);
+        c.exe = exe;
+        c.args = args;
+        c.probe_timeout_sec = 1;
+        c.slow_confirm_sec = 1;
+        c.startup_grace_sec = 300;
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(300));
+        let first = m.start("graceexited").await.expect("首次启动应成功");
+        assert!(first.contains("已启动"), "unexpected first start: {first}");
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+        let old_pid = m.status().await[0].pid.expect("首次启动应登记 pid");
+
+        // 等哑进程退出（它立即 exit 0）
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // started_at 设为现在：仍在 300s 宽限期内
+        {
+            let mut rt = m.rt.lock().await;
+            let slot = rt.get_mut("graceexited").expect("slot");
+            slot.started_at = Some(Instant::now());
+        }
+
+        let binder2 = bind_port_after(port, Duration::from_millis(500));
+        let second = tokio::time::timeout(Duration::from_secs(10), m.start("graceexited"))
+            .await
+            .expect("已退出的子进程应直接重新拉起，不得卡在宽限期判断")
+            .expect("已退出子进程应重新拉起成功");
+        assert!(
+            second.contains("已启动") && !second.contains("宽限期"),
+            "已退出子进程不算慢启动，应重新拉起而非命中宽限期，实际: {second}"
+        );
+        let listener2 = binder2.await.expect("binder2 task");
+        drop(listener2);
+        let new_pid = m.status().await[0].pid.expect("重新拉起后应登记新 pid");
+        assert!(new_pid != 0, "新 pid 应有效");
+        let _ = old_pid;
+        let _ = m.stop("graceexited").await;
+    }
+
     /// 同 spawn_fake_http，但可指定状态码并带 Connection: close（避免连接复用干扰）。
     async fn spawn_fake_http_status(
         status: u16,
@@ -2105,6 +2168,40 @@ mod tests {
         assert!(same_name_dir.is_dir(), "同名目录必须仍是目录");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 日志清理必须严格匹配 `YYYY-MM-DD[.n].log`：key=mem 时
+    /// `svc_mem_old_2026-01-01.log` 不是本服务命名的日志，过期也不得删。
+    #[test]
+    fn prune_old_svc_logs_requires_exact_date_suffix() {
+        let dir = unique_tmp_dir("prunestrict");
+        let keep_unrelated = dir.join("svc_mem_old_2026-01-01.log");
+        let keep_bad_date = dir.join("svc_mem_2026-13-01.log");
+        let keep_bare_suffix = dir.join("svc_mem_2026-01-01.foo.log");
+        let del_base = dir.join("svc_mem_2026-01-01.log");
+        let del_rot = dir.join("svc_mem_2026-01-01.3.log");
+        for p in [
+            &keep_unrelated,
+            &keep_bad_date,
+            &keep_bare_suffix,
+            &del_base,
+            &del_rot,
+        ] {
+            std::fs::write(p, b"x").expect("write entry");
+            set_old_mtime(p);
+        }
+        prune_old_svc_logs(&dir, "mem");
+        assert!(
+            keep_unrelated.exists(),
+            "非日期后缀的过期日志不得被删：{}",
+            keep_unrelated.display()
+        );
+        assert!(keep_bad_date.exists(), "非法日期的过期日志不得被删");
+        assert!(keep_bare_suffix.exists(), "非数字分卷后缀不得被删");
+        assert!(!del_base.exists(), "YYYY-MM-DD.log 过期应被删");
+        assert!(!del_rot.exists(), "YYYY-MM-DD.<n>.log 过期应被删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     /// 第一个候选目录不可用（无法创建 / 目标日志路径打不开）时改用第二个可写目录，
     /// 子进程输出落到第二个目录的日志文件。
