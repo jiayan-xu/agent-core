@@ -884,7 +884,11 @@ impl ComplianceBoundary {
     /// 破坏数据类前缀兜底，确保危险工具无论分类器如何都进入黄线（审批闸）。
     /// 既有 `is_dangerous_tool`（蒸馏门，空分类器版）保持不变，避免回归。
     pub fn is_dangerous_floor(&self, name: &str) -> bool {
-        if HARD_DANGEROUS.contains(&name) {
+        let trimmed = name.trim();
+        if HARD_DANGEROUS
+            .iter()
+            .any(|t| trimmed.eq_ignore_ascii_case(t))
+        {
             return true;
         }
         let l = name.to_lowercase();
