@@ -28,10 +28,22 @@ pub struct GatewayApprovalConfig {
     /// 的第一个 fallback（通常更快），再退主 provider。judge 需要快而稳的分类模型。
     #[serde(default)]
     pub judge: Option<crate::llm::LlmProvider>,
+    /// 白名单写操作快速通道总开关（默认 false：关着时本功能不存在）
+    #[serde(default)]
+    pub whitelist_fastlane: bool,
+    /// 允许走快速通道的调用方身份名单（按安装标签填；相等或 `_<条目>` 后缀；空=无人）
+    #[serde(default)]
+    pub fastlane_callers: Vec<String>,
+    /// 是否往调用方收件箱发结果通知（默认 true；仅 whitelist_fastlane 开启时生效）
+    #[serde(default = "default_fastlane_notify")]
+    pub fastlane_notify: bool,
 }
 
 fn default_mode() -> String {
     "human_all".to_string()
+}
+fn default_fastlane_notify() -> bool {
+    true
 }
 fn default_daily_quota() -> u32 {
     50
@@ -62,6 +74,9 @@ impl Default for GatewayApprovalConfig {
             daily_quota: default_daily_quota(),
             judge_timeout_ms: default_judge_timeout_ms(),
             judge: None,
+            whitelist_fastlane: false,
+            fastlane_callers: Vec::new(),
+            fastlane_notify: true,
         }
     }
 }
@@ -70,6 +85,40 @@ impl GatewayApprovalConfig {
     pub fn llm_auto_enabled(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("llm_auto")
     }
+
+    /// 结果通知是否生效：快速通道总开关与通知子开关同时开启。
+    pub fn fastlane_notify_enabled(&self) -> bool {
+        self.whitelist_fastlane && self.fastlane_notify
+    }
+}
+
+/// 白名单写操作快速通道判定结果（确定性规则，不调用 LLM judge）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastlaneDecision {
+    NotApplicable,
+    Auto(String),
+    Human(String),
+}
+
+/// 调用方身份是否在快速通道名单内：相等或 `_<条目>` 后缀（大小写敏感；空值一律假）。
+pub fn fastlane_caller_allowed(caller: &str, allow: &[String]) -> bool {
+    let _ = (caller, allow);
+    false
+}
+
+/// 白名单写操作快速通道判定（纯规则函数，判定顺序见 ADR-018）。
+#[allow(clippy::too_many_arguments)]
+pub fn decide_whitelist_fastlane(
+    tool: &str,
+    args: &serde_json::Value,
+    caller: &str,
+    cfg: &GatewayApprovalConfig,
+    in_auto_zone: bool,
+    quota_used: u32,
+    red: bool,
+) -> FastlaneDecision {
+    let _ = (tool, args, caller, cfg, in_auto_zone, quota_used, red);
+    FastlaneDecision::NotApplicable
 }
 
 /// 硬人工区：LLM 无权放行。与 boundary 的 is_dangerous_floor 前缀同源 +
@@ -615,6 +664,314 @@ mod tests {
             " manage_whitelist_ ",
         ] {
             assert!(!is_whitelist_tool_name(bad), "{bad:?} 不应为白名单工具");
+        }
+    }
+
+    // ── ADR-018 白名单写操作快速通道 ────────────────────────────────────
+
+    fn fastlane_cfg(callers: &[&str]) -> GatewayApprovalConfig {
+        GatewayApprovalConfig {
+            mode: "llm_auto".to_string(),
+            whitelist_fastlane: true,
+            fastlane_callers: callers.iter().map(|s| s.to_string()).collect(),
+            fastlane_notify: true,
+            ..Default::default()
+        }
+    }
+
+    fn fastlane_args(action: &str) -> serde_json::Value {
+        serde_json::json!({
+            "action": action,
+            "plate": "苏B12345",
+            "company_name": "示例环境科技有限公司",
+            "waste_type": "示例废料SW00",
+        })
+    }
+
+    #[test]
+    fn fastlane_config_defaults_and_old_config_zero_change() {
+        let d = GatewayApprovalConfig::default();
+        assert!(!d.whitelist_fastlane);
+        assert!(d.fastlane_callers.is_empty());
+        assert!(d.fastlane_notify);
+        let old: GatewayApprovalConfig =
+            serde_json::from_str(r#"{"mode":"human_all"}"#).expect("旧配置缺新键应能反序列化");
+        assert!(!old.whitelist_fastlane);
+        assert!(old.fastlane_callers.is_empty());
+        assert!(old.fastlane_notify);
+        assert!(!old.fastlane_notify_enabled());
+        let on = fastlane_cfg(&["u_admin01"]);
+        assert!(on.fastlane_notify_enabled());
+        let mut muted = on.clone();
+        muted.fastlane_notify = false;
+        assert!(!muted.fastlane_notify_enabled());
+    }
+
+    #[test]
+    fn fastlane_caller_allowed_boundaries() {
+        let allow = vec!["u_admin01".to_string()];
+        assert!(fastlane_caller_allowed("u_admin01", &allow));
+        assert!(fastlane_caller_allowed("管理员_u_admin01", &allow));
+        assert!(!fastlane_caller_allowed("", &allow));
+        assert!(!fastlane_caller_allowed("   ", &allow));
+        assert!(!fastlane_caller_allowed("u_admin01", &[]));
+        assert!(!fastlane_caller_allowed("u_admin01", &[String::new()]));
+        // 大小写敏感
+        assert!(!fastlane_caller_allowed("U_ADMIN01", &allow));
+        // 不完整后缀（缺下划线边界）
+        assert!(!fastlane_caller_allowed("xu_admin01", &allow));
+        assert!(!fastlane_caller_allowed("xu_tag", &["u_tag".to_string()]));
+        assert!(!fastlane_caller_allowed("调试_u_debug01", &allow));
+    }
+
+    #[test]
+    fn fastlane_identity_regression_four_classes() {
+        let cfg = fastlane_cfg(&["u_admin01"]);
+        let args = fastlane_args("add");
+
+        // 1) 工程部用户（不在名单）→ 原流程
+        assert_eq!(
+            decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "工程部_u_eng01",
+                &cfg,
+                true,
+                0,
+                false
+            ),
+            FastlaneDecision::NotApplicable
+        );
+        // 2) 运行部用户（不在名单）→ 原流程
+        assert_eq!(
+            decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "运行部_u_ops01",
+                &cfg,
+                true,
+                0,
+                false
+            ),
+            FastlaneDecision::NotApplicable
+        );
+        // 3) 访客与身份不明 → NotApplicable / false
+        assert!(!fastlane_caller_allowed("调试_u_debug01", &cfg.fastlane_callers));
+        assert!(!fastlane_caller_allowed("u_debug01", &cfg.fastlane_callers));
+        assert!(!fastlane_caller_allowed("xu_tag", &["u_tag".to_string()]));
+        assert!(!fastlane_caller_allowed("xu_admin01", &cfg.fastlane_callers));
+        assert!(!fastlane_caller_allowed("", &cfg.fastlane_callers));
+        for guest in ["", "调试_u_debug01", "u_debug01", "xu_admin01"] {
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    "manage_whitelist",
+                    &args,
+                    guest,
+                    &cfg,
+                    true,
+                    0,
+                    false
+                ),
+                FastlaneDecision::NotApplicable,
+                "guest={guest:?} 应走原流程"
+            );
+        }
+        // 4) 管理员：名单内安装标签与 <显示名>_<标签> 变体，四个写动作 Auto；query 不走
+        for caller in ["u_admin01", "管理员_u_admin01"] {
+            for action in ["add", "update_company", "update_waste_type", "remove"] {
+                assert_eq!(
+                    decide_whitelist_fastlane(
+                        "manage_whitelist",
+                        &fastlane_args(action),
+                        caller,
+                        &cfg,
+                        true,
+                        0,
+                        false,
+                    ),
+                    FastlaneDecision::Auto(format!(
+                        "fastlane: allowlisted caller action={action}"
+                    )),
+                    "caller={caller} action={action}"
+                );
+            }
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    "manage_whitelist",
+                    &fastlane_args("query"),
+                    caller,
+                    &cfg,
+                    true,
+                    0,
+                    false,
+                ),
+                FastlaneDecision::NotApplicable
+            );
+        }
+    }
+
+    #[test]
+    fn fastlane_red_quota_zone_and_switch_off() {
+        let cfg = fastlane_cfg(&["u_admin01"]);
+        let args = fastlane_args("add");
+
+        // 红线 → Human（即使其余条件满足）
+        assert_eq!(
+            decide_whitelist_fastlane("manage_whitelist", &args, "u_admin01", &cfg, true, 0, true),
+            FastlaneDecision::Human("红线工具不进快速通道".to_string())
+        );
+        // 不在自动区（硬人工名单等）→ NotApplicable，交原流程
+        assert_eq!(
+            decide_whitelist_fastlane("manage_whitelist", &args, "u_admin01", &cfg, false, 0, false),
+            FastlaneDecision::NotApplicable
+        );
+        // 配额满 → Human
+        let quota = cfg.daily_quota;
+        assert_eq!(
+            decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "u_admin01",
+                &cfg,
+                true,
+                quota,
+                false
+            ),
+            FastlaneDecision::Human("每日自动批准配额已满".to_string())
+        );
+        assert_eq!(
+            decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "u_admin01",
+                &cfg,
+                true,
+                quota - 1,
+                false
+            ),
+            FastlaneDecision::Auto("fastlane: allowlisted caller action=add".to_string())
+        );
+        // 总开关关闭 → 全部 NotApplicable（含红线/配额满/管理员）
+        let mut off = fastlane_cfg(&["u_admin01"]);
+        off.whitelist_fastlane = false;
+        for (a, red, q) in [
+            ("add", false, 0u32),
+            ("remove", false, quota),
+            ("query", false, 0),
+            ("add", true, 0),
+        ] {
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    "manage_whitelist",
+                    &fastlane_args(a),
+                    "u_admin01",
+                    &off,
+                    true,
+                    q,
+                    red,
+                ),
+                FastlaneDecision::NotApplicable
+            );
+        }
+        // 名单为空等于无人
+        let empty = fastlane_cfg(&[]);
+        assert_eq!(
+            decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "u_admin01",
+                &empty,
+                true,
+                0,
+                false
+            ),
+            FastlaneDecision::NotApplicable
+        );
+    }
+
+    #[test]
+    fn fastlane_action_and_tool_normalization_variants() {
+        let cfg = fastlane_cfg(&["u_admin01"]);
+        // 数组/大小写混写/空白 action 均归一化后命中四个写动作
+        for action_arg in [
+            serde_json::json!(["ADD"]),
+            serde_json::json!(" Add "),
+            serde_json::json!("update_company"),
+            serde_json::json!([" remove ", " "]),
+        ] {
+            let action_name = norm_str_value(Some(&action_arg)).trim().to_lowercase();
+            let args = serde_json::json!({
+                "action": action_arg.clone(),
+                "plate": "苏B12345",
+            });
+            let got = decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "u_admin01",
+                &cfg,
+                true,
+                0,
+                false,
+            );
+            assert_eq!(
+                got,
+                FastlaneDecision::Auto(format!(
+                    "fastlane: allowlisted caller action={action_name}"
+                )),
+                "action={action_arg}"
+            );
+        }
+        // query / 缺 action / 非法 action / 数组拼成非白名单动作 → NotApplicable
+        for args in [
+            serde_json::json!({"action": " QUERY "}),
+            serde_json::json!({"plate": "苏B12345"}),
+            serde_json::json!({"action": "delete"}),
+            serde_json::json!({"action": ["add", "remove"]}),
+        ] {
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    "manage_whitelist",
+                    &args,
+                    "u_admin01",
+                    &cfg,
+                    true,
+                    0,
+                    false
+                ),
+                FastlaneDecision::NotApplicable,
+                "args={args}"
+            );
+        }
+        // 工具名大小写与空白变体命中；非白名单工具不命中
+        for tool in ["Manage_Whitelist", " manage_whitelist ", "  MANAGE_WHITELIST  "] {
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    tool,
+                    &fastlane_args("add"),
+                    "u_admin01",
+                    &cfg,
+                    true,
+                    0,
+                    false
+                ),
+                FastlaneDecision::Auto("fastlane: allowlisted caller action=add".to_string()),
+                "tool={tool:?}"
+            );
+        }
+        for tool in ["sync_whitelist_plates", "manage_whitelist_extra", "query_whitelist"] {
+            assert_eq!(
+                decide_whitelist_fastlane(
+                    tool,
+                    &fastlane_args("add"),
+                    "u_admin01",
+                    &cfg,
+                    true,
+                    0,
+                    false
+                ),
+                FastlaneDecision::NotApplicable,
+                "tool={tool:?}"
+            );
         }
     }
 }
