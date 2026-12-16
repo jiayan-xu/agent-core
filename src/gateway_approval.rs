@@ -102,11 +102,27 @@ pub enum FastlaneDecision {
 
 /// 调用方身份是否在快速通道名单内：相等或 `_<条目>` 后缀（大小写敏感；空值一律假）。
 pub fn fastlane_caller_allowed(caller: &str, allow: &[String]) -> bool {
-    let _ = (caller, allow);
-    false
+    if caller.trim().is_empty() {
+        return false;
+    }
+    allow.iter().any(|raw| {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        if caller == entry {
+            return true;
+        }
+        caller
+            .strip_suffix(entry)
+            .map_or(false, |prefix| prefix.ends_with('_'))
+    })
 }
 
-/// 白名单写操作快速通道判定（纯规则函数，判定顺序见 ADR-018）。
+/// 白名单写操作快速通道判定（纯规则函数，判定顺序见 ADR-018）：
+/// 总开关关闭 → 非白名单工具 → 非四个写动作（query 等）→ 调用方不在名单：
+/// 均 NotApplicable（交原流程）；红线 → Human；不在自动区 → NotApplicable；
+/// 配额满 → Human；其余 → Auto。
 #[allow(clippy::too_many_arguments)]
 pub fn decide_whitelist_fastlane(
     tool: &str,
@@ -117,8 +133,32 @@ pub fn decide_whitelist_fastlane(
     quota_used: u32,
     red: bool,
 ) -> FastlaneDecision {
-    let _ = (tool, args, caller, cfg, in_auto_zone, quota_used, red);
-    FastlaneDecision::NotApplicable
+    if !cfg.whitelist_fastlane {
+        return FastlaneDecision::NotApplicable;
+    }
+    if !is_whitelist_tool_name(tool) {
+        return FastlaneDecision::NotApplicable;
+    }
+    let action = norm_str_value(args.get("action")).trim().to_lowercase();
+    if !matches!(
+        action.as_str(),
+        "add" | "update_company" | "update_waste_type" | "remove"
+    ) {
+        return FastlaneDecision::NotApplicable;
+    }
+    if !fastlane_caller_allowed(caller, &cfg.fastlane_callers) {
+        return FastlaneDecision::NotApplicable;
+    }
+    if red {
+        return FastlaneDecision::Human("红线工具不进快速通道".to_string());
+    }
+    if !in_auto_zone {
+        return FastlaneDecision::NotApplicable;
+    }
+    if quota_used >= cfg.daily_quota {
+        return FastlaneDecision::Human("每日自动批准配额已满".to_string());
+    }
+    FastlaneDecision::Auto(format!("fastlane: allowlisted caller action={}", action))
 }
 
 /// 硬人工区：LLM 无权放行。与 boundary 的 is_dangerous_floor 前缀同源 +
