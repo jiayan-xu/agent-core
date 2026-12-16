@@ -657,6 +657,13 @@ async fn execute_auto_approved(
                 .into_response()
         }
         Err(e) => {
+            tracing::error!(
+                target: "agent.gateway.fastlane",
+                approval_id = %approval_id,
+                execution_id = %execution_id,
+                error = %e,
+                "白名单快速通道执行失败"
+            );
             agent_core::gateway::update_status(
                 &execution_id,
                 GatewayStatus::Failed,
@@ -671,7 +678,10 @@ async fn execute_auto_approved(
                     arguments.clone(),
                     NoticeOutcome::Failure {
                         approval_id: approval_id.clone(),
-                        reason: e.clone(),
+                        undo_path: Some(format!(
+                            "/api/tool/auto-writes/{}/undo",
+                            approval_id
+                        )),
                     },
                 );
             }
@@ -692,18 +702,30 @@ async fn execute_auto_approved(
 
 // ── 白名单快速通道 / 人工回落结果通知（ADR-018）────────────────────────────
 
-/// 通知后台任务在途上限（RED STUB：计数器与 limit 待实现）。
+/// 通知后台任务在途上限（计数器 + limit；RAII Permit 在任务结束/Drop 时归还）。
 pub(crate) struct NoticeLimiter {
     limit: usize,
+    in_flight: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct NoticePermit<'a> {
-    _limiter: &'a NoticeLimiter,
+    limiter: &'a NoticeLimiter,
+}
+
+impl Drop for NoticePermit<'_> {
+    fn drop(&mut self) {
+        self.limiter
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl NoticeLimiter {
-    pub(crate) fn new(limit: usize) -> Self {
-        Self { limit }
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     pub(crate) fn limit(&self) -> usize {
@@ -711,9 +733,30 @@ impl NoticeLimiter {
     }
 
     pub(crate) fn try_acquire(&self) -> Option<NoticePermit<'_>> {
-        Some(NoticePermit { _limiter: self })
+        let mut cur = self
+            .in_flight
+            .load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(NoticePermit { limiter: self }),
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
+
+/// 生产在途通知上限（并发通知堆积封顶；满时 try_acquire 失败 warn 丢弃）。
+const FASTLANE_NOTICE_MAX_IN_FLIGHT: usize = 16;
+static FASTLANE_NOTICE_LIMITER: NoticeLimiter =
+    NoticeLimiter::new(FASTLANE_NOTICE_MAX_IN_FLIGHT);
 
 /// 调用方结果通知（构造时已过 privacy 脱敏；发送经可注入闭包，便于单测）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,7 +766,8 @@ pub(crate) struct FastlaneNotice {
     pub body: String,
 }
 
-/// 结果类别：正文只用请求原始参数 + 结果摘要，不拼工具返回文本。
+/// 结果类别。设计约束：正文只来自请求原始参数与结果摘要，禁止加入工具返回文本；
+/// `Failure` 不携带内部错误原文（原始错误只记服务端日志，避免持久化进调用方收件箱）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoticeOutcome {
     Success {
@@ -732,7 +776,7 @@ pub(crate) enum NoticeOutcome {
     },
     Failure {
         approval_id: String,
-        reason: String,
+        undo_path: Option<String>,
     },
     Rejected {
         approval_id: String,
@@ -763,8 +807,8 @@ impl FastlaneNotice {
     }
 }
 
-/// 正文只含调用方请求原始参数（动作/车牌）+ 结果摘要 + undo 路径/approval_id，
-/// 不拼任何工具返回文本；标题与正文各自过注入的脱敏函数（生产传 `mask_notice_text`，
+/// 正文只来自请求原始参数（动作/车牌）+ 结果摘要 + undo 路径/approval_id，
+/// 禁止加入工具返回文本；标题与正文各自过注入的脱敏函数（生产传 `mask_notice_text`，
 /// 单测传假脱敏器，避免直接触真实隐私映射）。
 pub(crate) fn build_whitelist_notice_with<M>(
     to: &str,
@@ -794,11 +838,21 @@ where
         }
         NoticeOutcome::Failure {
             approval_id,
-            reason,
-        } => (
-            format!("失败：{}", truncate_notice_chars(reason.trim(), 200)),
-            format!("approval_id：{}", approval_id),
-        ),
+            undo_path,
+        } => {
+            let reference = match undo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                Some(path) => format!("撤销路径：{}\napproval_id：{}", path, approval_id),
+                None => format!("approval_id：{}", approval_id),
+            };
+            (
+                "失败：执行未完成，详情见服务端日志".to_string(),
+                reference,
+            )
+        }
         NoticeOutcome::Rejected {
             approval_id,
             reason,
@@ -886,7 +940,17 @@ pub(crate) fn spawn_whitelist_result_notice(
     if !cfg.fastlane_notify_enabled() {
         return;
     }
+    let Some(permit) = FASTLANE_NOTICE_LIMITER.try_acquire() else {
+        tracing::warn!(
+            target: "agent.gateway.fastlane",
+            to = %to,
+            limit = FASTLANE_NOTICE_LIMITER.limit(),
+            "结果通知在途任务已达上限，丢弃本次通知"
+        );
+        return;
+    };
     tokio::spawn(async move {
+        let _permit = permit;
         notify_whitelist_result_with(
             &cfg,
             &to,
@@ -1171,9 +1235,13 @@ mod tests {
         let rule_tag = prod
             .find(concat!("\"rule:whitelist-", "fastlane\""))
             .expect("deterministic verdict model tag");
-        let llm_gate = prod
+        let red_guard = prod
+            .find(concat!("check.level != Some(BlockLevel::", "Red)"))
+            .expect("red level guard in entry branch");
+        let gate_rel = prod[red_guard..]
             .find(concat!("llm_auto_", "enabled()"))
-            .expect("llm_auto gate");
+            .expect("llm_auto gate inside red-guarded entry branch");
+        let llm_gate = red_guard + gate_rel;
         assert!(
             decide < judge,
             "fastlane decision must run before judge_risk_with (decide={decide}, judge={judge})"
@@ -1207,8 +1275,41 @@ mod tests {
             "NotApplicable falls through to unchanged judge block (decide={decide}, guard={skip_guard}, judge={judge})"
         );
         assert!(
+            prod.contains(concat!("if !skip_judge_for_human && ", "in_auto_zone")),
+            "judge block must stay guarded by in_auto_zone"
+        );
+        assert!(
             !prod.contains(concat!("verdict.model == \"rule:whitelist-", "fastlane\"")),
             "fastlane notification control flow must use an explicit parameter, not display model string"
+        );
+        let calls: Vec<usize> = prod
+            .match_indices(concat!("execute_auto_approved", "("))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            calls.len() >= 3,
+            "two call sites + definition expected, got {}",
+            calls.len()
+        );
+        let arg_after_verdict = |start: usize| -> String {
+            let end = prod[start..]
+                .find(".await")
+                .map(|e| start + e)
+                .expect("execute_auto_approved call await");
+            let slice = strip_comment_lines(&prod[start..end]);
+            let vpos = slice.find("verdict,").expect("verdict argument");
+            let tail = slice[vpos + "verdict,".len()..].trim_start();
+            tail.chars().take_while(|c| c.is_ascii_alphabetic()).collect()
+        };
+        assert_eq!(
+            arg_after_verdict(calls[0]),
+            "true",
+            "fastlane execute_auto_approved call must pass explicit true"
+        );
+        assert_eq!(
+            arg_after_verdict(calls[1]),
+            "false",
+            "judge execute_auto_approved call must pass explicit false"
         );
     }
 
@@ -1449,12 +1550,13 @@ mod tests {
         let internal_detail = "sqlite error: SELECT company_name FROM vehicle_whitelist at C:\\data\\fake\\db.sqlite";
         let outcome = super::NoticeOutcome::Failure {
             approval_id: "auto_r3_2_manage_whitelist".to_string(),
-            reason: internal_detail.to_string(),
+            undo_path: Some("/api/tool/auto-writes/auto_r3_2_manage_whitelist/undo".to_string()),
         };
         let notice = super::build_whitelist_notice_with("u_admin01", &args, &outcome, fake_mask);
         let sent = format!("{}\n{}", notice.title, notice.body);
         assert!(
-            !sent.contains("vehicle_whitelist")
+            !sent.contains(internal_detail)
+                && !sent.contains("vehicle_whitelist")
                 && !sent.contains("C:\\data\\fake")
                 && !sent.contains("sqlite error"),
             "通知正文不得含内部错误原文: {sent}"
@@ -1553,7 +1655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whitelist_notice_masks_plate_and_omits_tool_result() {
+    async fn whitelist_notice_masks_plate_and_includes_reference() {
         let args = notice_args();
         let ok = super::NoticeOutcome::Success {
             approval_id: "auto_1_manage_whitelist_deadbeef".to_string(),
@@ -1576,6 +1678,11 @@ mod tests {
             "成功通知含 undo 路径: {}",
             notice.body
         );
+        assert!(
+            notice.body.contains("auto_1_manage_whitelist_deadbeef"),
+            "成功通知含 approval_id: {}",
+            notice.body
+        );
         assert_eq!(notice.to, "u_admin01");
 
         let rejected = super::build_whitelist_notice_with(
@@ -1593,12 +1700,13 @@ mod tests {
     }
 
     /// 真实脱敏专门用例：privacy 测试隔离已合并，测试构建只写临时目录。
+    /// 按全局脱敏开关断言：开启时脱敏；被关闭时回退原文（ADR 已披露，不静默跳过）。
     #[tokio::test]
     async fn whitelist_notice_real_privacy_masks_synthetic_plate() {
         let args = notice_args();
         let outcome = super::NoticeOutcome::Failure {
             approval_id: "auto_real_manage_whitelist".to_string(),
-            reason: "原因".to_string(),
+            undo_path: None,
         };
         let notice = super::build_whitelist_notice_with(
             "u_admin01",
@@ -1607,11 +1715,19 @@ mod tests {
             super::mask_notice_text,
         );
         let sent = format!("{}\n{}", notice.title, notice.body);
-        assert!(
-            !sent.contains("苏B12345"),
-            "合成车牌不得出现在发送文本里: {sent}"
-        );
-        assert!(sent.contains("「车牌"), "车牌应替换为脱敏占位符: {sent}");
+        let mask_disabled = agent_core::privacy::disabled();
+        if mask_disabled {
+            assert!(
+                sent.contains("苏B12345"),
+                "全局脱敏关闭时应回退原文（ADR 已披露）: {sent}"
+            );
+        } else {
+            assert!(
+                !sent.contains("苏B12345"),
+                "合成车牌不得出现在发送文本里: {sent}"
+            );
+            assert!(sent.contains("「车牌"), "车牌应替换为脱敏占位符: {sent}");
+        }
     }
 
     #[tokio::test]

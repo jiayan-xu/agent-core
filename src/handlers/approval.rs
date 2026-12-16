@@ -172,16 +172,22 @@ pub(crate) async fn handle_approval_history(
     }
 }
 
-/// 批准后是否恢复执行（网关审批单判据）。
-pub(crate) fn should_resume_gateway_approval(p: &agent_core::approval::PendingApproval) -> bool {
-    // R3 RED STUB：待改为基线 session 前缀判据
-    p.execution_id.is_some()
+/// 批准后是否恢复执行：恢复基线判据——`session_id` 以 `gateway/` 开头。
+/// 不看 `execution_id`：该字段不落审批权威表（`ApprovalRecord` 无此列），重启后
+/// `hydrate_from_record` 会把它置回 `None`，只看它会让重启后的网关单不再恢复执行。
+pub(crate) fn should_resume_gateway_approval(
+    p: &agent_core::approval::PendingApproval,
+) -> bool {
+    p.session_id.starts_with("gateway/")
 }
 
-/// 是否属于网关审批通知对象（驳回结果通知用；与恢复执行判据分开，避免误用）。
-pub(crate) fn is_gateway_approval_notice(p: &agent_core::approval::PendingApproval) -> bool {
-    // R3 RED STUB：待改为「会话前缀或 execution_id 存在」
-    p.execution_id.is_some()
+/// 是否属于网关审批通知对象（驳回结果通知判据，与恢复执行判据分开命名防止误用）：
+/// `session_id` 以 `gateway/` 开头，或 `execution_id` 存在，二者满足其一即为真
+/// （覆盖调用方自定义 session_id 且带 execution_id 的网关单）。
+pub(crate) fn is_gateway_approval_notice(
+    p: &agent_core::approval::PendingApproval,
+) -> bool {
+    p.session_id.starts_with("gateway/") || p.execution_id.is_some()
 }
 
 /// 驳回后是否向原调用方回发结果通知：通知判据 + 总开关 + 白名单工具。
@@ -349,6 +355,15 @@ pub(crate) async fn handle_approval_respond(
                         let result = agent_clone
                             .call_tool_routed(&tool_name_gw, "default", &exec_args, &allowed_ns, "", None)
                             .await;
+                        if let Err(e) = &result {
+                            tracing::error!(
+                                target: "agent.gateway.fastlane",
+                                approval_id = %notify_approval_id,
+                                execution_id = ?execution_id,
+                                error = %e,
+                                "网关审批恢复执行失败"
+                            );
+                        }
                         if let Some(exe_id) = &execution_id {
                             match &result {
                                 Ok(text) => agent_core::gateway::update_status(
@@ -373,9 +388,9 @@ pub(crate) async fn handle_approval_respond(
                                     approval_id: notify_approval_id,
                                     undo_path: None,
                                 },
-                                Err(e) => crate::handlers::gateway::NoticeOutcome::Failure {
+                                Err(_) => crate::handlers::gateway::NoticeOutcome::Failure {
                                     approval_id: notify_approval_id,
-                                    reason: e.clone(),
+                                    undo_path: None,
                                 },
                             };
                             crate::handlers::gateway::spawn_whitelist_result_notice(
