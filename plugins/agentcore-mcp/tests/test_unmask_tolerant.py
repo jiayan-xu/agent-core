@@ -1,17 +1,15 @@
 # -*- coding: utf-8 -*-
-"""反掩码容错回归（2026-12-16，agentcore-mcp 侧）：模型抹掉或改写占位符括号后仍能还原。
-
-事故：占位符带书名号「车牌137」，模型回传时抹掉括号变成裸「车牌137」，
-精确 token 匹配对不上，裸占位符进了工具参数（如 manage_whitelist 的 plate）。
+"""反掩码容错回归（2026-12-16，step 5 补充，agentcore-mcp 侧）：
+bare=False 门控 + 排序/夹具缺口，与 office_proxy 侧一一对应。
 
 规则（与 office_proxy 同规）：按 token 长度从长到短依次处理每个 (真实值, token)：
   1) 精确 token（带原括号）任意位置替换；
   2) 「X」与 [X] 两种括号写法互认，任意位置；
-  3) 车牌类裸写法 车牌N：前后都不是 ASCII 数字时才还原；
-  4) 其它类别（公司/手机/证件）裸写法：仅整串 trim 后恰好等于它时还原。
+  3) 车牌类裸写法 车牌N：前后都不是 ASCII 数字时才还原（仅 bare=True）；
+  4) 其它类别（公司/手机/证件）裸写法：仅整串 trim 后恰好等于它时还原（仅 bare=True）。
 
-用例与 office_proxy/tests/test_unmask_tolerant.py 一一对应，另加
-test_unmask_arguments_plate_restored 验证工具参数 dict 的 plate 还原为真实值。
+工具参数路径 `_unmask_arguments` 用默认 bare=True；另有
+test_unmask_arguments_plate_restored 验证 plate 裸占位符还原为真实值。
 """
 import importlib.util
 import json
@@ -37,18 +35,23 @@ def _load_server():
 
 mcp = _load_server()
 
+# 夹具全部是合成值，与 office_proxy 侧一致。真实公司名、车牌、手机号不得进入本仓库。
 PLATE_137 = "苏A00001"
 PLATE_13 = "苏A00002"
+PLATE_OLD = "苏A00003"
 ORG_1 = "示例甲环境科技有限公司"
 ORG_12 = "示例乙再生资源有限公司"
 PHONE_1 = "10000000000"
+IDCARD_1 = "000000199001010000"
 
 MAPPING = {
     PLATE_137: "「车牌137」",
     PLATE_13: "「车牌13」",
+    PLATE_OLD: "[车牌99]",
     ORG_1: "「公司1」",
     ORG_12: "「公司12」",
     PHONE_1: "「手机1」",
+    IDCARD_1: "「证件1」",
 }
 
 
@@ -72,8 +75,15 @@ def test_bare_plate_restored(tmp_path, monkeypatch):
 
 
 def test_bare_plate_longest_token_wins(tmp_path, monkeypatch):
-    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
-    assert mcp.unmask_text("车牌137", pairs) == PLATE_137
+    # 短 token 在前、长 token 在后。长 token 故意以非数字结尾（数字前缀会被
+    # 车牌裸写法的 ASCII 数字边界挡住），去掉按 token 长度降序处理时短 token
+    # 会先还原长 token 的前缀，得到另一辆车，用例据此失败。
+    mapping = {
+        PLATE_13: "「车牌13」",
+        PLATE_137: "「车牌13甲」",
+    }
+    pairs = _pairs(tmp_path, monkeypatch, mapping)
+    assert mcp.unmask_text("车牌13甲", pairs) == PLATE_137
     assert mcp.unmask_text("车牌13", pairs) == PLATE_13
 
 
@@ -90,7 +100,8 @@ def test_bare_org_followed_by_text_not_touched(tmp_path, monkeypatch):
 
 def test_bare_phone_followed_by_digits_not_touched(tmp_path, monkeypatch):
     pairs = _pairs(tmp_path, monkeypatch, MAPPING)
-    assert mcp.unmask_text("手机10000000000", pairs) == "手机10000000000"
+    text = "手机" + PHONE_1
+    assert mcp.unmask_text(text, pairs) == text
 
 
 def test_bare_org_whole_string_restored(tmp_path, monkeypatch):
@@ -98,9 +109,55 @@ def test_bare_org_whole_string_restored(tmp_path, monkeypatch):
     assert mcp.unmask_text("公司1", pairs) == ORG_1
 
 
+def test_bare_org_whitespace_trimmed_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("  公司12\n", pairs) == "  " + ORG_12 + "\n"
+
+
+def test_bare_phone_whole_string_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("手机1", pairs) == PHONE_1
+
+
+def test_bare_idcard_whole_string_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("证件1", pairs) == IDCARD_1
+
+
 def test_alt_bracket_plate_restored(tmp_path, monkeypatch):
     pairs = _pairs(tmp_path, monkeypatch, MAPPING)
     assert mcp.unmask_text("前[车牌137]后", pairs) == "前%s后" % PLATE_137
+
+
+def test_old_format_square_token_alt_bracket_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("前「车牌99」后", pairs) == "前%s后" % PLATE_OLD
+    assert mcp.unmask_text("前[车牌99]后", pairs) == "前%s后" % PLATE_OLD
+
+
+def test_bare_plate_multiple_occurrences_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("车牌13、车牌137", pairs) == PLATE_13 + "、" + PLATE_137
+
+
+def test_bare_false_bare_plate_untouched(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("车牌13", pairs, bare=False) == "车牌13"
+
+
+def test_bare_false_bare_org_untouched(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("公司1", pairs, bare=False) == "公司1"
+
+
+def test_bare_false_closed_alt_bracket_restored(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("[车牌137]", pairs, bare=False) == PLATE_137
+
+
+def test_bare_false_unclosed_bracket_untouched(tmp_path, monkeypatch):
+    pairs = _pairs(tmp_path, monkeypatch, MAPPING)
+    assert mcp.unmask_text("[车牌13", pairs, bare=False) == "[车牌13"
 
 
 def test_unmask_arguments_plate_restored(tmp_path, monkeypatch):
