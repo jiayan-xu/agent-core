@@ -32,11 +32,16 @@ impl ArgProblem {
     }
 }
 
+/// 白名单工具名匹配：忽略首尾空白与 ASCII 大小写。
+fn is_whitelist_tool(tool: &str) -> bool {
+    tool.trim().eq_ignore_ascii_case(WHITELIST_TOOL)
+}
+
 /// 一次报全所有问题，便于调用方一次改对。
 pub fn precheck_tool_args(tool: &str, args: &serde_json::Value) -> Result<(), Vec<ArgProblem>> {
     let mut problems = Vec::new();
     walk_placeholders(args, "", &mut problems);
-    if tool == WHITELIST_TOOL {
+    if is_whitelist_tool(tool) {
         check_whitelist_contract(args, &mut problems);
     }
     if problems.is_empty() {
