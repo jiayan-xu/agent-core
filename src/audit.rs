@@ -186,8 +186,8 @@ impl AuditLogger {
         }
     }
 
-    /// 记录一条事件（脱敏 → 入环 → 耐久库 → 异步写 Memoria）
-    pub async fn record_event(&self, mut ev: AuditEvent) {
+    /// 本地落盘（脱敏 → 环形缓冲 → 耐久库）：同步、不涉及网络。
+    fn persist_local(&self, mut ev: AuditEvent) -> AuditEvent {
         ev.detail = redact(&ev.detail);
         // 1) 本地环形缓冲（有界）
         if let Ok(mut buf) = self.events.lock() {
@@ -221,18 +221,39 @@ impl AuditLogger {
                 );
             }
         }
-        // 2) 异步写 Memoria（耐久；失败忽略）
-        let payload = serde_json::json!({
-            "agent_id": ev.agent_id,
+        ev
+    }
+
+    /// 构造 memory_observe 远程上报载荷。
+    fn observe_payload(ev: &AuditEvent) -> serde_json::Value {
+        serde_json::json!({
+            "agent_id": &ev.agent_id,
             "tool": format!("audit/{}", ev.event_type.as_str()),
             "params": serde_json::json!({
-                "trace_id": ev.trace_id,
-                "session_id": ev.session_id,
-                "detail": ev.detail,
+                "trace_id": &ev.trace_id,
+                "session_id": &ev.session_id,
+                "detail": &ev.detail,
             }),
             "allowed": true,
-        });
+        })
+    }
+
+    /// 记录一条事件（脱敏 → 入环 → 耐久库 → 等待异步写 Memoria）
+    pub async fn record_event(&self, ev: AuditEvent) {
+        let ev = self.persist_local(ev);
+        let payload = Self::observe_payload(&ev);
         let _ = self.mcp.call("memory_observe", &payload).await;
+    }
+
+    /// 本地落盘后把远程上报放进后台任务（失败丢弃），不阻塞调用方。
+    /// 仅用于 memoria 不可达触发的审计路径，避免 memoria 挂住时拖死响应。
+    pub fn record_event_detached(&self, ev: AuditEvent) {
+        let ev = self.persist_local(ev);
+        let payload = Self::observe_payload(&ev);
+        let mcp = self.mcp.clone();
+        tokio::spawn(async move {
+            let _ = mcp.call("memory_observe", &payload).await;
+        });
     }
 
     /// 只读查询：按 trace_id / event_type 过滤，返回最近 limit 条
@@ -318,17 +339,30 @@ impl AuditLogger {
         .await;
     }
 
+    /// 鉴权不可达审计（memoria 不可达未判定身份）：本地落盘后远程上报后台进行，
+    /// 不阻塞调用方，避免 memoria 挂住时拖死引导响应。
+    pub async fn auth_fail_detached(&self, agent_id: &str, detail: &str) {
+        self.record_event_detached(AuditEvent {
+            ts: now_ts(),
+            trace_id: new_trace_id(),
+            agent_id: agent_id.to_string(),
+            session_id: None,
+            event_type: AuditEventType::AuthFail,
+            detail: detail.to_string(),
+        });
+    }
+
     /// 本地引导鉴权放行（2026-12-16）：memoria 不可达时托盘经回环调用服务编排路由。
+    /// 本地落盘后远程上报后台进行，不阻塞响应（memoria 不可达触发的审计路径）。
     pub async fn auth_bootstrap(&self, agent_id: &str, detail: &str) {
-        self.record_event(AuditEvent {
+        self.record_event_detached(AuditEvent {
             ts: now_ts(),
             trace_id: new_trace_id(),
             agent_id: agent_id.to_string(),
             session_id: None,
             event_type: AuditEventType::Custom("auth_bootstrap".to_string()),
             detail: detail.to_string(),
-        })
-        .await;
+        });
     }
 
     pub async fn boundary_deny(

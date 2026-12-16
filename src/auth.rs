@@ -314,8 +314,15 @@ async fn authenticate_with_lookup_budget(
                 AuthFailure::Unavailable => "Memoria 不可达，未能校验身份",
                 _ => "身份校验未通过（Memoria 未返回授权命名空间）",
             };
-            if let Some(ref a) = *st.agent.lock().await {
-                a.audit_logger.auth_fail(&agent_id, detail).await;
+            let agent = st.agent.lock().await.clone();
+            if let Some(a) = agent {
+                if failure == AuthFailure::Unavailable {
+                    a.audit_logger
+                        .auth_fail_detached(&agent_id, detail)
+                        .await;
+                } else {
+                    a.audit_logger.auth_fail(&agent_id, detail).await;
+                }
             }
             // 不向外部暴露内部错误细节（R6）
             return Err(AuthError {
@@ -408,7 +415,8 @@ async fn authorize_request_with_budget(
                     reason = "memoria 不可达",
                     "本地引导通道放行：memoria 不可达，tray-local 经回环调用服务编排路由"
                 );
-                if let Some(ref a) = *st.agent.lock().await {
+                let agent = st.agent.lock().await.clone();
+                if let Some(a) = agent {
                     a.audit_logger
                         .auth_bootstrap(
                             TRAY_BOOTSTRAP_AGENT_ID,

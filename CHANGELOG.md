@@ -23,7 +23,7 @@
     拒绝仍 401），超预算未答复按不可达处理并走引导分支；查询之后的审计、缓存
     与返回逻辑都在超时外执行，不会被取消改写；非候选请求不加超时。回环判定改用 `to_canonical()` 兼容
     IPv4 映射地址 `::ffff:127.0.0.1`。
-  - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器。
+  - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器；`AuditLogger` 拆出本地落盘与远程上报，新增 `record_event_detached` 把远程上报放入后台任务（失败丢弃），`auth_bootstrap` 与不可达分支的 `auth_fail_detached` 使用该路径不阻塞调用方。`src/auth.rs` 的鉴权失败与引导放行两处改为先 clone `st.agent` 锁内 Option 再在锁外审计，不跨 await 持有全局锁。
   - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。
 - **效果**：Memoria 挂掉时托盘可经 agent-core 重启/编排本机服务
   （`POST /api/services/mem/restart` 不再 401）；Memoria 明确拒绝仍 401。
