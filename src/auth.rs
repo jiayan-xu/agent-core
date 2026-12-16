@@ -1860,6 +1860,25 @@ mod tray_bootstrap_tests {
         );
     }
 
+    /// 源码锚定：两条新增审计路径（鉴权失败与引导放行）不得跨 await 持有
+    /// `st.agent` 全局锁——先 clone 出 Option 再在锁外审计。
+    #[test]
+    fn auth_audit_lock_scope_does_not_hold_agent_guard_across_await() {
+        let source: &str = include_str!("auth.rs");
+        let prod = source.split("#[cfg(test)]").next().expect("prod part");
+        let old = concat!("if let Some(ref a) = *st.agent", ".lock().await");
+        let new = concat!("let agent = st.agent", ".lock().await.clone();");
+        assert_eq!(
+            prod.matches(old).count(),
+            1,
+            "仅 NoIdentity 既有站点（本分支未触及）允许跨 await 持锁"
+        );
+        assert!(
+            prod.matches(new).count() >= 2,
+            "鉴权失败与引导放行两处须先 clone 再锁外审计"
+        );
+    }
+
     /// 预算只能包住 memoria 查询本身：明确拒绝（空授予）已得出结论后，
     /// 在 `st.agent` 锁上等待的时间不得被预算截断改写成 `Unavailable`
     /// （否则候选请求会被引导放行，违反「memoria 明确拒绝必须 401」）。
