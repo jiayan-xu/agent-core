@@ -35,6 +35,14 @@
 - **动机**：2026-12-16 09:16 托盘重启 Memoria 401 事故（旧 `Err(_)` 把传输
   不可达与明确拒绝混为一谈，一律 401）。
 
+### 白名单写操作快速通道（ADR-018，feat/whitelist-fastlane）
+- **改动**：`[gateway_approval]` 新增 `whitelist_fastlane`（默认 false）/ `fastlane_callers`（默认空）/ `fastlane_notify`（默认 true）；`src/gateway_approval.rs` 新增纯规则 `fastlane_caller_allowed` 与 `decide_whitelist_fastlane`；`src/handlers/gateway.rs` 在 judge 之前按确定性规则放行名单内调用方的单牌四动作（`add` / `update_company` / `update_waste_type` / `remove`），红线/配额满/人工回落转人工，执行失败原样返回不转审批单；执行成功/失败后经 `tokio::spawn` 通知调用方收件箱；`src/handlers/approval.rs` 对网关会话的 `manage_whitelist` 审批（批准执行完/驳回）回发结果通知；通知正文只含请求原始参数与结果摘要，标题/正文过 `privacy::mask_text` 脱敏。
+- **效果**：名单内调用方的白名单单车增删改不再经 LLM judge 或人工等待，直接执行并保留审计与撤销；名单外调用方与总开关关闭时行为零变化。
+- **动机**：历史 6 次 judge 判定 0 次放行、5 单人工等待中位数 45 秒；名单内固定调用方的确定性可逆单牌操作无需 LLM 判定。
+- **追加修正**：名单匹配收紧为「不含 `*` 精确相等 / 以 `*` 开头后缀通配（空与只有 `*` 忽略）」；通知信封 `type` 改为 `message`（保留 `kind=whitelist-write-result`）；`execute_auto_approved` 改用显式 `bool` 控制快速通道通知；真实脱敏专门用例启用并通过。
+- **R3 修正（OCR 审查）**：审批判据拆分——恢复执行恢复基线 `session_id.starts_with("gateway/")`（`execution_id` 不落库、hydrate 后置回 None），驳回通知单独用「会话前缀或 `execution_id` 存在」（`execution_id`/`allowed_ns` 不落库的既有缺口本分支不修，另案处理）；失败通知去掉内部错误原文（`NoticeOutcome::Failure` 无 reason 字段，通用文案 + approval_id/undo 路径，原始错误 `tracing::error!` 带 approval_id/execution_id 记服务端日志）；通知后台任务加 `NoticeLimiter` 在途上限（生产 16，RAII Drop 归还）；源码断言改用红线门禁上下文锚点并锁定两个调用点 `true`/`false` 与 `in_auto_zone` 守卫；补纵深防御与网关可达路径用例；模板写明 `whitelist_fastlane` 仅在 `mode = "llm_auto"` 生效、`fastlane_notify` 默认 true；真实脱敏用例按 `privacy::disabled()` 断言脱敏或回退原文。
+- **R4 修正（OCR 复审）**：人工审批结果通知统一走 `should_notify_approval_result` 五条件谓词（总开关 + mode=llm_auto + requester_id 在名单 + 白名单工具 + 网关审批单），批准分支进恢复执行任务前算好带入、驳回分支共用；失败通知去掉 undo 路径改带 `execution_id`（正文「失败：执行未完成」+ approval_id + 可选执行号行 + 「如数据状态存疑，请联系管理员凭 approval_id 核对或撤销」），撤销接口不校验执行状态/先标记后执行的既有缺口另案；失败 `tracing::error!` 在功能开启时记录（门控是总开关加路径条件，不受 `fastlane_notify` 子开关控制）且先脱敏截断 500 字符；删除 5 个脆弱字符串契约测试并改行为断言/结构断言，hydrate 用例先释放 sqlite 连接再清理临时目录；ADR/模板/CHANGELOG 同步（含重启 hydrate 后 allowed_ns/execution_id 丢失与重启后自定义 session 驳回通知缺失的缺口描述）。
+
 ## 2026-08-30
 
 ### v0.10.1 · MCP 中文身份修复 + 审批台迭代收尾（fix 发版锚点）
