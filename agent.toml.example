@@ -104,6 +104,16 @@ args = ["examples/skills/echo/server.py"]
 #   tool = "query_secret"
 #   level = "dangerous"
 
+# ── 分级审批与白名单写操作快速通道（ADR-016 修订 / ADR-018）──────────────
+# [gateway_approval]
+#   mode = "human_all"        # human_all=全部人工（默认）；llm_auto=启用自动判定
+#   # 快速通道总开关（默认关：关着时本功能不存在，行为与旧配置一致）
+#   whitelist_fastlane = false
+#   # 允许直接执行的调用方身份名单：按安装标签填（服务端鉴权 agent_id 相等或 _<条目> 后缀，大小写敏感）
+#   fastlane_callers = []
+#   # 执行完成后往调用方收件箱发结果通知（尽力而为；仅总开关开启时生效）
+#   fastlane_notify = true
+
 # ── 记忆命名空间策略（2026-11-07 补入模板）──────────────────────────────
 # identity = 落库 NS 由认证身份决定；legacy = 旧行为（session_id 推导，可秒级回滚）
 # 环境变量 NAMESPACE_POLICY=legacy|identity 可覆盖本节（回滚杠杆）
