@@ -49,6 +49,8 @@ Memoria 不可达时，鉴权链路此前把 `get_allowed_ns` 的传输失败与
 4. `x-agent-key` 与环境变量 `TRAY_AGENT_KEY` 常量时间相等；`TRAY_AGENT_KEY` 未配置或为空时通道整体停用（fail-closed）；
 5. 请求路径属于服务编排受保护路由：`/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
 
+- **判定时间预算（2026-12-16 追加）**：仅对引导候选请求（以上 2–5 条本地条件先全部成立）给 Memoria 鉴权查询 `authenticate_with`（`get_allowed_ns`）加 5 秒预算（`TRAY_BOOTSTRAP_LOOKUP_BUDGET`）。Memoria 在预算内答复则以其结论为准（明确拒绝仍 401）；超过预算未答复（如进程挂住、端口在听但不应答）按传输不可达（`Unavailable`）处理并进入本地引导分支。非候选请求保持原路径、不加超时。被取消的鉴权查询不写 `auth_fail` 审计，由引导分支的 WARN 与 `auth_bootstrap` 审计覆盖本次放行。
+- 回环判定用 `IpAddr::to_canonical().is_loopback()`，兼容 IPv4 映射地址 `::ffff:127.0.0.1`。
 - Memoria 明确拒绝（空授予、JSON-RPC 错误如 -32001、身份不存在或被吊销）仍 401，绝不触发引导。
 - 引导放行不写 `ns_cache`（不形成可缓存的空授予/冒充身份）；每次放行打 WARN（path、agent_id、原因「memoria 不可达」）并记 `auth_bootstrap` 审计。
 - 该通道只影响 `auth_middleware` 路径（`authorize_request`）；handler 内直接调用 `authenticate` 的路径行为不变。
