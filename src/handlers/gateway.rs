@@ -617,6 +617,79 @@ async fn execute_auto_approved(
     }
 }
 
+// ── 白名单快速通道 / 人工回落结果通知（ADR-018）────────────────────────────
+
+/// 调用方结果通知（构造时已过 privacy 脱敏；发送经可注入闭包，便于单测）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FastlaneNotice {
+    pub to: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// 结果类别：正文只用请求原始参数 + 结果摘要，不拼工具返回文本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoticeOutcome {
+    Success {
+        approval_id: String,
+        undo_path: Option<String>,
+    },
+    Failure {
+        approval_id: String,
+        reason: String,
+    },
+    Rejected {
+        approval_id: String,
+        reason: Option<String>,
+    },
+}
+
+pub(crate) fn build_whitelist_notice(
+    _to: &str,
+    _args: &serde_json::Value,
+    _outcome: &NoticeOutcome,
+) -> FastlaneNotice {
+    FastlaneNotice {
+        to: String::new(),
+        title: String::new(),
+        body: String::new(),
+    }
+}
+
+pub(crate) async fn deliver_notice_best_effort<F, Fut>(notice: FastlaneNotice, send: F) -> bool
+where
+    F: FnOnce(String, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let _ = (notice, send);
+    false
+}
+
+pub(crate) async fn notify_whitelist_result<F, Fut>(
+    cfg: &agent_core::gateway_approval::GatewayApprovalConfig,
+    to: &str,
+    args: &serde_json::Value,
+    outcome: NoticeOutcome,
+    send: F,
+) -> Option<bool>
+where
+    F: FnOnce(String, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let _ = (cfg, to, args, outcome, send);
+    None
+}
+
+pub(crate) fn spawn_whitelist_result_notice(
+    agent: Arc<agent_core::agent::AgentCore>,
+    cfg: agent_core::gateway_approval::GatewayApprovalConfig,
+    to: String,
+    args: serde_json::Value,
+    outcome: NoticeOutcome,
+) {
+    let _ = (agent, cfg, to, args, outcome);
+}
+
 /// GET /api/tool/auto-writes?limit=50 —— 近期自动批准记录（含改前状态/撤销标记）
 pub(crate) async fn handle_auto_writes_list(
     State(st): State<Arc<crate::state::AppState>>,
@@ -834,5 +907,264 @@ mod tests {
             msg,
             "[plate] 车牌格式不正确：苏B1234。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345；顶层缺参；[plates[2]] 参数含未还原的脱敏占位符（车牌1）"
         );
+    }
+
+    // ── ADR-018 白名单快速通道接线与通知 ────────────────────────────────
+
+    static NOTICE_ENV_ONCE: std::sync::Once = std::sync::Once::new();
+
+    /// 通知脱敏走真实 privacy::mask_text，但映射/字典文件指向临时目录，不碰生产路径。
+    fn notice_test_env() {
+        NOTICE_ENV_ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join("agent_core_fastlane_notice_tests");
+            let _ = std::fs::create_dir_all(&dir);
+            let dict = dir.join("org_dict.json");
+            let _ = std::fs::write(&dict, "[]");
+            std::env::set_var("AGENTCORE_ORG_DICT", &dict);
+            std::env::set_var("AGENTCORE_MASK_FILE", dir.join("mask_map.json"));
+        });
+    }
+
+    fn notice_on_cfg() -> agent_core::gateway_approval::GatewayApprovalConfig {
+        agent_core::gateway_approval::GatewayApprovalConfig {
+            whitelist_fastlane: true,
+            fastlane_callers: vec!["u_admin01".to_string()],
+            fastlane_notify: true,
+            ..Default::default()
+        }
+    }
+
+    fn notice_args() -> serde_json::Value {
+        serde_json::json!({
+            "action": "add",
+            "plate": "苏B12345",
+            "company_name": "示例环境科技有限公司",
+            "waste_type": "示例废料SW00",
+        })
+    }
+
+    #[test]
+    fn whitelist_fastlane_decision_wired_before_judge() {
+        const SOURCE: &str = include_str!("gateway.rs");
+        let prod_owned = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
+        let decide = prod
+            .find(concat!("decide_whitelist_fastlane", "("))
+            .expect("gateway must call decide_whitelist_fastlane");
+        let judge = prod
+            .find(concat!("judge_risk_with", "("))
+            .expect("judge_risk_with call site");
+        let auto_arm = prod
+            .find(concat!("FastlaneDecision::", "Auto("))
+            .expect("Auto arm");
+        let human_arm = prod
+            .find(concat!("FastlaneDecision::", "Human("))
+            .expect("Human arm");
+        let na_arm = prod
+            .find(concat!("FastlaneDecision::", "NotApplicable"))
+            .expect("NotApplicable arm");
+        let rule_tag = prod
+            .find(concat!("\"rule:whitelist-", "fastlane\""))
+            .expect("deterministic verdict model tag");
+        let llm_gate = prod
+            .find(concat!("llm_auto_", "enabled()"))
+            .expect("llm_auto gate");
+        assert!(
+            decide < judge,
+            "fastlane decision must run before judge_risk_with (decide={decide}, judge={judge})"
+        );
+        assert!(
+            decide < auto_arm && decide < human_arm && decide < na_arm,
+            "all fastlane arms follow decide"
+        );
+        assert!(
+            auto_arm < rule_tag && rule_tag < judge,
+            "Auto arm constructs deterministic verdict before judge path (auto={auto_arm}, tag={rule_tag}, judge={judge})"
+        );
+        assert!(
+            human_arm < judge && na_arm < judge,
+            "Human/NotApplicable arms precede judge block"
+        );
+        assert!(
+            llm_gate < decide,
+            "fastlane sits inside the existing llm_auto entry branch (gate={llm_gate}, decide={decide})"
+        );
+        assert!(
+            prod.contains(concat!("check.level != Some(BlockLevel::", "Red)")),
+            "Red level still bypasses the llm_auto branch"
+        );
+        // 总开关关闭时：NotApplicable 臂不提前返回，随后进入原 judge 代码
+        let skip_guard = prod
+            .find(concat!("!skip_judge_", "for_human"))
+            .expect("NotApplicable must fall through into original judge");
+        assert!(
+            decide < skip_guard && skip_guard < judge,
+            "NotApplicable falls through to unchanged judge block (decide={decide}, guard={skip_guard}, judge={judge})"
+        );
+    }
+
+    #[test]
+    fn human_fallback_notification_hooked_in_approval_respond() {
+        const APPROVAL_SRC: &str = include_str!("approval.rs");
+        let prod = strip_comment_lines(APPROVAL_SRC);
+        assert!(
+            prod.contains(concat!("spawn_whitelist_result_notice", "(")),
+            "approval respond path must send whitelist result notice"
+        );
+        assert!(
+            prod.contains(concat!("NoticeOutcome::", "Success"))
+                && prod.contains(concat!("NoticeOutcome::", "Failure"))
+                && prod.contains(concat!("NoticeOutcome::", "Rejected")),
+            "approval respond must cover approved success/failure and rejected outcomes"
+        );
+        assert!(
+            prod.contains(concat!("is_whitelist_tool_name", "(")),
+            "human fallback notification must be scoped to whitelist tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn whitelist_notice_masks_plate_and_omits_tool_result() {
+        notice_test_env();
+        let args = notice_args();
+        let ok = super::NoticeOutcome::Success {
+            approval_id: "auto_1_manage_whitelist_deadbeef".to_string(),
+            undo_path: Some("/api/tool/auto-writes/auto_1_manage_whitelist_deadbeef/undo".to_string()),
+        };
+        let notice = super::build_whitelist_notice("u_admin01", &args, &ok);
+        let sent_text = format!("{}\n{}", notice.title, notice.body);
+        assert!(
+            !sent_text.contains("苏B12345"),
+            "合成车牌不得出现在发送文本里: {sent_text}"
+        );
+        assert!(
+            sent_text.contains("「车牌"),
+            "车牌应替换为脱敏占位符: {sent_text}"
+        );
+        assert!(notice.body.contains("add"), "正文含动作: {}", notice.body);
+        assert!(notice.body.contains("成功"), "正文含结果: {}", notice.body);
+        assert!(
+            notice.body.contains("/api/tool/auto-writes/auto_1_manage_whitelist_deadbeef/undo"),
+            "成功通知含 undo 路径: {}",
+            notice.body
+        );
+        assert_eq!(notice.to, "u_admin01");
+
+        let long_reason = "失".repeat(300);
+        let fail = super::build_whitelist_notice(
+            "u_admin01",
+            &args,
+            &super::NoticeOutcome::Failure {
+                approval_id: "auto_2_manage_whitelist_deadbeef".to_string(),
+                reason: long_reason,
+            },
+        );
+        assert!(fail.body.contains("失败"), "{}", fail.body);
+        assert!(
+            fail.body.chars().filter(|c| *c == '失').count() <= 200,
+            "失败原因摘要截断到 200 字符: {}",
+            fail.body
+        );
+        assert!(
+            fail.body.contains("auto_2_manage_whitelist_deadbeef"),
+            "失败通知含 approval_id: {}",
+            fail.body
+        );
+
+        let rejected = super::build_whitelist_notice(
+            "u_admin01",
+            &args,
+            &super::NoticeOutcome::Rejected {
+                approval_id: "ap_reject_1".to_string(),
+                reason: Some("疑似批量操作".to_string()),
+            },
+        );
+        assert!(rejected.body.contains("审批被驳回"), "{}", rejected.body);
+        assert!(rejected.body.contains("疑似批量操作"), "{}", rejected.body);
+        assert!(rejected.body.contains("ap_reject_1"), "{}", rejected.body);
+    }
+
+    #[tokio::test]
+    async fn whitelist_notice_send_failure_does_not_change_outcome() {
+        notice_test_env();
+        let cfg = notice_on_cfg();
+        let args = notice_args();
+        let outcome = super::NoticeOutcome::Success {
+            approval_id: "auto_3_manage_whitelist_deadbeef".to_string(),
+            undo_path: Some("/api/tool/auto-writes/auto_3_manage_whitelist_deadbeef/undo".to_string()),
+        };
+        let snapshot = outcome.clone();
+        let got = super::notify_whitelist_result(&cfg, "u_admin01", &args, outcome.clone(), |_to, _env| async {
+            Err::<String, String>("模拟投递失败".to_string())
+        })
+        .await;
+        assert_eq!(got, Some(false), "发送失败只返回 false，不向上抛错");
+        assert_eq!(outcome, snapshot, "发送失败不改变结果本身");
+    }
+
+    #[tokio::test]
+    async fn whitelist_notice_only_when_switch_on() {
+        notice_test_env();
+        let args = notice_args();
+        let outcome = super::NoticeOutcome::Success {
+            approval_id: "auto_4_manage_whitelist_deadbeef".to_string(),
+            undo_path: Some("/api/tool/auto-writes/auto_4_manage_whitelist_deadbeef/undo".to_string()),
+        };
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let off = agent_core::gateway_approval::GatewayApprovalConfig {
+            whitelist_fastlane: false,
+            fastlane_callers: vec!["u_admin01".to_string()],
+            fastlane_notify: true,
+            ..Default::default()
+        };
+        let c = calls.clone();
+        let got = super::notify_whitelist_result(&off, "u_admin01", &args, outcome.clone(), move |_to, _env| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<String, String>("sent".to_string())
+            }
+        })
+        .await;
+        assert_eq!(got, None, "总开关关闭不发通知");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let mut muted = notice_on_cfg();
+        muted.fastlane_notify = false;
+        let c = calls.clone();
+        let got = super::notify_whitelist_result(&muted, "u_admin01", &args, outcome.clone(), move |_to, _env| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<String, String>("sent".to_string())
+            }
+        })
+        .await;
+        assert_eq!(got, None, "通知子开关关闭不发通知");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let cap = captured.clone();
+        let on = notice_on_cfg();
+        let got = super::notify_whitelist_result(&on, "u_admin01", &args, outcome, move |to, env| {
+            let cap = cap.clone();
+            async move {
+                cap.lock().unwrap().push((to, env));
+                Ok::<String, String>("sent".to_string())
+            }
+        })
+        .await;
+        assert_eq!(got, Some(true), "总开关与通知子开关都开启才发送");
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 1, "仅发送一封");
+        assert_eq!(cap[0].0, "u_admin01");
+        assert_eq!(cap[0].1["type"], "notify");
+        let text = serde_json::to_string(&cap[0].1).unwrap();
+        assert!(!text.contains("苏B12345"), "发送信封不得含明文车牌: {text}");
+        assert!(text.contains("「车牌"), "车牌应为脱敏占位符: {text}");
     }
 }
