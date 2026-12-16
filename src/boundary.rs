@@ -2879,6 +2879,16 @@ mod tests {
     }
 
     #[test]
+    fn test_dangerous_floor_case_and_whitespace() {
+        let b = ComplianceBoundary::new(None);
+        assert!(b.is_dangerous_floor("Manage_Whitelist"));
+        assert!(b.is_dangerous_floor(" manage_whitelist "));
+        assert!(b.is_dangerous_floor("SYNC_WHITELIST_PLATES"));
+        assert!(b.is_dangerous_floor("Sync_Whitelist_Plates"));
+        assert!(!b.is_dangerous_floor("unrelated_tool_name"));
+    }
+
+    #[test]
     fn test_scenario_tool_classification() {
         let b = ComplianceBoundary::new(None);
         let mut classifier = b.classifier.lock().unwrap();
