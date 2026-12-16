@@ -102,11 +102,21 @@ fn mask_map_path() -> std::path::PathBuf {
             return std::path::PathBuf::from(p);
         }
     }
-    let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
-    std::path::Path::new(&root)
-        .join("agent_core_chat")
-        .join("work")
-        .join("pfaix_mask_map.json")
+    #[cfg(test)]
+    {
+        // 测试构建绝不回落生产默认路径（其他模块单测也可能触达 persist_map）。
+        return std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+    }
+    #[cfg(not(test))]
+    {
+        let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
+        std::path::Path::new(&root)
+            .join("agent_core_chat")
+            .join("work")
+            .join("pfaix_mask_map.json")
+    }
 }
 
 struct State {
@@ -169,15 +179,25 @@ fn org_dict(state: &mut State) -> Arc<Vec<String>> {
     arc
 }
 
+#[cfg(test)]
+fn default_org_dict_path() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("agent_core_privacy_tests")
+        .join("org_dict.json")
+}
+
+#[cfg(not(test))]
+fn default_org_dict_path() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    std::path::Path::new(&home).join(".pfaix_org_dict.json")
+}
+
 fn load_org_dict() -> Vec<String> {
     let path = std::env::var("AGENTCORE_ORG_DICT")
         .ok()
         .filter(|p| !p.trim().is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("USERPROFILE").unwrap_or_default();
-            std::path::Path::new(&home).join(".pfaix_org_dict.json")
-        });
+        .unwrap_or_else(default_org_dict_path);
     let mut names: Vec<String> = Vec::new();
     match std::fs::read_to_string(&path) {
         Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
@@ -997,5 +1017,68 @@ mod tests {
             .collect();
         assert_eq!(recognize, validate, "识别与校验省份集合应完全一致");
         assert_eq!(recognize, ALL_31.chars().collect::<BTreeSet<char>>());
+    }
+
+    #[test]
+    fn mask_map_default_path_in_test_build_is_temp_not_production() {
+        if let Ok(v) = std::env::var("AGENTCORE_MASK_FILE") {
+            if !v.trim().is_empty() {
+                eprintln!(
+                    "skip mask_map_default_path_in_test_build_is_temp_not_production: AGENTCORE_MASK_FILE 已设置"
+                );
+                return;
+            }
+        }
+        let path = mask_map_path();
+        let rendered = path.to_string_lossy().to_string();
+        let expected = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        let lower = rendered.to_ascii_lowercase();
+        assert_eq!(
+            path, expected,
+            "测试构建默认 mask_map 路径应为临时目录路径，got: {rendered}"
+        );
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn mask_text_without_init_env_writes_default_map_into_temp() {
+        // 不调用 init_env：模拟其他模块单元测试直接走默认路径。
+        let out = mask_text("苏B12345");
+        assert!(out.is_some(), "合成车牌应被脱敏");
+        let map_path = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        // 与其他测试并行时 init_env 的 Once 可能恰好重置文件，短暂轮询等落盘稳定。
+        let mut last = String::new();
+        let mut found = false;
+        for _ in 0..100 {
+            if let Ok(body) = std::fs::read_to_string(&map_path) {
+                last = body;
+                if last.contains("苏B12345") {
+                    found = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            found,
+            "临时目录 mask_map.json 应含合成车牌条目: {}; last={}",
+            map_path.display(),
+            last
+        );
     }
 }
