@@ -109,7 +109,9 @@ args = ["examples/skills/echo/server.py"]
 #   mode = "human_all"        # human_all=全部人工（默认）；llm_auto=启用自动判定
 #   # 快速通道总开关（默认关：关着时本功能不存在，行为与旧配置一致）
 #   whitelist_fastlane = false
-#   # 允许直接执行的调用方身份名单：按安装标签填（服务端鉴权 agent_id 相等或 _<条目> 后缀，大小写敏感）
+#   # 允许直接执行的调用方身份名单：默认填完整 agent_id（不含 * = 完全相等，大小写敏感）；
+#   # 以 * 开头为后缀通配（如 "*_u_admin01" 命中任意前缀加 _u_admin01，含 xu_u_admin01），
+#   # 通配只给确认过命名规则的场景；空条目与只有 * 的条目忽略
 #   fastlane_callers = []
 #   # 执行完成后往调用方收件箱发结果通知（尽力而为；仅总开关开启时生效）
 #   fastlane_notify = true

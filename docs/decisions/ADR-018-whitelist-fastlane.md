@@ -25,13 +25,18 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
 
 1. **配置**（`[gateway_approval]` 新增三个键，serde 默认值保证老配置零行为变化）：
    - `whitelist_fastlane`（bool，默认 `false`）：总开关；关闭时本功能不存在。
-   - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道的调用方身份名单，按安装
-     标签填写；为空等于无人生效。
+   - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道的调用方身份名单；默认填
+     完整 id（与调用方 id 完全相等），只给确认过命名规则的场景用 `*` 开头通配后缀；
+     空条目与只有 `*` 的条目忽略；为空等于无人生效。
    - `fastlane_notify`（bool，默认 `true`）：执行完成后是否往调用方收件箱发结果通知；
      仅在 `whitelist_fastlane` 开启时有意义。
 2. **纯规则函数**（`src/gateway_approval.rs`）：
-   - `fastlane_caller_allowed(caller, allow)`：仅认完整条目相等或 `_<条目>` 后缀；大小写
-     敏感；空调用方、空条目一律假；`xu_tag` / `xu_admin01` 这类缺少下划线边界的伪后缀为假。
+   - `fastlane_caller_allowed(caller, allow)`：大小写敏感；空调用方、空条目、只有 `*`
+     的条目一律忽略（永不为真）。条目不含 `*` 时只认调用方 id 与条目完全相等（取消
+     自动下划线后缀匹配，`xu_u_admin01` 对条目 `u_admin01` 为假）；条目以 `*` 开头时
+     为后缀通配，调用方 id 以 `*` 之后的部分结尾即命中（`*_u_admin01` 命中
+     `管理员_u_admin01`，也命中 `xu_u_admin01`——通配的固有代价）；其余含 `*` 的非法
+     条目 fail-closed 永不命中。
    - `decide_whitelist_fastlane(tool, args, caller, cfg, in_auto_zone, quota_used, red)`
      返回 `FastlaneDecision::{NotApplicable, Auto(reason), Human(reason)}`。
    - 判定顺序（每一步都有明确归属）：
@@ -52,7 +57,9 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
    - `Auto(reason)`：构造 `RiskVerdict { auto: true, reason, model:
      "rule:whitelist-fastlane", elapsed_ms: 0 }`，直接进入既有 `execute_auto_approved`
      （改前状态采集 → 审批权威表 `AutoApproved` 记录 → 审计 → `confirmed=true` 注入 →
-     `call_tool_routed` → 200 带 undo 路径），不走 LLM judge。
+     `call_tool_routed` → 200 带 undo 路径），不走 LLM judge。`execute_auto_approved`
+     是否发快速通道通知由**显式 bool 参数** `fastlane_notice` 控制（快速通道传 `true`，
+     既有 judge 自动批准传 `false`），不用展示用的 `verdict.model` 字符串做控制流。
    - `Human(reason)`：`check_reason_auto = "<原原因> | 快速通道转人工: <reason>"` 并跳过
      judge，直接落既有 `create_request_for_session("dashboard-admin")` 人工审批单（202）。
    - `NotApplicable`：进入原有 judge 代码，行为一字不改。
@@ -60,10 +67,14 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      调用方修正后重试。
 4. **结果通知**（尽力而为，失败只 `tracing::warn`，不改变 HTTP 响应）：
    - 快速通道**执行完成后**（成功与失败都算），向调用方（`auth.agent_id`）收件箱发一条
-     `type=notify` 消息；经 `tokio::spawn` 脱离响应，不在持锁时 await 网络，发送超时 10s。
-   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且是网关会话
-     （`session_id` 以 `gateway/` 开头）的审批单，在 `handle_approval_respond` 里
-     批准后执行完（成功/失败）或驳回后，也向原调用方（`requester_id`）发结果通知。
+     `type=message` 消息（PFAiX 私信页与通讯录聊天浮层只拉 `types=message`，`notify`
+     在界面看不到；保留 `"kind": "whitelist-write-result"` 供程序过滤）；经
+     `tokio::spawn` 脱离响应，不在持锁时 await 网络，发送超时 10s。
+   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且审批单属于网关链路
+     （`execution_id` 存在；批准恢复执行分支与驳回通知分支共用同一判定函数
+     `is_gateway_approval`，不看调用方可自定义的 `session_id` 前缀）时，在
+     `handle_approval_respond` 里批准后执行完（成功/失败）或驳回后，也向原调用方
+     （`requester_id`）发结果通知。
    - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只含
      调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要（失败/驳回原因截断
      200 字符）+ undo 路径或 `approval_id`；**绝不拼入工具返回文本**。标题与正文各自过
@@ -120,10 +131,13 @@ handle_tool_execute
 - **正面**：名单内调用方的单牌增删改确定性放行，不再等待 LLM judge / 人工审批；行为可
   预测、可审计、可撤销；名单外调用方与总开关关闭时行为零变化。
 - **代价**：新增 3 个配置键与名单维护成本；通知多一次后台收件箱投递；需要 tests 锁定
-  判定顺序与脱敏（真实脱敏专门用例待 privacy 测试隔离修复合并后运行）。
+  判定顺序与脱敏（真实脱敏专门用例在 privacy 测试隔离合并后已启用并通过）。
 - **风险**：
   1. 规则放宽：仅限四个单牌动作与 `in_auto_zone`，新增动作或工具需另行评审。
-  2. 配置误填：名单大小写敏感、必须按安装标签完整填写；为空时无人生效（fail-closed）。
+  2. 配置误填：名单大小写敏感；默认必须填完整 id 才能精确命中（旧的自动下划线后缀已
+     取消）；`*_<后缀>` 通配会命中任意前缀加该后缀的调用方 id（如 `*_u_admin01` 同时
+     命中 `管理员_u_admin01` 与 `xu_u_admin01`），只应给确认过命名规则的场景使用；
+     空条目与只有 `*` 的条目忽略，为空时无人生效（fail-closed）。
   3. 通知内容泄漏：标题/正文依赖 `privacy::mask_text`；若全局 `AGENTCORE_MASK_DISABLE`
      或关闭标记开启，脱敏会被显式停用（与现有出站脱敏同语义）。
   4. 收件箱为拉取式，非实时触达；失败仅 warn，可观测需查日志/审计。
