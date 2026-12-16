@@ -499,4 +499,20 @@ mod tests {
             "got: {m}"
         );
     }
+
+    #[test]
+    fn whitelist_tool_matching_is_case_and_whitespace_insensitive() {
+        for tool in ["Manage_Whitelist", "manage_whitelist ", "  MANAGE_WHITELIST  "] {
+            let p = problems(tool, &json!({"action":"add","plate":"苏B12345"}));
+            let m = joined(&p);
+            assert!(
+                m.contains("company_name"),
+                "tool={tool} 应套用白名单契约（缺 company_name），got: {m}"
+            );
+            assert!(
+                m.contains("waste_type"),
+                "tool={tool} 应套用白名单契约（缺 waste_type），got: {m}"
+            );
+        }
+    }
 }
