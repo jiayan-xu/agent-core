@@ -1803,4 +1803,405 @@ mod tests {
         let _ = m.stop("graceexp").await;
         guard.0 = None;
     }
+
+    // ── 缺口补齐：grace=0、ProbeOutcome 各分支、日志命名与清理边界 ──
+
+    /// startup_grace_sec = 0：拉起后未就绪的子进程也立即失去宽限期保护
+    /// （elapsed < 0 恒假），再次 start 直接树杀旧进程并重启。
+    #[tokio::test]
+    async fn startup_grace_zero_does_not_hold_slow_child() {
+        let _ = test_svc_log_dir();
+        let port = closed_port();
+        let c = cfg_sleeper_toml("gracezero", port, 0);
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(600));
+        let first = m.start("gracezero").await.expect("首次启动应成功");
+        assert!(first.contains("已启动"), "unexpected first start: {first}");
+        let old_pid = m.status().await[0].pid.expect("首次启动应登记 pid");
+        let mut guard = KillOnDrop(Some(old_pid));
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+
+        let binder2 = bind_port_after(port, Duration::from_millis(500));
+        let second = m
+            .start("gracezero")
+            .await
+            .expect("grace=0 不保留宽限期，应树杀旧进程并重启");
+        assert!(
+            second.contains("已启动") && !second.contains("宽限期"),
+            "grace=0 时再次 start 应走重启而非宽限期，实际: {second}"
+        );
+        let st = m.status().await;
+        let new_pid = st[0].pid.expect("重启后应登记新 pid");
+        guard.0 = Some(new_pid);
+        assert_ne!(new_pid, old_pid, "grace=0 旧进程应被树杀，pid 应变化");
+        let listener2 = binder2.await.expect("binder2 task");
+        drop(listener2);
+        let _ = m.stop("gracezero").await;
+        guard.0 = None;
+    }
+
+    /// 同 spawn_fake_http，但可指定状态码并带 Connection: close（避免连接复用干扰）。
+    async fn spawn_fake_http_status(
+        status: u16,
+        delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind fake status http");
+        let actual = listener.local_addr().expect("读本地地址").port();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (actual, handle)
+    }
+
+    #[tokio::test]
+    async fn probe_outcome_matches_status_and_reports_status_mismatch() {
+        let m = ServiceManager::new(vec![]);
+
+        // health 为空 + 端口在听 → Healthy
+        let (port, _srv) = spawn_fake_http_status(200, Duration::ZERO).await;
+        let c_empty = cfg("phealthy", port);
+        assert_eq!(m.probe_outcome(&c_empty).await, ProbeOutcome::Healthy);
+
+        // 期望 200 实际 200 → Healthy
+        let mut c_ok = cfg("pok200", port);
+        c_ok.health = "/health".into();
+        assert_eq!(m.probe_outcome(&c_ok).await, ProbeOutcome::Healthy);
+
+        // 期望 204 实际 200 → HttpStatus { got: 200, expect: 204 }
+        let mut c_mismatch = cfg("pmismatch", port);
+        c_mismatch.health = "/health".into();
+        c_mismatch.expect = 204;
+        assert_eq!(
+            m.probe_outcome(&c_mismatch).await,
+            ProbeOutcome::HttpStatus {
+                got: 200,
+                expect: 204
+            }
+        );
+
+        // fallback_port=true 时非 404 状态码仍是 HttpStatus（只有 404 触发回退）
+        let (port500, _srv500) = spawn_fake_http_status(500, Duration::ZERO).await;
+        let mut c_fb500 = cfg("pfb500", port500);
+        c_fb500.health = "/health".into();
+        c_fb500.fallback_port = true;
+        assert_eq!(
+            m.probe_outcome(&c_fb500).await,
+            ProbeOutcome::HttpStatus {
+                got: 500,
+                expect: 200
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_outcome_fallback_port_404_is_healthy_fallback() {
+        let m = ServiceManager::new(vec![]);
+        let (port, _srv) = spawn_fake_http_status(404, Duration::ZERO).await;
+
+        let mut c = cfg("pfb404", port);
+        c.health = "/health".into();
+        c.fallback_port = true;
+        assert_eq!(m.probe_outcome(&c).await, ProbeOutcome::HealthyFallback);
+        assert!(m.probe(&c).await, "fallback 404 counts as healthy");
+
+        // fallback_port=false 时 404 是状态码不符，不算健康
+        let mut c_off = cfg("pno404", port);
+        c_off.health = "/health".into();
+        c_off.fallback_port = false;
+        assert_eq!(
+            m.probe_outcome(&c_off).await,
+            ProbeOutcome::HttpStatus {
+                got: 404,
+                expect: 200
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_outcome_fallback_port_timeout_is_healthy_fallback() {
+        let m = ServiceManager::new(vec![]);
+        let (port, _srv) = spawn_fake_http_status(200, Duration::from_millis(1500)).await;
+        let mut c = cfg("pfbtimeout", port);
+        c.health = "/health".into();
+        c.probe_timeout_sec = 1;
+        c.fallback_port = true;
+        assert_eq!(m.probe_outcome(&c).await, ProbeOutcome::HealthyFallback);
+
+        // fallback_port=false 的同一超时是 HttpTimeout
+        let mut c_off = cfg("pnotimeout", port);
+        c_off.health = "/health".into();
+        c_off.probe_timeout_sec = 1;
+        c_off.fallback_port = false;
+        assert_eq!(m.probe_outcome(&c_off).await, ProbeOutcome::HttpTimeout);
+    }
+
+    /// 端口在听但对方只 accept 不应答（非 HTTP 服务）：探测超时判 HttpTimeout。
+    #[tokio::test]
+    async fn probe_outcome_non_http_listener_is_http_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind raw tcp");
+        let port = listener.local_addr().expect("addr").port();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                held.push(sock); // 保持连接打开，不写任何响应
+            }
+        });
+        let m = ServiceManager::new(vec![]);
+        let mut c = cfg("prawtcp", port);
+        c.health = "/health".into();
+        c.probe_timeout_sec = 1;
+        let t0 = Instant::now();
+        assert_eq!(m.probe_outcome(&c).await, ProbeOutcome::HttpTimeout);
+        assert!(
+            t0.elapsed() < Duration::from_millis(2500),
+            "probe should time out at ~1s, got {:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// 端口在听但对方读完请求直接断开：HTTP 传输错误判 HttpTransport。
+    #[tokio::test]
+    async fn probe_outcome_connection_closed_without_response_is_http_transport() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind raw tcp");
+        let port = listener.local_addr().expect("addr").port();
+        let _server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    drop(sock); // 不写响应直接关闭
+                });
+            }
+        });
+        let m = ServiceManager::new(vec![]);
+        let mut c = cfg("pclose", port);
+        c.health = "/health".into();
+        c.probe_timeout_sec = 2;
+        let out = m.probe_outcome(&c).await;
+        assert!(
+            matches!(out, ProbeOutcome::HttpTransport(_)),
+            "closed-without-response must be HttpTransport, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_log_key_replaces_unsafe_chars() {
+        assert_eq!(sanitize_log_key("mem"), "mem");
+        assert_eq!(sanitize_log_key("Mem-v2_ok9"), "Mem-v2_ok9");
+        assert_eq!(sanitize_log_key("a/b\\c"), "a_b_c");
+        assert_eq!(sanitize_log_key("../evil"), "___evil");
+        assert_eq!(sanitize_log_key("mem.v2"), "mem_v2");
+        assert_eq!(sanitize_log_key("a b"), "a_b");
+        assert_eq!(sanitize_log_key("服务"), "__");
+        assert_eq!(sanitize_log_key(""), "service");
+        // 路径分隔符与点号不得残留在日志文件名 key 中
+        assert!(!sanitize_log_key("../evil").contains('/'));
+        assert!(!sanitize_log_key("..\\evil").contains('\\'));
+        assert!(!sanitize_log_key("a.b").contains('.'));
+    }
+
+    fn set_old_mtime(p: &std::path::Path) {
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = if p.is_dir() {
+                std::fs::OpenOptions::new()
+                    .access_mode(0x0100) // FILE_WRITE_ATTRIBUTES
+                    .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                    .open(p)
+                    .expect("open dir for mtime")
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .expect("open file for mtime")
+            };
+            f.set_modified(old_time).expect("set old mtime");
+        }
+        #[cfg(not(windows))]
+        {
+            let f = std::fs::File::open(p).expect("open for mtime");
+            f.set_modified(old_time).expect("set old mtime");
+        }
+    }
+
+    /// prune_old_svc_logs 只删 `svc_<key>_*.log` 普通文件：其他前缀、agentcore 日志、
+    /// 同名目录、扩展名不符、新鲜文件都不碰。
+    #[test]
+    fn prune_old_svc_logs_ignores_unrelated_entries() {
+        let dir = unique_tmp_dir("prunefilter");
+        let old_match = dir.join("svc_k_2020-01-01.log");
+        let old_similar_prefix = dir.join("svc_kx_2020-01-01.log");
+        let old_agentcore = dir.join("agentcore_2020-01-01.log");
+        let old_other = dir.join("other_2020-01-01.log");
+        let old_wrong_ext = dir.join("svc_k_2020-01-01.txt");
+        let same_name_dir = dir.join("svc_k_2021-01-01.log");
+        let fresh = dir.join("svc_k_2026-12-16.1.log");
+        for p in [
+            &old_match,
+            &old_similar_prefix,
+            &old_agentcore,
+            &old_other,
+            &old_wrong_ext,
+            &fresh,
+        ] {
+            std::fs::write(p, b"x").expect("write entry");
+        }
+        std::fs::create_dir_all(&same_name_dir).expect("create same-name dir");
+        for p in [
+            &old_match,
+            &old_similar_prefix,
+            &old_agentcore,
+            &old_other,
+            &old_wrong_ext,
+            &same_name_dir,
+        ] {
+            set_old_mtime(p);
+        }
+
+        prune_old_svc_logs(&dir, "k");
+
+        assert!(!old_match.exists(), "匹配前缀且过期应被清理");
+        for keep in [
+            &old_similar_prefix,
+            &old_agentcore,
+            &old_other,
+            &old_wrong_ext,
+            &same_name_dir,
+            &fresh,
+        ] {
+            assert!(keep.exists(), "不得清理不匹配/目录/新鲜项: {}", keep.display());
+        }
+        assert!(same_name_dir.is_dir(), "同名目录必须仍是目录");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第一个候选目录不可用（无法创建 / 目标日志路径打不开）时改用第二个可写目录，
+    /// 子进程输出落到第二个目录的日志文件。
+    #[test]
+    fn attach_service_log_file_uses_second_dir_when_first_unusable() {
+        let dir = unique_tmp_dir("seconddir");
+
+        // 场景 A：第一个候选目录无法创建（父路径是文件）
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let bad = blocker.join("child");
+        let good = dir.join("good");
+        let (exe, args) = echo_dummy_cmd();
+        let mut cmd = Command::new(exe);
+        cmd.args(&args);
+        let path = attach_service_log_file(
+            &mut cmd,
+            "svc",
+            &[bad.clone(), good.clone()],
+            "2026-12-16",
+            1024,
+        )
+        .expect("second dir must be used when first dir cannot be created");
+        assert!(
+            path.starts_with(&good),
+            "expected path under second dir, got: {}",
+            path.display()
+        );
+        assert!(!bad.exists(), "first candidate must remain unusable");
+        let mut child = cmd.spawn().expect("spawn echo dummy");
+        assert!(child.wait().expect("wait echo dummy").success());
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            content.contains("svc-log-line"),
+            "subprocess output must land in second dir log, got: {content:?}"
+        );
+
+        // 场景 B：第一个目录存在但目标日志路径打不开（同名目录占位）
+        let bad2 = dir.join("bad2");
+        std::fs::create_dir_all(&bad2).expect("create bad2");
+        std::fs::create_dir_all(bad2.join("svc_k2_2026-12-16.log"))
+            .expect("create blocking dir");
+        let good2 = dir.join("good2");
+        let (exe2, args2) = echo_dummy_cmd();
+        let mut cmd2 = Command::new(exe2);
+        cmd2.args(&args2);
+        let path2 = attach_service_log_file(
+            &mut cmd2,
+            "k2",
+            &[bad2.clone(), good2.clone()],
+            "2026-12-16",
+            1024,
+        )
+        .expect("second dir must be used when first log path cannot open");
+        assert!(
+            path2.starts_with(&good2),
+            "expected path under good2, got: {}",
+            path2.display()
+        );
+        let mut child2 = cmd2.spawn().expect("spawn echo dummy 2");
+        assert!(child2.wait().expect("wait echo dummy 2").success());
+        let content2 = std::fs::read_to_string(&path2).unwrap_or_default();
+        assert!(
+            content2.contains("svc-log-line"),
+            "subprocess output must land in good2 log, got: {content2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// tick 超限检查遇到日志文件已被删除：不 panic、不误标记告警。
+    #[tokio::test]
+    async fn tick_missing_log_file_is_silently_skipped() {
+        let dir = unique_tmp_dir("tickmissing");
+        let missing = dir.join("svc_missing_2026-12-16.log");
+        std::fs::write(&missing, b"x").expect("create then delete log");
+        std::fs::remove_file(&missing).expect("delete log before tick");
+
+        let (port, _server) = spawn_fake_http_status(200, Duration::ZERO).await;
+        let mut c = cfg("tickmiss", port);
+        c.restart = "on-failure".into();
+        let m = ServiceManager::new(vec![c]);
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(missing.clone());
+            rt.insert("tickmiss".into(), slot);
+        }
+        let actions = m.tick().await;
+        assert!(
+            actions.is_empty(),
+            "healthy service should not be restarted: {actions:?}"
+        );
+        let rt = m.rt.lock().await;
+        let slot = rt.get("tickmiss").expect("slot");
+        assert!(!slot.log_over_limit_warned, "缺日志文件不得误标记告警");
+        assert_eq!(slot.fail_count, 0);
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
