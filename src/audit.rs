@@ -663,6 +663,64 @@ mod tests {
         );
     }
 
+    /// 本机回环临时端口上的延迟假 MCP 服务：对每个请求先睡 `delay` 再回成功响应。
+    /// 用于证明审计的远程上报不阻塞调用方（延迟假 memoria）。
+    fn spawn_delayed_mcp(delay: std::time::Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind delayed fake");
+        let addr = format!("http://{}", listener.local_addr().expect("delayed fake addr"));
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(delay);
+                    let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        addr
+    }
+
+    /// 本地引导审计（memoria 不可达触发）不得等待远程上报：慢 memoria（延迟 2s）
+    /// 下 `auth_bootstrap` 必须在远小于延迟的时间内返回，且本地环形缓冲已有事件。
+    #[tokio::test]
+    async fn auth_bootstrap_is_non_blocking_and_records_locally() {
+        let addr = spawn_delayed_mcp(std::time::Duration::from_secs(2));
+        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        logger
+            .auth_bootstrap("tray-local", "path=/api/services/mem/restart reason=memoria_unreachable")
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "auth_bootstrap 不得等待远程上报，实际耗时 {elapsed:?}"
+        );
+        let events = logger.recent_events(None, Some("auth_bootstrap"), 10);
+        assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_bootstrap 事件");
+        assert_eq!(events[0].agent_id, "tray-local");
+    }
+
     #[test]
     fn ring_buffer_query_by_trace() {
         // 单测不触发网络写入（recent_events 只读本地缓冲），mcp 用占位构造
