@@ -1352,4 +1352,211 @@ mod tray_bootstrap_tests {
             "unreachable auth_fail detail must describe unreachable identity check"
         );
     }
+
+    // ── 缺口补齐：分类传导、IPv6 回环、路由边界、401 文案回归 ──
+
+    /// 非 tray-local 身份在 memoria 不可达时仍必须 401（引导不放行他人）。
+    #[tokio::test]
+    async fn bootstrap_rejects_non_tray_identity_when_memoria_unreachable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("other-agent", Some(TRAY_KEY));
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// x-user-tag: tray-local（无 x-agent-id）不得触发引导：引导只认 x-agent-id 头。
+    #[tokio::test]
+    async fn bootstrap_rejects_usertag_only_tray_local_when_memoria_unreachable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-user-tag",
+            axum::http::HeaderValue::from_static("tray-local"),
+        );
+        headers.insert(
+            "x-agent-key",
+            axum::http::HeaderValue::from_str(TRAY_KEY).expect("key header"),
+        );
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// TRAY_AGENT_KEY 只含空白时视为未配置，引导停用（fail-closed）。
+    #[tokio::test]
+    async fn bootstrap_disabled_when_env_key_is_whitespace_only() {
+        let _tray = TrayEnv::new(Some("  \t \n "));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+        let whitespace_headers = tray_headers("tray-local", Some("  \t "));
+        assert_bootstrap_rejected(
+            &whitespace_headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// IPv6 回环 ::1 的现状：is_loopback 为真，与 127.0.0.1 同等放行引导；
+    /// 非回环 IPv6 一律拒绝。
+    #[tokio::test]
+    async fn bootstrap_treats_ipv6_loopback_peer_as_loopback() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let v6_loopback = Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, v6_loopback, false).await;
+        let (agent_id, allowed_ns, _) =
+            res.unwrap_or_else(|_| panic!("::1 peer must be treated as loopback"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+
+        let env2 = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env2.st).await;
+        let remote_v6: IpAddr = "2001:db8::1".parse().expect("v6 addr");
+        match authorize_request(&headers, &env2.st, SERVICE_ROUTE, Some(remote_v6), false).await {
+            Ok(_) => panic!("non-loopback IPv6 peer must be rejected"),
+            Err(resp) => {
+                assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
+    /// 分类传导：memoria HTTP 5xx 属于传输不可达（Unavailable）→ 触发引导放行。
+    #[tokio::test]
+    async fn bootstrap_passes_when_memoria_returns_http_5xx() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(503);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback(), false).await;
+        let (agent_id, allowed_ns, _) = res
+            .unwrap_or_else(|_| panic!("HTTP 5xx must be treated as unavailable and allow bootstrap"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+    }
+
+    /// 分类传导：memoria HTTP 4xx 属于明确拒绝（Denied）→ 绝不触发引导。
+    #[tokio::test]
+    async fn bootstrap_rejects_when_memoria_returns_http_4xx() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(401);
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+    }
+
+    /// is_tray_service_route 额外边界：尾斜杠、双斜杠、百分号编码 key/动作、大写动作名。
+    #[test]
+    fn service_route_matcher_extra_boundaries() {
+        // 百分号编码的 key 在原始路径里仍是一个非空段 → 归类为受保护服务路由；
+        // key 是否存在由 handler 校验。
+        for p in [
+            "/api/services/mem%2Frestart/start",
+            "/api/services/%6dem/restart",
+        ] {
+            assert!(is_tray_service_route(p), "should allow: {p}");
+        }
+        for p in [
+            "/api/services/detail/",
+            "/api/services/tick/",
+            "/api/services///start",
+            "/api/services/mem//start",
+            "/api/services/mem/restart//",
+            "/api/services/mem/START",
+            "/api/services/mem/Restart",
+            "/api/services/mem/%72estart",
+            "/api/services/%6dem/other",
+        ] {
+            assert!(!is_tray_service_route(p), "should reject: {p}");
+        }
+    }
+
+    /// constant_time_eq：长度不同（含多字节 UTF-8 与等长末字节差异）返回 false。
+    #[test]
+    fn constant_time_eq_rejects_length_mismatch() {
+        assert!(!constant_time_eq("", "a"));
+        assert!(!constant_time_eq("a", ""));
+        assert!(!constant_time_eq("abcd", "abc"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(!constant_time_eq("abc", "abc "));
+        assert!(!constant_time_eq("é", "e"));
+        assert!(!constant_time_eq("abcd", "abce"));
+    }
+
+    async fn read_401_body(resp: axum::response::Response) -> serde_json::Value {
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read 401 body");
+        serde_json::from_slice(&bytes).expect("401 body json")
+    }
+
+    /// 公开入口 authenticate 的 401 响应体与改前一致（缺身份 / 明确拒绝 / 不可达）。
+    #[tokio::test]
+    async fn authenticate_401_bodies_unchanged() {
+        // 1) 缺身份
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let resp = authenticate(&axum::http::HeaderMap::new(), &env.st)
+            .await
+            .expect_err("missing identity must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "请先通过 /api/register 注册身份"
+            })
+        );
+
+        // 2) 明确拒绝：假 memoria 对错误 key 回空授予
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let resp = authenticate(&headers, &env.st)
+            .await
+            .expect_err("denied identity must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "身份校验失败，请稍后重试"
+            })
+        );
+
+        // 3) 不可达：死端口
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some(TEST_KEY));
+        let resp = authenticate(&headers, &env.st)
+            .await
+            .expect_err("unreachable memoria must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "身份校验失败，请稍后重试"
+            })
+        );
+    }
 }

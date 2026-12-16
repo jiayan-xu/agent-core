@@ -255,6 +255,8 @@ pub(crate) struct FakeShared {
     /// P2-7 专用工具名阻塞闸门的 Condvar 对（只用一把互斥量 + 条件变量）。
     pub(crate) block_cv_mutex: Mutex<()>,
     pub(crate) block_cv: std::sync::Condvar,
+    /// HTTP 状态码覆盖（None=正常 200）；模拟 memoria 网关 5xx / 明确 4xx。
+    pub(crate) http_status_override: Mutex<Option<u16>>,
 }
 
 /// 本机回环临时端口上的最小 MCP HTTP 服务（协议照 mcp_client.rs）。
@@ -395,6 +397,11 @@ impl FakeMemoria {
         *self.shared.update_fail_remaining.lock().unwrap() = n;
     }
 
+    /// 让所有 MCP HTTP 响应都使用指定状态码（模拟传输不可达/对端明确拒绝）。
+    pub(crate) fn set_http_status(&self, status: u16) {
+        *self.shared.http_status_override.lock().unwrap() = Some(status);
+    }
+
     /// P2-7：把 `tool` 设为**一次性**阻塞点——该工具第一次被调用时先停住，
     /// 直到 `release_block` 被调用；后续调用直接通过。用于让第一个轮换请求
     /// 确定性地停在 agent_revoke 上，第二个请求（无论是否被锁挡住）都不会
@@ -471,6 +478,7 @@ impl FakeMemoria {
             block_released: AtomicBool::new(true),
             block_cv_mutex: Mutex::new(()),
             block_cv: std::sync::Condvar::new(),
+            http_status_override: Mutex::new(None),
         });
         let srv = shared.clone();
         std::thread::spawn(move || {
@@ -544,6 +552,28 @@ pub(crate) fn handle_conn(
         Err(_) => return Ok(()),
     };
     let resp = dispatch(shared, &req, &x_agent_key, &x_agent_id);
+
+    let override_status = *shared.http_status_override.lock().unwrap();
+    if let Some(status) = override_status {
+        let payload = serde_json::json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32000,"message":"simulated http status"}})
+        .to_string();
+        let reason = match status {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
+            _ => "Status",
+        };
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(payload.as_bytes())?;
+        return stream.flush();
+    }
 
     let payload = resp.to_string();
     let head = format!(
