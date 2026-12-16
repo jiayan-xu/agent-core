@@ -724,13 +724,22 @@ mod tests {
     /// 不下手起假 AppState：test_support::build_state 的 agent 字段为 None，
     /// handle_tool_execute 在预检之前就返回 503；带完整 AgentCore 的假环境成本过高。
     /// 故用源码顺序断言锁定网关接线位置。
+    fn strip_comment_lines(src: &str) -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn whitelist_arg_precheck_wired_before_approval() {
         const SOURCE: &str = include_str!("gateway.rs");
-        let prod = SOURCE
+        let prod_owned = SOURCE
             .split(concat!("#[cfg(", "test)]"))
             .next()
             .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
         let empty_check = prod
             .find(concat!("body.tool.trim()", ".is_empty()"))
             .expect("tool empty check");
@@ -740,6 +749,9 @@ mod tests {
         let check_tool = prod
             .find(concat!("check_tool", "("))
             .expect("check_tool call site");
+        let judge = prod
+            .find(concat!("judge_risk_with", "("))
+            .expect("judge_risk_with call site");
         let approval = prod
             .find(concat!("create_request_for_session", "("))
             .expect("create_request_for_session call site");
@@ -750,6 +762,10 @@ mod tests {
         assert!(
             precheck < check_tool,
             "precheck must run before check_tool (precheck={precheck}, check_tool={check_tool})"
+        );
+        assert!(
+            precheck < judge,
+            "precheck must run before judge_risk_with (precheck={precheck}, judge={judge})"
         );
         assert!(
             precheck < approval,
