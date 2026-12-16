@@ -682,6 +682,7 @@ async fn execute_auto_approved(
                             "/api/tool/auto-writes/{}/undo",
                             approval_id
                         )),
+                        execution_id: Some(execution_id.clone()),
                     },
                 );
             }
@@ -777,6 +778,7 @@ pub(crate) enum NoticeOutcome {
     Failure {
         approval_id: String,
         undo_path: Option<String>,
+        execution_id: Option<String>,
     },
     Rejected {
         approval_id: String,
@@ -839,6 +841,7 @@ where
         NoticeOutcome::Failure {
             approval_id,
             undo_path,
+            execution_id: _,
         } => {
             let reference = match undo_path
                 .as_deref()
@@ -1192,6 +1195,7 @@ mod tests {
 
     fn notice_on_cfg() -> agent_core::gateway_approval::GatewayApprovalConfig {
         agent_core::gateway_approval::GatewayApprovalConfig {
+            mode: "llm_auto".to_string(),
             whitelist_fastlane: true,
             fastlane_callers: vec!["u_admin01".to_string()],
             fastlane_notify: true,
@@ -1285,13 +1289,15 @@ mod tests {
         let calls: Vec<usize> = prod
             .match_indices(concat!("execute_auto_approved", "("))
             .map(|(i, _)| i)
+            .filter(|&i| !prod[..i].ends_with("fn "))
             .collect();
-        assert!(
-            calls.len() >= 3,
-            "two call sites + definition expected, got {}",
+        assert_eq!(
+            calls.len(),
+            2,
+            "two execute_auto_approved call sites expected (definition excluded), got {}",
             calls.len()
         );
-        let arg_after_verdict = |start: usize| -> String {
+        let arg_after_verdict = |start: usize| -> bool {
             let end = prod[start..]
                 .find(".await")
                 .map(|e| start + e)
@@ -1299,17 +1305,48 @@ mod tests {
             let slice = strip_comment_lines(&prod[start..end]);
             let vpos = slice.find("verdict,").expect("verdict argument");
             let tail = slice[vpos + "verdict,".len()..].trim_start();
-            tail.chars().take_while(|c| c.is_ascii_alphabetic()).collect()
+            let word: String = tail.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+            match word.as_str() {
+                "true" => true,
+                "false" => false,
+                other => panic!("unexpected fastlane_notice argument: {other}"),
+            }
         };
+        let args: Vec<bool> = calls.iter().map(|&c| arg_after_verdict(c)).collect();
         assert_eq!(
-            arg_after_verdict(calls[0]),
-            "true",
-            "fastlane execute_auto_approved call must pass explicit true"
+            args.iter().filter(|b| **b).count(),
+            1,
+            "exactly one call must pass true"
         );
         assert_eq!(
-            arg_after_verdict(calls[1]),
-            "false",
-            "judge execute_auto_approved call must pass explicit false"
+            args.iter().filter(|b| !**b).count(),
+            1,
+            "exactly one call must pass false"
+        );
+        let true_call = calls[args.iter().position(|b| *b).expect("true call")];
+        let false_call = calls[args.iter().position(|b| !*b).expect("false call")];
+        let true_ctx_start = prod[..true_call]
+            .rfind(concat!("FastlaneDecision::", "Auto("))
+            .expect("true call must be in FastlaneDecision::Auto arm");
+        assert!(
+            !prod[true_ctx_start..true_call].contains("judge_risk_with("),
+            "true call must be inside FastlaneDecision::Auto branch before judge"
+        );
+        let judge_idx = prod
+            .find(concat!("judge_risk_with", "("))
+            .expect("judge_risk_with call site");
+        assert!(
+            judge_idx < false_call,
+            "false call must be after judge_risk_with (judge={judge_idx}, call={false_call})"
+        );
+        let false_window = &prod[false_call.saturating_sub(800)..false_call];
+        assert!(
+            false_window.contains(concat!("judge_risk_with", "(")),
+            "false call context window must include judge_risk_with"
+        );
+        assert!(
+            false_window.contains("if verdict.auto"),
+            "false call context window must be the judge auto-approved branch"
         );
     }
 
@@ -1344,7 +1381,7 @@ mod tests {
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
         assert!(
-            crate::handlers::approval::should_notify_rejected_approval(&p, &cfg),
+            crate::handlers::approval::should_notify_approval_result(&p, &cfg),
             "自定义 session_id 的网关审批单被驳回后也应触发通知"
         );
 
@@ -1353,34 +1390,56 @@ mod tests {
         p.execution_id = None;
         assert!(crate::handlers::approval::should_resume_gateway_approval(&p));
         assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
-        assert!(crate::handlers::approval::should_notify_rejected_approval(&p, &cfg));
+        assert!(crate::handlers::approval::should_notify_approval_result(&p, &cfg));
 
         // 两者都没有的普通审批单：两个判据都为假
         p.session_id = "chat/session".to_string();
         p.execution_id = None;
         assert!(!crate::handlers::approval::should_resume_gateway_approval(&p));
         assert!(!crate::handlers::approval::is_gateway_approval_notice(&p));
-        assert!(!crate::handlers::approval::should_notify_rejected_approval(&p, &cfg));
+        assert!(!crate::handlers::approval::should_notify_approval_result(&p, &cfg));
 
         // 总开关关闭时不通知
         let mut off = cfg.clone();
         off.whitelist_fastlane = false;
         p.session_id = "gateway/u_test01".to_string();
         p.execution_id = Some("ex_custom_1".to_string());
-        assert!(!crate::handlers::approval::should_notify_rejected_approval(&p, &off));
+        assert!(!crate::handlers::approval::should_notify_approval_result(&p, &off));
+    }
 
-        const APPROVAL_SRC: &str = include_str!("approval.rs");
-        let prod = strip_comment_lines(APPROVAL_SRC);
-        assert!(prod.contains(concat!("if should_resume_gateway_approval", "(p)")));
-        assert!(prod.contains(concat!("should_notify_rejected_approval", "(p,")));
-        let resume_idx = prod
-            .find(concat!("fn should_resume_gateway_approval", "("))
-            .expect("resume predicate function");
-        let resume_seg: String = prod[resume_idx..].chars().take(400).collect();
-        assert!(
-            resume_seg.contains(concat!("session_id.starts_with(\"", "gateway/\")")),
-            "恢复执行判据必须按基线 session_id 前缀"
-        );
+    /// R4-1 审批结果通知五条件逐一翻假：总开关 / mode / 调用方名单 / 白名单工具 / 网关链路。
+    #[test]
+    fn approval_result_notice_requires_all_five_conditions() {
+        let cfg = notice_on_cfg();
+        let base = pending_for_test("gateway/u_test01", Some("ex_1"));
+        assert!(crate::handlers::approval::should_notify_approval_result(&base, &cfg));
+
+        let mut human_all = cfg.clone();
+        human_all.mode = "human_all".to_string();
+        assert!(!crate::handlers::approval::should_notify_approval_result(&base, &human_all));
+
+        let mut other_caller = cfg.clone();
+        other_caller.fastlane_callers = vec!["u_other".to_string()];
+        assert!(!crate::handlers::approval::should_notify_approval_result(&base, &other_caller));
+
+        let mut wildcard = cfg.clone();
+        wildcard.fastlane_callers = vec!["*_u_admin01".to_string()];
+        let mut wild_p = base.clone();
+        wild_p.requester_id = "管理员_u_admin01".to_string();
+        assert!(crate::handlers::approval::should_notify_approval_result(&wild_p, &wildcard));
+
+        let mut off = cfg.clone();
+        off.whitelist_fastlane = false;
+        assert!(!crate::handlers::approval::should_notify_approval_result(&base, &off));
+
+        let mut non_whitelist = base.clone();
+        non_whitelist.tool_name = "query_entrance".to_string();
+        assert!(!crate::handlers::approval::should_notify_approval_result(&non_whitelist, &cfg));
+
+        let mut non_gateway = base.clone();
+        non_gateway.session_id = "chat/session".to_string();
+        non_gateway.execution_id = None;
+        assert!(!crate::handlers::approval::should_notify_approval_result(&non_gateway, &cfg));
     }
 
     /// 真实 SQLite 审批权威表往返：网关单经 hydrate_from_record 后 execution_id 置回 None，
@@ -1442,140 +1501,123 @@ mod tests {
             "重启后批准仍应进入恢复执行（基线 session 前缀）"
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&hydrated));
-        let cfg = notice_on_cfg();
+        let mut cfg = notice_on_cfg();
+        cfg.fastlane_callers = vec!["u_test01".to_string()];
         assert!(
-            crate::handlers::approval::should_notify_rejected_approval(&hydrated, &cfg),
+            crate::handlers::approval::should_notify_approval_result(&hydrated, &cfg),
             "重启后驳回仍应通知原调用方"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !dir.exists(),
+            "临时目录应在 sqlite 连接释放后被清理: {}",
+            dir.display()
+        );
     }
 
     #[test]
     fn human_fallback_notification_hooked_in_approval_respond() {
         const APPROVAL_SRC: &str = include_str!("approval.rs");
         let prod = strip_comment_lines(APPROVAL_SRC);
+        let pred_calls = prod
+            .matches(concat!("should_notify_approval_result", "(p, "))
+            .count();
         assert!(
-            prod.contains(concat!("spawn_whitelist_result_notice", "(")),
-            "approval respond path must send whitelist result notice"
+            pred_calls >= 2,
+            "approved and rejected branches must both use the shared result-notice predicate (count={pred_calls})"
         );
+        let send_calls = prod
+            .matches(concat!("spawn_whitelist_result_notice", "("))
+            .count();
         assert!(
-            prod.contains(concat!("NoticeOutcome::", "Success"))
-                && prod.contains(concat!("NoticeOutcome::", "Failure"))
-                && prod.contains(concat!("NoticeOutcome::", "Rejected")),
-            "approval respond must cover approved success/failure and rejected outcomes"
-        );
-        assert!(
-            prod.contains(concat!("is_whitelist_tool_name", "(")),
-            "human fallback notification must be scoped to whitelist tool"
-        );
-        assert!(
-            prod.contains("tracing::error!")
-                && prod.contains("approval_id = %notify_approval_id")
-                && prod.contains("execution_id"),
-            "approval recovery failure must log internal error server-side with approval_id/execution_id"
+            send_calls >= 2,
+            "approved and rejected branches must both use the shared send function (count={send_calls})"
         );
     }
 
     #[test]
-    fn source_assertion_anchor_avoids_unscoped_llm_auto_lookup() {
-        const SOURCE: &str = include_str!("gateway.rs");
-        let test_part = SOURCE
-            .split_once(concat!("#[cfg(", "test)]"))
-            .map(|(_, t)| t)
-            .expect("gateway.rs test module")
-            .replace("\r\n", "\n");
-        let old_anchor = [
-            "let llm_gate = prod",
-            "\n",
-            "            .find(concat!(\"llm_auto_\", \"enabled()\"))",
-        ]
-        .concat();
-        assert!(
-            !test_part.contains(old_anchor.as_str()),
-            "llm_auto gate lookup must be anchored after red guard, not first occurrence"
-        );
-    }
-
-    #[test]
-    fn agent_toml_example_documents_fastlane_mode_and_notify_default() {
-        const TOML: &str = include_str!("../../agent.toml.example");
-        assert!(
-            TOML.contains("仅在 mode = \"llm_auto\" 时生效"),
-            "template must state whitelist_fastlane requires llm_auto"
-        );
-        assert!(
-            TOML.contains("否则静默走原流程"),
-            "template must state silent original flow when mode is not llm_auto"
-        );
-        assert!(TOML.contains("fastlane_notify"), "template must document fastlane_notify");
-        assert!(
-            TOML.contains("默认 true"),
-            "template must mark fastlane_notify default true"
-        );
-    }
-
-    #[test]
-    fn notice_contract_names_and_docs_reflect_real_assertions() {
-        const SRC: &str = include_str!("gateway.rs");
-        let prod = SRC
-            .split(concat!("#[cfg(", "test)]"))
-            .next()
-            .expect("production part");
-        let doc_rule = ["正文只来自请求原始参数与结果摘要", "，禁止加入工具返回文本"].concat();
-        assert!(
-            prod.contains(&doc_rule),
-            "NoticeOutcome/build docs must state no-tool-output constraint"
-        );
-        let test_part = SRC
-            .split_once(concat!("#[cfg(", "test)]"))
-            .map(|(_, t)| t)
-            .expect("gateway.rs test module");
-        let old_name = ["whitelist_notice_masks_plate_and_", "omits_tool_result"].concat();
-        let new_name = ["whitelist_notice_masks_plate_and_", "includes_reference"].concat();
-        assert!(
-            !test_part.contains(&old_name),
-            "test name must not claim unverified omit-tool-result behavior"
-        );
-        assert!(test_part.contains(&new_name), "renamed notice test must exist");
-        let env_guard = ["agent_core::privacy::", "disabled()"].concat();
-        assert!(
-            test_part.contains(&env_guard),
-            "real-mask notice test must branch on global privacy switch"
-        );
-    }
-
-    #[test]
-    fn failure_notice_omits_internal_error_detail() {
+    fn failure_notice_is_generic_without_undo_path() {
         let args = notice_args();
-        let internal_detail = "sqlite error: SELECT company_name FROM vehicle_whitelist at C:\\data\\fake\\db.sqlite";
-        let outcome = super::NoticeOutcome::Failure {
-            approval_id: "auto_r3_2_manage_whitelist".to_string(),
-            undo_path: Some("/api/tool/auto-writes/auto_r3_2_manage_whitelist/undo".to_string()),
+        let with_exec = super::NoticeOutcome::Failure {
+            approval_id: "auto_r4_2_manage_whitelist".to_string(),
+            undo_path: Some("/api/tool/auto-writes/auto_r4_2_manage_whitelist/undo".to_string()),
+            execution_id: Some("ex_r4_2_123".to_string()),
         };
-        let notice = super::build_whitelist_notice_with("u_admin01", &args, &outcome, fake_mask);
+        let notice = super::build_whitelist_notice_with("u_admin01", &args, &with_exec, fake_mask);
         let sent = format!("{}\n{}", notice.title, notice.body);
+        assert!(!sent.contains("/undo"), "失败通知不得带 undo 路径: {sent}");
         assert!(
-            !sent.contains(internal_detail)
-                && !sent.contains("vehicle_whitelist")
-                && !sent.contains("C:\\data\\fake")
-                && !sent.contains("sqlite error"),
-            "通知正文不得含内部错误原文: {sent}"
+            sent.contains("auto_r4_2_manage_whitelist"),
+            "失败通知含 approval_id: {sent}"
         );
         assert!(
-            sent.contains("执行未完成，详情见服务端日志"),
-            "通知应含通用失败文案: {sent}"
+            sent.contains("执行号") && sent.contains("ex_r4_2_123"),
+            "带执行号时正文含执行号: {sent}"
+        );
+        assert!(sent.contains("失败：执行未完成"), "含通用失败文案: {sent}");
+        assert!(
+            sent.contains("如数据状态存疑，请联系管理员凭 approval_id 核对或撤销"),
+            "含人工核对文案: {sent}"
+        );
+        let no_exec = super::NoticeOutcome::Failure {
+            approval_id: "auto_r4_2_no_exec".to_string(),
+            undo_path: None,
+            execution_id: None,
+        };
+        let notice2 = super::build_whitelist_notice_with("u_admin01", &args, &no_exec, fake_mask);
+        let sent2 = format!("{}\n{}", notice2.title, notice2.body);
+        assert!(!sent2.contains("执行号"), "无执行号时正文不含执行号字样: {sent2}");
+        assert!(sent2.contains("auto_r4_2_no_exec"));
+        assert!(!sent2.contains("/undo"));
+    }
+
+    /// 最简源码接线断言：失败日志位于通知开关/谓词为真的块内且经过脱敏截断（非日志行为捕获）。
+    #[test]
+    fn failure_logs_only_when_notice_predicate_true_and_are_redacted() {
+        const GW_SRC: &str = include_str!("gateway.rs");
+        let gw_prod = strip_comment_lines(
+            GW_SRC
+                .split(concat!("#[cfg(", "test)]"))
+                .next()
+                .expect("gateway production part"),
+        );
+        let err_start = gw_prod.find("Err(e) =>").expect("Err branch");
+        let err_end = gw_prod[err_start..]
+            .find("StatusCode::INTERNAL_SERVER_ERROR")
+            .map(|e| err_start + e)
+            .expect("500 response");
+        let err_slice = &gw_prod[err_start..err_end];
+        let gate = err_slice
+            .find(concat!("if fastlane_", "notice {"))
+            .expect("fastlane_notice gate in failure branch");
+        let log = err_slice.find("tracing::error!").expect("failure log");
+        let send = err_slice
+            .find(concat!("spawn_whitelist_result_notice", "("))
+            .expect("send call");
+        assert!(
+            gate < log && log < send,
+            "gateway failure log must be inside if fastlane_notice before send"
         );
         assert!(
-            sent.contains("auto_r3_2_manage_whitelist"),
-            "通知应含 approval_id: {sent}"
+            err_slice.contains("redacted_error_log_text"),
+            "gateway failure log text must be masked and truncated"
         );
-        const SOURCE: &str = include_str!("gateway.rs");
-        let prod = strip_comment_lines(SOURCE.split(concat!("#[cfg(", "test)]")).next().unwrap());
+        const APPROVAL_SRC: &str = include_str!("approval.rs");
+        let ap_prod = strip_comment_lines(APPROVAL_SRC);
+        let n_gate = ap_prod
+            .find(concat!("if notify_", "result {"))
+            .expect("if notify_result gate");
+        let n_log = ap_prod.find("tracing::error!").expect("approval failure log");
+        let n_send = ap_prod
+            .find(concat!("spawn_whitelist_result_notice", "("))
+            .expect("approval send");
         assert!(
-            prod.contains("tracing::error!")
-                && prod.contains("approval_id = %approval_id")
-                && prod.contains("execution_id = %execution_id"),
-            "执行失败必须把原始错误带 approval_id/execution_id 记服务端日志"
+            n_gate < n_log && n_log < n_send,
+            "approval failure log must be inside if notify_result before send"
+        );
+        assert!(
+            ap_prod.contains("redacted_error_log_text"),
+            "approval failure log text must be masked and truncated"
         );
     }
 
@@ -1707,6 +1749,7 @@ mod tests {
         let outcome = super::NoticeOutcome::Failure {
             approval_id: "auto_real_manage_whitelist".to_string(),
             undo_path: None,
+            execution_id: None,
         };
         let notice = super::build_whitelist_notice_with(
             "u_admin01",

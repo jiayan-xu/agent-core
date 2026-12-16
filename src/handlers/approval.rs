@@ -190,8 +190,9 @@ pub(crate) fn is_gateway_approval_notice(
     p.session_id.starts_with("gateway/") || p.execution_id.is_some()
 }
 
-/// 驳回后是否向原调用方回发结果通知：通知判据 + 总开关 + 白名单工具。
-pub(crate) fn should_notify_rejected_approval(
+/// 人工审批结果通知判据（批准后执行完 / 驳回共用同一谓词）。
+/// R4 RED STUB：暂保留旧条件（缺 mode 与调用方名单校验），待实现五条件。
+pub(crate) fn should_notify_approval_result(
     p: &agent_core::approval::PendingApproval,
     cfg: &agent_core::gateway_approval::GatewayApprovalConfig,
 ) -> bool {
@@ -391,6 +392,7 @@ pub(crate) async fn handle_approval_respond(
                                 Err(_) => crate::handlers::gateway::NoticeOutcome::Failure {
                                     approval_id: notify_approval_id,
                                     undo_path: None,
+                                    execution_id: execution_id.clone(),
                                 },
                             };
                             crate::handlers::gateway::spawn_whitelist_result_notice(
@@ -405,7 +407,7 @@ pub(crate) async fn handle_approval_respond(
                 }
             }
         } else if let Some(p) = &pending {
-            if should_notify_rejected_approval(p, &agent.config.gateway_approval) {
+            if should_notify_approval_result(p, &agent.config.gateway_approval) {
                 crate::handlers::gateway::spawn_whitelist_result_notice(
                     Arc::clone(&agent),
                     agent.config.gateway_approval.clone(),
