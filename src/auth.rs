@@ -1925,6 +1925,33 @@ mod tray_bootstrap_tests {
         }
     }
 
+    /// 源码锚定：候选路径（lookup_budget = Some）的鉴权失败审计一律走 detached——
+    /// `authenticate_with_lookup_budget` 内不得直接同步调用 `auth_fail`（Denied 也
+    /// 不得等待远程 memory_observe），改由 `audit_auth_fail` 按预算分流。
+    #[test]
+    fn candidate_auth_fail_audit_never_blocks_on_remote_observe() {
+        let source: &str = include_str!("auth.rs");
+        let prod = source.split("#[cfg(test)]").next().expect("prod part");
+        let body = prod
+            .split("async fn authenticate_with_lookup_budget(")
+            .nth(1)
+            .expect("authenticate_with_lookup_budget")
+            .split("pub(crate) struct AuthContext")
+            .next()
+            .expect("auth body end anchor");
+        let sync_needle = concat!(".auth_fail(&agent_id", ", detail)");
+        assert_eq!(
+            body.matches(sync_needle).count(),
+            0,
+            "候选路径鉴权失败审计不得同步等待远程上报（须经 audit_auth_fail 分流）"
+        );
+        let helper_needle = concat!("audit_auth_fail(", "&a.audit_logger, lookup_budget");
+        assert!(
+            body.contains(helper_needle),
+            "鉴权失败审计须经 audit_auth_fail 按 lookup_budget 分流"
+        );
+    }
+
     /// 慢 4xx（延迟 150ms、预算 600ms）：候选请求必须仍拿到 memoria 的明确拒绝
     /// （401），不得因重试与退避耗尽预算被改写成 Unavailable 而放行引导。
     #[tokio::test]
