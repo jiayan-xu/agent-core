@@ -536,6 +536,38 @@ def _refresh_mask_cache():
     _MASK_CACHE["sorted_pairs"] = pairs
 
 
+def _unmask_pair(text, real, token):
+    """按统一规则还原单个 (真实值, token) 对（与 office_proxy 同规）。
+
+    1) 精确 token（带原括号）任意位置替换；
+    2) 「X」与 [X] 两种括号写法互认，任意位置；
+    3) 车牌类裸写法 车牌N：前后都不是 ASCII 数字时才还原；
+    4) 其它类别（公司/手机/证件）裸写法：仅整串 trim 后恰好等于它时还原。
+    """
+    text = text.replace(token, real)
+    inner = None
+    alt = None
+    if len(token) >= 2 and token[0] == "「" and token[-1] == "」":
+        inner = token[1:-1]
+        alt = "[" + inner + "]"
+    elif len(token) >= 2 and token[0] == "[" and token[-1] == "]":
+        inner = token[1:-1]
+        alt = "「" + inner + "」"
+    if not inner:
+        return text
+    if alt in text:
+        text = text.replace(alt, real)
+    if inner.startswith("车牌"):
+        # 前后都不是 ASCII 数字才还原（防「车牌13」吃掉「车牌137」的一段）
+        return re.sub(r"(?<![0-9])" + re.escape(inner) + r"(?![0-9])",
+                      lambda _m: real, text)
+    if inner.startswith(("公司", "手机", "证件")):
+        # 其它类别裸写法只认整串（trim 后），防「公司1楼」「手机1个」正文被误改
+        if text.strip() == inner:
+            return text.replace(inner, real)
+    return text
+
+
 def unmask_text(text, pairs=None):
     """入站反掩码：[车牌N] → 原文。pairs 传入时用缓存（递归内共享）。"""
     if not isinstance(text, str) or not text:
@@ -545,8 +577,7 @@ def unmask_text(text, pairs=None):
     if pairs is None:
         _, pairs = _load_unmask_map()
     for real, token in pairs:
-        if token in text:
-            text = text.replace(token, real)
+        text = _unmask_pair(text, real, token)
     return text
 
 
