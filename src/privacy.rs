@@ -96,12 +96,7 @@ fn marker_exists() -> bool {
     std::path::Path::new(r"C:\Users\user\.agent-core-mask-off").exists()
 }
 
-fn mask_map_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("AGENTCORE_MASK_FILE") {
-        if !p.trim().is_empty() {
-            return std::path::PathBuf::from(p);
-        }
-    }
+fn default_mask_map_path() -> std::path::PathBuf {
     #[cfg(test)]
     {
         // 测试构建绝不回落生产默认路径（其他模块单测也可能触达 persist_map）。
@@ -117,6 +112,22 @@ fn mask_map_path() -> std::path::PathBuf {
             .join("work")
             .join("pfaix_mask_map.json")
     }
+}
+
+/// 调试断言构建下暴露“环境变量未设时 mask_map_path 会用的默认路径”，
+/// 供测试二进制验证默认路径隔离（直接复用内部默认分支，不复制逻辑）。
+#[cfg(debug_assertions)]
+pub fn debug_default_mask_path() -> std::path::PathBuf {
+    default_mask_map_path()
+}
+
+fn mask_map_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("AGENTCORE_MASK_FILE") {
+        if !p.trim().is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    default_mask_map_path()
 }
 
 struct State {
@@ -1079,6 +1090,25 @@ mod tests {
             "临时目录 mask_map.json 应含合成车牌条目: {}; last={}",
             map_path.display(),
             last
+        );
+    }
+
+    #[test]
+    fn debug_default_mask_path_is_temp_not_production() {
+        let path = debug_default_mask_path();
+        let rendered = path.to_string_lossy().to_string();
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
         );
     }
 }
