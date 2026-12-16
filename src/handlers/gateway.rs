@@ -1513,24 +1513,36 @@ mod tests {
         );
     }
 
+    /// 源码接线断言：批准分支与驳回分支都引用同一个审批结果通知谓词和同一个发送函数。
+    /// 只锁接线，不验证运行时行为。
     #[test]
     fn human_fallback_notification_hooked_in_approval_respond() {
         const APPROVAL_SRC: &str = include_str!("approval.rs");
         let prod = strip_comment_lines(APPROVAL_SRC);
+        // 1 处定义加 2 处调用（批准分支、驳回分支）。
         let pred_calls = prod
-            .matches(concat!("should_notify_approval_result", "(p, "))
+            .matches("should_notify_approval_result(")
             .count();
         assert!(
-            pred_calls >= 2,
+            pred_calls >= 3,
             "approved and rejected branches must both use the shared result-notice predicate (count={pred_calls})"
         );
         let send_calls = prod
-            .matches(concat!("spawn_whitelist_result_notice", "("))
+            .matches("spawn_whitelist_result_notice(")
             .count();
         assert!(
             send_calls >= 2,
             "approved and rejected branches must both use the shared send function (count={send_calls})"
         );
+    }
+
+    /// 行为断言：失败日志文本经过脱敏入口并截断到 500 字符（与全局脱敏开关无关的截断部分）。
+    #[test]
+    fn redacted_error_log_text_truncates_to_500_chars() {
+        let long = "误".repeat(1200);
+        assert_eq!(super::redacted_error_log_text(&long).chars().count(), 500);
+        let short = "执行被拒绝";
+        assert_eq!(super::redacted_error_log_text(short), short);
     }
 
     #[test]
@@ -1567,9 +1579,11 @@ mod tests {
         assert!(!sent2.contains("/undo"));
     }
 
-    /// 最简源码接线断言：失败日志位于通知开关/谓词为真的块内且经过脱敏截断（非日志行为捕获）。
+    /// 源码接线断言（不是行为测试）：两处失败日志各自位于功能开启条件的块内，
+    /// 且日志文本经过 redacted_error_log_text。按「日志之后到发送函数之间」定位，
+    /// 不依赖首个 tracing::error! 出现在哪里。截断行为由上面的纯函数用例覆盖。
     #[test]
-    fn failure_logs_only_when_notice_predicate_true_and_are_redacted() {
+    fn failure_log_wiring_inside_notice_gate_source_assertion() {
         const GW_SRC: &str = include_str!("gateway.rs");
         let gw_prod = strip_comment_lines(
             GW_SRC
@@ -1577,46 +1591,39 @@ mod tests {
                 .next()
                 .expect("gateway production part"),
         );
-        let log_abs = gw_prod.find("tracing::error!").expect("failure log");
-        let err_start = gw_prod[..log_abs]
-            .rfind("Err(e) =>")
-            .expect("Err branch containing failure log");
-        let err_end = gw_prod[log_abs..]
-            .find("StatusCode::INTERNAL_SERVER_ERROR")
-            .map(|e| log_abs + e)
-            .expect("500 response");
-        let err_slice = &gw_prod[err_start..err_end];
-        let gate = err_slice
-            .find(concat!("if fastlane_", "notice {"))
-            .expect("fastlane_notice gate in failure branch");
-        let log = err_slice.find("tracing::error!").expect("failure log");
-        let send = err_slice
-            .find(concat!("spawn_whitelist_result_notice", "("))
-            .expect("send call");
+        let send = concat!("spawn_whitelist_result_notice", "(");
+        // 日志必须还在门控块内部：从门控那一行到日志之间，左花括号多于右花括号。
+        fn inside_gate(prod: &str, log_at: usize, gate: &str) -> bool {
+            match prod[..log_at].rfind(gate) {
+                Some(g) => {
+                    let between = &prod[g..log_at];
+                    between.matches('{').count() > between.matches('}').count()
+                }
+                None => false,
+            }
+        }
+        let wired = gw_prod.match_indices("tracing::error!").any(|(log_at, _)| {
+            gw_prod[log_at..].find(send).is_some_and(|rel| {
+                let seg = &gw_prod[log_at..log_at + rel + send.len()];
+                seg.contains("redacted_error_log_text")
+                    && inside_gate(&gw_prod, log_at, concat!("if fastlane_", "notice {"))
+            })
+        });
         assert!(
-            gate < log && log < send,
-            "gateway failure log must be inside if fastlane_notice before send"
-        );
-        assert!(
-            err_slice.contains("redacted_error_log_text"),
-            "gateway failure log text must be masked and truncated"
+            wired,
+            "gateway failure log must sit inside the if fastlane_notice block and use redacted_error_log_text"
         );
         const APPROVAL_SRC: &str = include_str!("approval.rs");
         let ap_prod = strip_comment_lines(APPROVAL_SRC);
-        let n_gate = ap_prod
-            .find(concat!("if notify_", "result {"))
-            .expect("if notify_result gate");
-        let n_log = ap_prod.find("tracing::error!").expect("approval failure log");
-        let n_send = ap_prod
-            .find(concat!("spawn_whitelist_result_notice", "("))
-            .expect("approval send");
+        let n_wired = ap_prod.match_indices("tracing::error!").any(|(log_at, _)| {
+            ap_prod[log_at..].find(send).is_some_and(|rel| {
+                let seg = &ap_prod[log_at..log_at + rel + send.len()];
+                seg.contains("redacted_error_log_text") && inside_gate(&ap_prod, log_at, "if notify_result {")
+            })
+        });
         assert!(
-            n_gate < n_log && n_log < n_send,
-            "approval failure log must be inside if notify_result before send"
-        );
-        assert!(
-            ap_prod.contains("redacted_error_log_text"),
-            "approval failure log text must be masked and truncated"
+            n_wired,
+            "approval failure log must sit inside the if notify_result block and use redacted_error_log_text"
         );
     }
 
@@ -1740,7 +1747,7 @@ mod tests {
         assert!(rejected.body.contains("ap_reject_1"), "{}", rejected.body);
     }
 
-    /// 真实脱敏专门用例：privacy 测试隔离已合并，测试构建只写临时目录。
+    /// 真实脱敏专门用例：privacy 测试隔离已合并，dev 与 test profile 的测试构建只写临时目录。
     /// 按全局脱敏开关断言：开启时脱敏；被关闭时回退原文（ADR 已披露，不静默跳过）。
     #[tokio::test]
     async fn whitelist_notice_real_privacy_masks_synthetic_plate() {

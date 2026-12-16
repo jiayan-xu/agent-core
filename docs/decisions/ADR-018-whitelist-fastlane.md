@@ -99,8 +99,9 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      - 通知判据 `is_gateway_approval_notice(p)`：`session_id` 以 `gateway/` 开头，
        或 `execution_id` 存在，二者满足其一即为真（批准与驳回通知均经
        `should_notify_approval_result` 间接使用）。
-     - **既有缺口（本分支不修，另案处理；随 `approvals` 表补 `execution_id` 与
-       `allowed_ns` 两列一并解决）**：
+     - **既有缺口（本分支不修，另案处理）**。处置路径。给 `approvals` 表补
+       `execution_id` 与 `allowed_ns` 两列，并把恢复执行判据改成看 `execution_id`，
+       可解决第 1 到 3 条。第 4 条与审批表无关，要单独修撤销接口。
        1. 调用方自定义会话号（不以 `gateway/` 开头）的网关审批单，批准后不会恢复执行；
           基线就是这样，与是否重启无关（重启 hydrate 后仍不恢复）。
        2. 重启后从审批权威表恢复出来的网关单缺 `allowed_ns` 与 `execution_id`；即使进了
@@ -116,10 +117,11 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      不带 undo 路径（撤销接口不校验执行状态，失败时通常会误引导反向写），结构上也不带
      内部错误原文；正文为「失败：执行未完成」+ `approval_id` + 有执行号时一行
      「执行号：<execution_id>」+ 结尾「如数据状态存疑，请联系管理员凭 approval_id 核对或
-     撤销」。原始 `call_tool_routed` 错误仅当通知条件为真时记服务端日志 `tracing::error!`
-     （快速通道失败仅在 `fastlane_notice=true` 时、审批恢复失败仅在
-     `should_notify_approval_result` 为真时；错误文本先过 `mask_notice_text` 再截断到
-     500 字符，不整段落盘），同步 500 响应里的错误保持原样。驳回原因来自审批人手输，
+     撤销」。原始 `call_tool_routed` 错误在功能开启时记服务端日志 `tracing::error!`
+     （快速通道失败在 `fastlane_notice=true` 时、审批恢复失败在
+     `should_notify_approval_result` 为真时）。日志的门控是总开关加路径条件，
+     不受 `fastlane_notify` 子开关控制，静音通知时失败日志照记。错误文本先过
+     `mask_notice_text` 再截断到 500 字符，不整段落盘。同步 500 响应里的错误保持原样。驳回原因来自审批人手输，
      保留（截断 200 字符 + 脱敏）。标题与正文各自过注入的脱敏函数：生产路径传
      `crate::privacy::mask_text`（与发给模型前同一函数），单测传假脱敏器；发送经可注入
      异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问网络/Memoria/生产路径。
@@ -187,8 +189,13 @@ handle_tool_execute
      命中 `管理员_u_admin01` 与 `xu_u_admin01`），只应给确认过命名规则的场景使用；
      空条目与只有 `*` 的条目忽略，为空时无人生效（fail-closed）。
   3. 通知内容泄漏：标题/正文依赖 `privacy::mask_text`；若全局 `AGENTCORE_MASK_DISABLE`
-     或关闭标记开启，脱敏会被显式停用（与现有出站脱敏同语义）。
+     或关闭标记开启，脱敏会被显式停用（与现有出站脱敏同语义）。失败日志走同一个
+     脱敏入口，全局脱敏关闭时日志里是错误原文的前 500 字符。
   4. 收件箱为拉取式，非实时触达；失败仅 warn，可观测需查日志/审计。
+  5. 会话号前缀是弱标记：通知判据与恢复执行判据都认 `gateway/` 前缀。聊天入口的
+     会话号由客户端自选，可以取到这个前缀。要把聊天来源的审批单误判成网关单，
+     还需要 agent-core 自身的身份恰好在 `fastlane_callers` 里。名单不要填 agent-core
+     自身的身份。根治靠审批表补列后改用 `execution_id` 判定。
 
 ## Non-Goals
 
