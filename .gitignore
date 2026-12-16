@@ -94,3 +94,5 @@ _local/
 # PFAiX 活页发布目录（跑批镜像产物，由 hhv-model publish_pfaix_pages.py 生成，不入库）
 pages/
 plugins/agentcore-mcp/tests/mask_audit_result.json 
+# 脱敏映射表（生产标识值，仅本地存在，不入库）
+pfaix_mask_map.json
