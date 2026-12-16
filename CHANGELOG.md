@@ -1,5 +1,40 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-16
+
+### 托盘本地引导鉴权（Memoria 不可达时服务编排可用）
+- **改动**：
+  - `src/mcp_client.rs`：新增 `McpCallError`（`Transport` / `Rpc`）与
+    `call_typed` / `call_json_typed`，`call` / `call_json` 委托后映射回原字符串
+    （错误文案逐字一致），现有调用方零改动。
+  - `src/auth.rs`：鉴权失败透出 `AuthFailure`（`NoIdentity` / `Denied` /
+    `Unavailable`），`get_allowed_ns` 传输失败归 `Unavailable`，JSON-RPC 错误 /
+    4xx / 畸形响应归 `Denied`。新增 `authorize_request`：当且仅当 `Unavailable`
+    且身份来自 HTTP 头（query 注入身份拒绝引导）、对端回环、`x-agent-id=tray-local`、
+    `x-agent-key` 与 `TRAY_AGENT_KEY` 常量时间相等、路径为服务编排受保护路由
+    （`/api/services/detail`、`/api/services/tick`、
+    `/api/services/{key}/start|stop|restart`）时放行，allowed_ns 为空且不写
+    `ns_cache`；`TRAY_AGENT_KEY` 未配置/为空时通道停用。放行打 WARN（path、
+    agent_id、原因 memoria 不可达）并记 `auth_bootstrap` 审计；`Unavailable`
+    的 `auth_fail` 审计文案改为「Memoria 不可达，未能校验身份」。引导候选
+    请求等待 Memoria 鉴权结论有时间预算 `TRAY_BOOTSTRAP_LOOKUP_BUDGET`（5s，
+    `authenticate_with` 参数 `lookup_budget: Option<Duration>`，`None` 不限时）：
+    预算只对 `get_allowed_ns` 查询本身套超时，预算内答复则以其结论为准（明确
+    拒绝仍 401），超预算未答复按不可达处理并走引导分支；有预算的候选查询只尝试
+    一次（`McpClient::call_json_typed_once`，无重试与退避，慢 4xx / 畸形响应不会
+    耗尽预算被改写成不可达）；查询之后的审计、缓存
+    与返回逻辑都在超时外执行，不会被取消改写；候选路径（有预算）上的审计写入
+    含 `Denied` 的 `auth_fail` 一律走 `auth_fail_detached` 不等待远程
+    `memory_observe`，非候选请求不加超时（仍走
+    `call_json_typed` 三次重试）且 `Denied` 审计保持同步等待远程上报。回环判定改用 `to_canonical()` 兼容
+    IPv4 映射地址 `::ffff:127.0.0.1`。
+  - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器；`AuditLogger` 拆出本地落盘与远程上报，新增 `record_event_detached` 把远程上报放入后台任务（失败丢弃），`auth_bootstrap` 与不可达分支的 `auth_fail_detached` 使用该路径不阻塞调用方；后台任务在飞数上限 8（`AtomicUsize` + RAII 归还，panic 也归还），超限只保留本地落盘、远程上报丢弃并打 60 秒节流 WARN。`src/auth.rs` 的无身份 / 鉴权失败 / 引导放行三处审计均先 clone `st.agent` 锁内 Option 再在锁外执行，不跨 await 持有全局锁。
+  - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。
+- **效果**：Memoria 挂掉时托盘可经 agent-core 重启/编排本机服务
+  （`POST /api/services/mem/restart` 不再 401）；Memoria 明确拒绝仍 401。
+- **动机**：2026-12-16 09:16 托盘重启 Memoria 401 事故（旧 `Err(_)` 把传输
+  不可达与明确拒绝混为一谈，一律 401）。
+
 ## 2026-08-30
 
 ### v0.10.1 · MCP 中文身份修复 + 审批台迭代收尾（fix 发版锚点）
