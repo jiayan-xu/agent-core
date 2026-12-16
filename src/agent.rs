@@ -4929,7 +4929,8 @@ impl AgentCore {
     /// 「按固废种类统计」）。这里先把语义明确的问法直接映射到对应的
     /// 确定性工具，命中才走快速通道，未命中回退原 nl_query 路径。
     fn direct_fast_tool(message: &str) -> Option<(String, serde_json::Value)> {
-        const PLATE_PROVINCES: &str = "京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼";
+        // 与 privacy::PROVINCES 共享同一省份表（31 个），避免两处分叉
+        const PLATE_PROVINCES: &str = crate::privacy::PROVINCES;
         const COMPANIES: &[&str] = &[
             "天越", "理文", "克劳丽", "利合", "苏新", "华衍", "金源", "雷博尔",
             "佳士能", "东升", "达裕", "苏水中法", "城西",
@@ -5683,13 +5684,12 @@ impl AgentCore {
     /// 否则「皖 NB7691 和 鲁 H736A7」这种空格分隔车牌会数不到，多牌守卫失效。
     fn count_plates(msg: &str) -> usize {
         let chars: Vec<char> = msg.chars().collect();
-        // 车牌省份字集合（31 省级简称）。ocr-review bug·low(v19)+bug·medium(v20)：既排除「编号」
+        // 车牌省份字集合与 privacy::PROVINCES 共享同一来源（31 个省级简称）。
+        // ocr-review bug·low(v19)+bug·medium(v20)：既排除「编号」
         // 等非省份字（防编号 token 误计），又不误伤「查皖A」「问鲁B」等查询动词前的真实车牌
         // （v19 用前邻 CJK 边界会因「查」非连接词而漏计「皖A」→ 多牌守卫失效）。
         fn is_province_char(c: char) -> bool {
-            matches!(c, '京' | '津' | '沪' | '渝' | '冀' | '豫' | '云' | '辽' | '黑' | '湘'
-                | '皖' | '鲁' | '新' | '苏' | '浙' | '赣' | '鄂' | '桂' | '甘' | '晋'
-                | '蒙' | '陕' | '吉' | '闽' | '贵' | '粤' | '青' | '藏' | '川' | '宁' | '琼')
+            crate::privacy::PROVINCES.contains(c)
         }
         let mut count = 0usize;
         let mut i = 0;
