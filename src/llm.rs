@@ -2080,6 +2080,14 @@ impl LlmClient {
                 }
                 let data = &line[6..];
                 if data == "[DONE]" {
+                    let tail = think_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+                    }
+                    let tail = text_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::TextEvt { content: tail });
+                    }
                     let _ = sender.send(SseEvent::DoneEvt);
                     return Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text));
                 }
@@ -2135,6 +2143,14 @@ impl LlmClient {
             }
         }
 
+        let tail = think_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+        }
+        let tail = text_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::TextEvt { content: tail });
+        }
         let _ = sender.send(SseEvent::DoneEvt);
         Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text))
     }
@@ -2710,5 +2726,64 @@ mod sanitize_messages_tests {
         assert_eq!(u2.effective_total(), 150);
         let u3 = LlmUsage { prompt_tokens: u64::MAX, completion_tokens: u64::MAX, total_tokens: 0 };
         assert_eq!(u3.effective_total(), u64::MAX); // saturating 不溢出
+    }
+}
+
+#[cfg(test)]
+mod stream_flush_tests {
+    fn strip_comment_lines(src: &str) -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn stream_flushes_unmaskers_before_done() {
+        const SOURCE: &str = include_str!("llm.rs");
+        let prod_owned = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
+        let think_needle = concat!("think_unmasker", ".flush()");
+        let text_needle = concat!("text_unmasker", ".flush()");
+        let done_needle = concat!("SseEvent::", "DoneEvt");
+        let think_positions: Vec<usize> = prod
+            .match_indices(think_needle)
+            .map(|(i, _)| i)
+            .collect();
+        let text_positions: Vec<usize> = prod.match_indices(text_needle).map(|(i, _)| i).collect();
+        let done_positions: Vec<usize> = prod.match_indices(done_needle).map(|(i, _)| i).collect();
+        assert!(
+            think_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush think_unmasker, got {}",
+            think_positions.len()
+        );
+        assert!(
+            text_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush text_unmasker, got {}",
+            text_positions.len()
+        );
+        assert!(done_positions.len() >= 2, "expected two DoneEvt sites");
+        let first_done = done_positions[0];
+        assert!(
+            think_positions[0] < first_done && text_positions[0] < first_done,
+            "[DONE] branch must flush before DoneEvt"
+        );
+        let last_done = *done_positions.last().unwrap();
+        assert!(
+            think_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush think_unmasker before DoneEvt"
+        );
+        assert!(
+            text_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush text_unmasker before DoneEvt"
+        );
     }
 }
