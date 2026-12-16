@@ -473,7 +473,11 @@ fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
 }
 
 /// 纯函数核心：按给定映射表做反掩码（测试可用本地映射表隔离全局 STATE）。
-fn unmask_with_map(map: &BTreeMap<String, String>, text: &str) -> Option<String> {
+fn unmask_with_map(
+    map: &BTreeMap<String, String>,
+    text: &str,
+    _bare: bool,
+) -> Option<String> {
     let mut s = text.to_string();
     let mut changed = false;
     // 长值优先替换（防「车牌1」是「车牌10」的前缀）
@@ -523,7 +527,7 @@ pub fn unmask_text(text: &str) -> Option<String> {
         return None;
     }
     let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    unmask_with_map(&guard.map, text)
+    unmask_with_map(&guard.map, text, true)
 }
 
 /// 便宜的启发式门控：文本是否可能含任一类 PII（供 sanitize_messages 零克隆
@@ -592,20 +596,22 @@ impl StreamUnmasker {
     pub fn new() -> Self {
         Self { carry: String::new() }
     }
-    pub fn push(&mut self, chunk: &str) -> String {
+    /// 测试接缝：与 `push` 同一实现，映射表由参数注入（`push` 传全局映射）。
+    fn push_with_map(&mut self, chunk: &str, map: &BTreeMap<String, String>) -> String {
         if chunk.is_empty() {
             return String::new();
         }
         self.carry.push_str(chunk);
         let mut s = std::mem::take(&mut self.carry);
-        if let Some(u) = unmask_text(&s) {
-            s = u;
+        if !disabled() {
+            if let Some(u) = unmask_with_map(map, &s, false) {
+                s = u;
+            }
         }
         // 尾部 holdback：s 的某后缀是已知 token 的真前缀 → 留待下轮
         let hold_chars = {
-            let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
             let mut best = 0usize;
-            for tok in guard.map.values() {
+            for tok in map.values() {
                 let tc: Vec<char> = tok.chars().collect();
                 for k in (1..tc.len()).rev() {
                     if k <= best {
@@ -632,9 +638,24 @@ impl StreamUnmasker {
         }
         s
     }
-    pub fn flush(&mut self) -> String {
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        self.push_with_map(chunk, &guard.map)
+    }
+    /// 测试接缝：与 `flush` 同一实现，映射表由参数注入（`flush` 传全局映射）。
+    fn flush_with_map(&mut self, map: &BTreeMap<String, String>) -> String {
         let s = std::mem::take(&mut self.carry);
-        unmask_text(&s).unwrap_or(s)
+        if disabled() {
+            return s;
+        }
+        unmask_with_map(map, &s, true).unwrap_or(s)
+    }
+    pub fn flush(&mut self) -> String {
+        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        self.flush_with_map(&guard.map)
     }
 }
 
@@ -754,7 +775,7 @@ mod tests {
     }
 
     fn unmask_in(map: &BTreeMap<String, String>, s: &str) -> String {
-        unmask_with_map(map, s).unwrap_or_else(|| s.to_string())
+        unmask_with_map(map, s, true).unwrap_or_else(|| s.to_string())
     }
 
     #[test]
@@ -803,5 +824,53 @@ mod tests {
         assert_eq!(unmask_in(&map, "手机1"), "测试手机号");
         assert_eq!(unmask_in(&map, "[公司12]"), "示例环境");
         assert_eq!(unmask_in(&map, "「公司12」"), "示例环境");
+    }
+
+    #[test]
+    fn unmask_bare_flag_controls_bare_forms_but_not_brackets() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+            ("示例环境科技有限公司", "「公司1」"),
+        ]);
+        assert_eq!(unmask_with_map(&map, "车牌13", false), None);
+        assert_eq!(
+            unmask_with_map(&map, "车牌137", true),
+            Some("苏B22222".to_string())
+        );
+        assert_eq!(
+            unmask_with_map(&map, "[车牌137]", false),
+            Some("苏B22222".to_string())
+        );
+        assert_eq!(unmask_with_map(&map, "[车牌13", false), None);
+        assert_eq!(unmask_with_map(&map, "公司1", false), None);
+        assert_eq!(
+            unmask_with_map(&map, "公司1", true),
+            Some("示例环境科技有限公司".to_string())
+        );
+    }
+
+    #[test]
+    fn stream_push_skips_bare_rules_while_flush_applies_them() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+        ]);
+        // push 路径半截裸写法不得按「车牌13」误还原成另一辆车
+        let mut u = StreamUnmasker::new();
+        assert_eq!(u.push_with_map("车牌13", &map), "车牌13");
+        // 闭合方括号 token 在 push 路径照常还原
+        let mut u2 = StreamUnmasker::new();
+        assert_eq!(u2.push_with_map("[车牌137]", &map), "苏B22222");
+        // flush 路径（bare = true）可做裸写法还原
+        let mut u3 = StreamUnmasker {
+            carry: "车牌137".to_string(),
+        };
+        assert_eq!(u3.flush_with_map(&map), "苏B22222");
+        let company_map = local_map(&[("示例环境科技有限公司", "「公司1」")]);
+        let mut u4 = StreamUnmasker {
+            carry: "公司1".to_string(),
+        };
+        assert_eq!(u4.flush_with_map(&company_map), "示例环境科技有限公司");
     }
 }
