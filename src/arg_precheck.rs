@@ -10,7 +10,6 @@ use serde_json::Value;
 pub(crate) use agent_core::gateway_approval::norm_str_value;
 
 const PLACEHOLDER_KINDS: [&str; 4] = ["车牌", "公司", "手机", "证件"];
-const WHITELIST_TOOL: &str = "manage_whitelist";
 const WHITELIST_ACTIONS: [&str; 5] = [
     "query",
     "add",
@@ -34,9 +33,9 @@ impl ArgProblem {
     }
 }
 
-/// 白名单工具名匹配：忽略首尾空白与 ASCII 大小写。
+/// 白名单工具名匹配：复用 gateway_approval 共享谓词，避免多处内联比较分叉。
 fn is_whitelist_tool(tool: &str) -> bool {
-    tool.trim().eq_ignore_ascii_case(WHITELIST_TOOL)
+    agent_core::gateway_approval::is_whitelist_tool_name(tool)
 }
 
 /// 一次报全所有问题，便于调用方一次改对。
