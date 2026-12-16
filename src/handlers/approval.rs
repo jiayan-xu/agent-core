@@ -305,6 +305,12 @@ pub(crate) async fn handle_approval_respond(
                     let tool_name_gw = p.tool_name.clone();
                     let execution_id = p.execution_id.clone();
                     let agent_clone = Arc::clone(&agent);
+                    // 快速通道人工回落：批准执行完 / 驳回后都通知原调用方（开关关闭时不发）
+                    let notify_cfg = agent.config.gateway_approval.clone();
+                    let notify_to = p.requester_id.clone();
+                    let notify_args = p.arguments.clone();
+                    let notify_tool = p.tool_name.clone();
+                    let notify_approval_id = p.approval_id.clone();
                     tokio::spawn(async move {
                         // 与 chat 恢复执行同语义：注入 confirmed=true（受控写红线）
                         let mut exec_args = exec_args;
@@ -337,8 +343,45 @@ pub(crate) async fn handle_approval_respond(
                                 ),
                             }
                         }
+                        if notify_cfg.whitelist_fastlane
+                            && agent_core::gateway_approval::is_whitelist_tool_name(&notify_tool)
+                        {
+                            let outcome = match &result {
+                                Ok(_) => crate::handlers::gateway::NoticeOutcome::Success {
+                                    approval_id: notify_approval_id,
+                                    undo_path: None,
+                                },
+                                Err(e) => crate::handlers::gateway::NoticeOutcome::Failure {
+                                    approval_id: notify_approval_id,
+                                    reason: e.clone(),
+                                },
+                            };
+                            crate::handlers::gateway::spawn_whitelist_result_notice(
+                                Arc::clone(&agent_clone),
+                                notify_cfg,
+                                notify_to,
+                                notify_args,
+                                outcome,
+                            );
+                        }
                     });
                 }
+            }
+        } else if let Some(p) = &pending {
+            if p.session_id.starts_with("gateway/")
+                && agent.config.gateway_approval.whitelist_fastlane
+                && agent_core::gateway_approval::is_whitelist_tool_name(&p.tool_name)
+            {
+                crate::handlers::gateway::spawn_whitelist_result_notice(
+                    Arc::clone(&agent),
+                    agent.config.gateway_approval.clone(),
+                    p.requester_id.clone(),
+                    p.arguments.clone(),
+                    crate::handlers::gateway::NoticeOutcome::Rejected {
+                        approval_id: p.approval_id.clone(),
+                        reason: body.reason.clone(),
+                    },
+                );
             }
         }
 
