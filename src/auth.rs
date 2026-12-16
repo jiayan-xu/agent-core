@@ -320,23 +320,115 @@ pub(crate) struct AuthContext {
 
 /// 请求级鉴权入口（auth_middleware 唯一调用点；测试可直接调用）。
 ///
-/// 目前等价于 authenticate_with：失败原因已分类透出，但本地引导通道尚未接线
-/// （行为与改动前一致）。`path`/`peer` 为引导通道判定的边界输入，保留签名。
+/// 本地引导通道（2026-12-16）：当且仅当 Memoria 传输不可达（Unavailable）且
+/// 对端回环 / x-agent-id=tray-local / x-agent-key 等于 TRAY_AGENT_KEY /
+/// 路径为服务编排受保护路由全部成立时放行，allowed_ns 为空且不写 ns_cache。
+/// Memoria 明确拒绝（Denied）绝不触发引导。
 pub(crate) async fn authorize_request(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
     path: &str,
     peer: Option<std::net::IpAddr>,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
-    let _ = (path, peer);
     match authenticate_with(headers, st, xtag_require_key()).await {
         Ok(ok) => Ok(ok),
-        Err(e) => match e.failure {
-            AuthFailure::NoIdentity | AuthFailure::Denied | AuthFailure::Unavailable => {
-                Err(e.response)
+        Err(e) => {
+            if e.failure == AuthFailure::Unavailable && tray_bootstrap_allowed(headers, path, peer)
+            {
+                tracing::warn!(
+                    target: "auth",
+                    path = %path,
+                    agent_id = TRAY_BOOTSTRAP_AGENT_ID,
+                    reason = "memoria 不可达",
+                    "本地引导通道放行：memoria 不可达，tray-local 经回环调用服务编排路由"
+                );
+                if let Some(ref a) = *st.agent.lock().await {
+                    a.audit_logger
+                        .auth_bootstrap(
+                            TRAY_BOOTSTRAP_AGENT_ID,
+                            &format!("path={path} reason=memoria_unreachable"),
+                        )
+                        .await;
+                }
+                // allowed_ns 为空且不写 ns_cache：引导权限只覆盖服务编排受保护路由
+                // 的中间件放行，不形成可缓存的命名空间授予。
+                return Ok((TRAY_BOOTSTRAP_AGENT_ID.to_string(), Vec::new(), false));
             }
-        },
+            Err(e.response)
+        }
     }
+}
+
+const TRAY_BOOTSTRAP_AGENT_ID: &str = "tray-local";
+
+/// 常量时间等值比较（等长时逐字节异或累积；长度不同直接 false）。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 服务编排受保护路由（routes.rs protected 组）：
+/// `/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
+fn is_tray_service_route(path: &str) -> bool {
+    if path == "/api/services/detail" || path == "/api/services/tick" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/services/") else {
+        return false;
+    };
+    let mut segs = rest.split('/');
+    let (Some(key), Some(action), None) = (segs.next(), segs.next(), segs.next()) else {
+        return false;
+    };
+    !key.is_empty() && matches!(action, "start" | "stop" | "restart")
+}
+
+/// 托盘本地引导通道条件（全部满足才为真；`TRAY_AGENT_KEY` 未配置或为空 → 停用 fail-closed）：
+/// 对端回环 + `x-agent-id` 严格等于 `tray-local` + `x-agent-key` 常量时间等于
+/// `TRAY_AGENT_KEY` + 路径属于服务编排受保护路由。
+fn tray_bootstrap_allowed(
+    headers: &axum::http::HeaderMap,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+) -> bool {
+    let Some(ip) = peer else {
+        return false;
+    };
+    if !ip.is_loopback() {
+        return false;
+    }
+    if !is_tray_service_route(path) {
+        return false;
+    }
+    let header_id = headers
+        .get("x-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_id != TRAY_BOOTSTRAP_AGENT_ID {
+        return false;
+    }
+    let Ok(expected) = std::env::var("TRAY_AGENT_KEY") else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let header_key = headers
+        .get("x-agent-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_key.is_empty() {
+        return false;
+    }
+    constant_time_eq(header_key, expected)
 }
 
 /// 统一鉴权中间件。成功时把身份写入 extension；失败直接返回 401。
@@ -1120,5 +1212,39 @@ mod tray_bootstrap_tests {
         fake.set_transport_fail("get_allowed_ns");
         let headers = tray_headers("tray-local", Some(TEST_KEY));
         assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+    }
+
+    #[test]
+    fn service_route_matcher_is_strict() {
+        for p in [
+            "/api/services/detail",
+            "/api/services/tick",
+            "/api/services/mem/start",
+            "/api/services/mem/stop",
+            "/api/services/mem/restart",
+        ] {
+            assert!(is_tray_service_route(p), "should allow: {p}");
+        }
+        for p in [
+            "/api/chat",
+            "/api/services",
+            "/api/services/",
+            "/api/services/mem",
+            "/api/services/mem/restart/",
+            "/api/services/mem/restart/extra",
+            "/api/services//restart",
+            "/api/services/mem/other",
+            "/api/services/detail/x",
+        ] {
+            assert!(!is_tray_service_route(p), "should reject: {p}");
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_basic() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "ab"));
+        assert!(constant_time_eq("", ""));
     }
 }

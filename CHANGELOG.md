@@ -1,5 +1,27 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-16
+
+### 托盘本地引导鉴权（Memoria 不可达时服务编排可用）
+- **改动**：
+  - `src/mcp_client.rs`：新增 `McpCallError`（`Transport` / `Rpc`）与
+    `call_typed` / `call_json_typed`，`call` / `call_json` 委托后映射回原字符串
+    （错误文案逐字一致），现有调用方零改动。
+  - `src/auth.rs`：鉴权失败透出 `AuthFailure`（`NoIdentity` / `Denied` /
+    `Unavailable`），`get_allowed_ns` 传输失败归 `Unavailable`，JSON-RPC 错误 /
+    4xx / 畸形响应归 `Denied`。新增 `authorize_request`：当且仅当 `Unavailable`
+    且对端回环、`x-agent-id=tray-local`、`x-agent-key` 与 `TRAY_AGENT_KEY` 常量
+    时间相等、路径为服务编排受保护路由（`/api/services/detail`、
+    `/api/services/tick`、`/api/services/{key}/start|stop|restart`）时放行，
+    allowed_ns 为空且不写 `ns_cache`；`TRAY_AGENT_KEY` 未配置/为空时通道停用。
+    放行打 WARN（path、agent_id、原因 memoria 不可达）并记 `auth_bootstrap` 审计。
+  - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器。
+  - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。
+- **效果**：Memoria 挂掉时托盘可经 agent-core 重启/编排本机服务
+  （`POST /api/services/mem/restart` 不再 401）；Memoria 明确拒绝仍 401。
+- **动机**：2026-12-16 09:16 托盘重启 Memoria 401 事故（旧 `Err(_)` 把传输
+  不可达与明确拒绝混为一谈，一律 401）。
+
 ## 2026-08-30
 
 ### v0.10.1 · MCP 中文身份修复 + 审批台迭代收尾（fix 发版锚点）

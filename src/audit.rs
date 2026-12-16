@@ -318,6 +318,19 @@ impl AuditLogger {
         .await;
     }
 
+    /// 本地引导鉴权放行（2026-12-16）：memoria 不可达时托盘经回环调用服务编排路由。
+    pub async fn auth_bootstrap(&self, agent_id: &str, detail: &str) {
+        self.record_event(AuditEvent {
+            ts: now_ts(),
+            trace_id: new_trace_id(),
+            agent_id: agent_id.to_string(),
+            session_id: None,
+            event_type: AuditEventType::Custom("auth_bootstrap".to_string()),
+            detail: detail.to_string(),
+        })
+        .await;
+    }
+
     pub async fn boundary_deny(
         &self,
         agent_id: &str,
