@@ -1536,6 +1536,19 @@ mod tests {
         );
     }
 
+    /// 行为断言：失败日志文本经过真实脱敏入口。全局脱敏开启时合成车牌不出现；
+    /// 被关闭时回退原文（与通知正文同一语义）。测试构建只写临时目录。
+    #[test]
+    fn redacted_error_log_text_masks_synthetic_plate_when_enabled() {
+        let out = super::redacted_error_log_text("写入失败 苏B12345");
+        if agent_core::privacy::disabled() {
+            assert!(out.contains("苏B12345"), "全局脱敏关闭时应回退原文: {out}");
+        } else {
+            assert!(!out.contains("苏B12345"), "失败日志文本不得含合成车牌: {out}");
+            assert!(out.contains("「车牌"), "车牌应替换为脱敏占位符: {out}");
+        }
+    }
+
     /// 行为断言：失败日志文本经过脱敏入口并截断到 500 字符（与全局脱敏开关无关的截断部分）。
     #[test]
     fn redacted_error_log_text_truncates_to_500_chars() {
@@ -1579,9 +1592,10 @@ mod tests {
         assert!(!sent2.contains("/undo"));
     }
 
-    /// 源码接线断言（不是行为测试）：两处失败日志各自位于功能开启条件的块内，
-    /// 且日志文本经过 redacted_error_log_text。按「日志之后到发送函数之间」定位，
-    /// 不依赖首个 tracing::error! 出现在哪里。截断行为由上面的纯函数用例覆盖。
+    /// 源码接线断言（不是行为测试，也不做花括号配对）：两处失败日志各自位于功能开启
+    /// 条件的块内，且日志调用用到 redacted_error_log_text。按「日志之后到发送函数之间」
+    /// 定位，不依赖首个 tracing::error! 出现在哪里。它是粗粒度的接线检查，防不住兄弟块
+    /// 与大规模重排。脱敏与截断的行为由上面两个纯函数用例覆盖。
     #[test]
     fn failure_log_wiring_inside_notice_gate_source_assertion() {
         const GW_SRC: &str = include_str!("gateway.rs");

@@ -39,7 +39,8 @@ pub struct GatewayApprovalConfig {
     pub fastlane_callers: Vec<String>,
     /// 结果通知子开关（默认 true）：直通执行结果与人工审批结果的通知都受它控制；
     /// 仅总开关开启且 mode 为 llm_auto 时有意义；false 时静音通知但保留直通执行。
-    /// 失败日志只受总开关控制，不受这个子开关控制。
+    /// 失败日志的门控随总开关与所在路径的条件（mode、名单、工具、审批单来源），
+    /// 不受这个子开关控制。
     #[serde(default = "default_fastlane_notify")]
     pub fastlane_notify: bool,
 }
