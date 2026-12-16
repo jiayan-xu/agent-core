@@ -413,7 +413,9 @@ fn tray_bootstrap_allowed(
     let Some(ip) = peer else {
         return false;
     };
-    if !ip.is_loopback() {
+    // IPv4 映射的 IPv6 地址（如 ::ffff:127.0.0.1）需先规范化为 IPv4 再判回环：
+    // `IpAddr::is_loopback()` 对 `::ffff:127.0.0.1` 返回 false。
+    if !ip.to_canonical().is_loopback() {
         return false;
     }
     if !is_tray_service_route(path) {
