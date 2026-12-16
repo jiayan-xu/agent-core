@@ -1607,4 +1607,22 @@ mod tray_bootstrap_tests {
             })
         );
     }
+
+    /// 回环判定兼容 IPv4 映射地址：`::ffff:127.0.0.1` 放行，
+    /// `::ffff:10.0.0.1` 拒绝（`IpAddr::is_loopback` 对映射地址返回 false）。
+    #[test]
+    fn loopback_peer_accepts_ipv4_mapped_addresses() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped loopback");
+        assert!(
+            tray_bootstrap_allowed(&headers, SERVICE_ROUTE, Some(mapped_loopback), false),
+            "::ffff:127.0.0.1 必须按回环放行"
+        );
+        let mapped_remote: IpAddr = "::ffff:10.0.0.1".parse().expect("mapped remote");
+        assert!(
+            !tray_bootstrap_allowed(&headers, SERVICE_ROUTE, Some(mapped_remote), false),
+            "::ffff:10.0.0.1 不是回环，必须拒绝"
+        );
+    }
 }
