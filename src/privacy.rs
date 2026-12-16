@@ -422,26 +422,29 @@ pub fn mask_text(text: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
+/// 纯函数核心：按给定映射表做反掩码（测试可用本地映射表隔离全局 STATE）。
+fn unmask_with_map(map: &BTreeMap<String, String>, text: &str) -> Option<String> {
+    let mut s = text.to_string();
+    let mut changed = false;
+    // 长值优先替换（防「车牌1」是「车牌10」的前缀）
+    let mut pairs: Vec<(&String, &String)> = map.iter().map(|(k, v)| (k, v)).collect();
+    pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
+    for (real, tok) in pairs {
+        if s.contains(tok.as_str()) {
+            s = s.replace(tok.as_str(), real);
+            changed = true;
+        }
+    }
+    if changed { Some(s) } else { None }
+}
+
 /// 反掩码：有改写返回 Some(新串)。
 pub fn unmask_text(text: &str) -> Option<String> {
     if text.is_empty() || disabled() {
         return None;
     }
-    let mut s = text.to_string();
-    let mut changed = false;
-    {
-        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        // 长值优先替换（防「车牌1」是「车牌10」的前缀）
-        let mut pairs: Vec<(&String, &String)> = guard.map.iter().map(|(k, v)| (k, v)).collect();
-        pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
-        for (real, tok) in pairs {
-            if s.contains(tok.as_str()) {
-                s = s.replace(tok.as_str(), real);
-                changed = true;
-            }
-        }
-    }
-    if changed { Some(s) } else { None }
+    let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    unmask_with_map(&guard.map, text)
 }
 
 /// 便宜的启发式门控：文本是否可能含任一类 PII（供 sanitize_messages 零克隆
@@ -662,5 +665,64 @@ mod tests {
         unmask_value(&mut v);
         assert_eq!(v["plate"], "苏E88888");
         assert_eq!(v["nested"]["list"][0], "苏E88888");
+    }
+
+    fn local_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(real, tok)| (real.to_string(), tok.to_string()))
+            .collect()
+    }
+
+    fn unmask_in(map: &BTreeMap<String, String>, s: &str) -> String {
+        unmask_with_map(map, s).unwrap_or_else(|| s.to_string())
+    }
+
+    #[test]
+    fn unmask_tolerates_bracket_variants_and_bare_plate_form() {
+        let map = local_map(&[("苏B12345", "「车牌137」")]);
+        // 既有行为保留：书名号整串还原
+        assert_eq!(unmask_in(&map, "「车牌137」"), "苏B12345");
+        // 方括号写法互认（任意位置）
+        assert_eq!(unmask_in(&map, "[车牌137]"), "苏B12345");
+        assert_eq!(
+            unmask_in(&map, "车牌：[车牌137] 进场"),
+            "车牌：苏B12345 进场"
+        );
+        // 裸车牌写法在句中还原
+        assert_eq!(unmask_in(&map, "车牌：车牌137"), "车牌：苏B12345");
+        // 裸车牌前后紧贴 ASCII 数字时不还原
+        assert_eq!(unmask_in(&map, "1车牌137"), "1车牌137");
+        assert_eq!(unmask_in(&map, "车牌1378"), "车牌1378");
+        assert_eq!(unmask_in(&map, "2车牌1379"), "2车牌1379");
+    }
+
+    #[test]
+    fn unmask_longest_token_wins_and_respects_digit_boundaries() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+        ]);
+        assert_eq!(unmask_in(&map, "车牌137"), "苏B22222");
+        assert_eq!(unmask_in(&map, "车牌13"), "苏B11111");
+        // 只有短 token 时，不误吃更长数字的前缀
+        let map13 = local_map(&[("苏B11111", "「车牌13」")]);
+        assert_eq!(unmask_in(&map13, "车牌137"), "车牌137");
+    }
+
+    #[test]
+    fn unmask_non_plate_bare_only_when_whole_trimmed_string() {
+        let map = local_map(&[
+            ("示例环境科技有限公司", "「公司1」"),
+            ("示例环境", "「公司12」"),
+            ("测试手机号", "「手机1」"),
+            ("测试证件号", "「证件1」"),
+        ]);
+        assert_eq!(unmask_in(&map, "公司12点来"), "公司12点来");
+        assert_eq!(unmask_in(&map, "手机1个"), "手机1个");
+        assert_eq!(unmask_in(&map, "公司1"), "示例环境科技有限公司");
+        assert_eq!(unmask_in(&map, "手机1"), "测试手机号");
+        assert_eq!(unmask_in(&map, "[公司12]"), "示例环境");
+        assert_eq!(unmask_in(&map, "「公司12」"), "示例环境");
     }
 }
