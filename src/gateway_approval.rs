@@ -339,14 +339,54 @@ pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
     Some((auto, reason))
 }
 
+/// 参数归一化（对齐 dashboard `WhitelistSkill._norm_str`，预检与撤销参数共用）：
+/// str -> strip；list/tuple -> 各元素 str(x).strip() 拼接非空项；None -> ""；
+/// 其余 -> str(v).strip()。
+pub fn norm_str_value(v: Option<&serde_json::Value>) -> String {
+    fn python_str(v: &serde_json::Value) -> String {
+        match v {
+            serde_json::Value::Null => "None".to_string(),
+            serde_json::Value::Bool(b) => {
+                if *b {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => v.to_string(),
+        }
+    }
+    match v {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                let piece = python_str(item);
+                let t = piece.trim();
+                if !t.is_empty() {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        Some(other) => python_str(other).trim().to_string(),
+    }
+}
+
 /// 改前状态抓取：返回 (before_state, undo_args)。
 /// 首批仅 manage_whitelist（行级可逆）；其余自动区工具返回 None（不可撤销但可审计）。
 pub fn build_undo_for(tool: &str, executed_args: &serde_json::Value, before: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     if !tool.trim().eq_ignore_ascii_case("manage_whitelist") {
         return None;
     }
-    let action = executed_args.get("action").and_then(|a| a.as_str())?.to_lowercase();
-    let plate = executed_args.get("plate").and_then(|p| p.as_str())?.to_string();
+    let action = norm_str_value(executed_args.get("action")).to_lowercase();
+    let plate = norm_str_value(executed_args.get("plate"));
+    if plate.is_empty() {
+        return None;
+    }
     match action.as_str() {
         // add 的逆按 before 分支：改前已存在（覆盖写）→ 恢复原 company/waste_type；
         // 改前不存在（纯新增）→ remove 软删。ocr 审查 high：无条件 remove 会误删

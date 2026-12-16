@@ -437,7 +437,12 @@ pub(crate) async fn handle_tool_execute_get(
 
 /// 从 args 取规范化 plate（纯函数，便于单测；与 arg_precheck 归一化同口径）。
 fn normalized_plate_from_args(args: &serde_json::Value) -> Option<String> {
-    args.get("plate")?.as_str().map(|s| s.to_string())
+    let normalized = crate::arg_precheck::norm_str_value(args.get("plate"));
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
 }
 
 /// T1 工具改前状态抓取（撤销依据）。首批 manage_whitelist 行级；其余 None。
@@ -447,7 +452,9 @@ async fn capture_before_state(
     args: &serde_json::Value,
     allowed_ns: &[String],
 ) -> Option<serde_json::Value> {
-    if !tool.trim().eq_ignore_ascii_case("manage_whitelist") {
+    // 自动批准路径仅在 AutoPolicy::in_auto_zone 放行后调用本函数；in_auto_zone
+    // 不 trim 工具名，带首尾空白的变体不可达，故这里只保留大小写不敏感比较。
+    if !tool.eq_ignore_ascii_case("manage_whitelist") {
         return None;
     }
     let plate = normalized_plate_from_args(args)?;
