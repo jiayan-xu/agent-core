@@ -335,12 +335,53 @@ pub(crate) async fn authorize_request(
     peer: Option<std::net::IpAddr>,
     identity_from_query: bool,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
-    match authenticate_with(headers, st, xtag_require_key()).await {
+    authorize_request_with_budget(
+        headers,
+        st,
+        path,
+        peer,
+        identity_from_query,
+        TRAY_BOOTSTRAP_LOOKUP_BUDGET,
+    )
+    .await
+}
+
+/// 同 [`authorize_request`](authorize_request)，但引导候选请求等待 Memoria
+/// 鉴权结论的时间预算由调用方给定（生产传 [`TRAY_BOOTSTRAP_LOOKUP_BUDGET`]，
+/// 单测可调短）。
+///
+/// 预算语义：仅对引导候选请求套预算；Memoria 在预算内答复则以其结论为准
+/// （明确拒绝仍 401），超过预算未答复按 `Unavailable` 处理并进入既有本地
+/// 引导分支。非候选请求保持原路径、不加超时。
+async fn authorize_request_with_budget(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
+    budget: Duration,
+) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+    // 纯本地检查、无副作用：先算候选再决定是否给 authenticate_with 套预算。
+    let candidate = tray_bootstrap_allowed(headers, path, peer, identity_from_query);
+    let auth_result = if candidate {
+        match tokio::time::timeout(budget, authenticate_with(headers, st, xtag_require_key()))
+            .await
+        {
+            Ok(res) => res,
+            // 超时按不可达处理：被取消的 authenticate_with 不会写 auth_fail 审计，
+            // 后续引导分支的 WARN 与 auth_bootstrap 审计覆盖本次放行。
+            Err(_) => Err(AuthError {
+                failure: AuthFailure::Unavailable,
+                response: unauthorized("身份校验失败，请稍后重试"),
+            }),
+        }
+    } else {
+        authenticate_with(headers, st, xtag_require_key()).await
+    };
+    match auth_result {
         Ok(ok) => Ok(ok),
         Err(e) => {
-            if e.failure == AuthFailure::Unavailable
-                && tray_bootstrap_allowed(headers, path, peer, identity_from_query)
-            {
+            if e.failure == AuthFailure::Unavailable && candidate {
                 tracing::warn!(
                     target: "auth",
                     path = %path,
@@ -366,6 +407,10 @@ pub(crate) async fn authorize_request(
 }
 
 const TRAY_BOOTSTRAP_AGENT_ID: &str = "tray-local";
+/// 引导候选请求等待 Memoria 鉴权结论的时间预算（2026-12-16）：
+/// memoria 挂住不应答时，完整重试链可达 90s+，而托盘请求 45s 超时；
+/// 预算内未答复按不可达进入本地引导分支。
+const TRAY_BOOTSTRAP_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
 
 /// 常量时间等值比较（等长时逐字节异或累积；长度不同直接 false）。
 fn constant_time_eq(a: &str, b: &str) -> bool {
