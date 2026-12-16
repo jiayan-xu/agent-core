@@ -102,11 +102,21 @@ fn mask_map_path() -> std::path::PathBuf {
             return std::path::PathBuf::from(p);
         }
     }
-    let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
-    std::path::Path::new(&root)
-        .join("agent_core_chat")
-        .join("work")
-        .join("pfaix_mask_map.json")
+    #[cfg(test)]
+    {
+        // 测试构建绝不回落生产默认路径（其他模块单测也可能触达 persist_map）。
+        return std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+    }
+    #[cfg(not(test))]
+    {
+        let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
+        std::path::Path::new(&root)
+            .join("agent_core_chat")
+            .join("work")
+            .join("pfaix_mask_map.json")
+    }
 }
 
 struct State {
@@ -169,15 +179,25 @@ fn org_dict(state: &mut State) -> Arc<Vec<String>> {
     arc
 }
 
+#[cfg(test)]
+fn default_org_dict_path() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("agent_core_privacy_tests")
+        .join("org_dict.json")
+}
+
+#[cfg(not(test))]
+fn default_org_dict_path() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    std::path::Path::new(&home).join(".pfaix_org_dict.json")
+}
+
 fn load_org_dict() -> Vec<String> {
     let path = std::env::var("AGENTCORE_ORG_DICT")
         .ok()
         .filter(|p| !p.trim().is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("USERPROFILE").unwrap_or_default();
-            std::path::Path::new(&home).join(".pfaix_org_dict.json")
-        });
+        .unwrap_or_else(default_org_dict_path);
     let mut names: Vec<String> = Vec::new();
     match std::fs::read_to_string(&path) {
         Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
