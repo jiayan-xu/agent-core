@@ -2477,7 +2477,7 @@ mod dsml_tests {
             "<｜DSML｜tool_calls>",
             "<｜DSML｜invoke name=\"sync_whitelist_plates\">",
             "<｜DSML｜parameter name=\"action\" string=\"true\">update_company</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"plate\" string=\"true\">[scrub-plate-109]</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"plate\" string=\"true\">苏A10004</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"company_name\" string=\"true\">[scrub-short-2]环境工程有限公司</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"confirmed\" string=\"false\">true</｜DSML｜parameter>",
             "</｜DSML｜invoke>",
@@ -2492,7 +2492,7 @@ mod dsml_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "sync_whitelist_plates");
         assert_eq!(calls[0].arguments["action"], "update_company");
-        assert_eq!(calls[0].arguments["plate"], "[scrub-plate-109]");
+        assert_eq!(calls[0].arguments["plate"], "苏A10004");
         assert_eq!(calls[0].arguments["company_name"], "[scrub-short-2]环境工程有限公司");
         assert_eq!(calls[0].arguments["confirmed"], true);
         assert!(!clean.contains("DSML"));
@@ -2691,13 +2691,13 @@ mod sanitize_messages_tests {
         // P0-5：user 消息中的手机号（含 +86 前缀）出站前占位符化
         let msgs = vec![Message {
             role: "user".into(),
-            content: Some("联系 +86[scrub-map-1] 核对".into()),
+            content: Some("联系 +8613900000001 核对".into()),
             tool_calls: None,
             tool_call_id: None,
         }];
         let out = sanitize_messages(&msgs);
         let c = out[0].content.as_ref().unwrap();
-        assert!(!c.contains("[scrub-map-1]"), "手机号未掩码: {}", c);
+        assert!(!c.contains("13900000001"), "手机号未掩码: {}", c);
         assert!(c.contains("「手机"), "缺占位符: {}", c);
     }
 
