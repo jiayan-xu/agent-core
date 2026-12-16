@@ -945,3 +945,180 @@ mod xtag_gate_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tray_bootstrap_tests {
+    //! 托盘本地引导鉴权用例（2026-12-16）：memoria 不可达时托盘经回环调用
+    //! 服务编排受保护路由应放行；其余情形一律 401（不可达与拒绝不得混淆）。
+    //! 安全闸：Config.server 必须回环（死端口或假 memoria）；TRAY_AGENT_KEY 只放测试假值。
+
+    use super::*;
+    use crate::test_support::{assert_safe_server, build_state, FakeMemoria, TEST_KEY};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    static TRAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const TRAY_KEY: &str = "tray-bootstrap-test-key";
+    const SERVICE_ROUTE: &str = "/api/services/mem/restart";
+
+    /// 串行化 TRAY_AGENT_KEY 环境变量读写，测试结束恢复原值（绝不打印值）。
+    struct TrayEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TrayEnv {
+        fn new(key: Option<&str>) -> Self {
+            let lock = TRAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("TRAY_AGENT_KEY");
+            match key {
+                Some(k) => std::env::set_var("TRAY_AGENT_KEY", k),
+                None => std::env::remove_var("TRAY_AGENT_KEY"),
+            }
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for TrayEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("TRAY_AGENT_KEY", v),
+                None => std::env::remove_var("TRAY_AGENT_KEY"),
+            }
+        }
+    }
+
+    fn tray_headers(id: &str, key: Option<&str>) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "x-agent-id",
+            axum::http::HeaderValue::from_str(id).expect("id header"),
+        );
+        if let Some(k) = key {
+            h.insert(
+                "x-agent-key",
+                axum::http::HeaderValue::from_str(k).expect("key header"),
+            );
+        }
+        h
+    }
+
+    fn loopback() -> Option<IpAddr> {
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    async fn assert_bootstrap_rejected(
+        headers: &axum::http::HeaderMap,
+        path: &str,
+        peer: Option<IpAddr>,
+        server: &str,
+    ) {
+        let env = build_state(server).await;
+        assert_safe_server(&env.st).await;
+        match authorize_request(headers, &env.st, path, peer).await {
+            Ok(_) => panic!("bootstrap must be rejected"),
+            Err(resp) => {
+                assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
+    /// 不可达 + 正确密钥 + 回环 + 服务编排路由 → 放行；allowed_ns 为空且不写 ns_cache。
+    #[tokio::test]
+    async fn bootstrap_passes_when_memoria_unreachable_on_service_route() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback()).await;
+        let (agent_id, allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("bootstrap must pass when memoria unreachable"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予任何命名空间");
+        assert!(!from_usertag);
+        let cached = env.st.ns_cache.lock().await.contains_key("tray-local");
+        assert!(!cached, "引导放行不得写入 ns_cache");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_wrong_key() {
+        let headers = tray_headers("tray-local", Some("wrong-tray-key"));
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_missing_key() {
+        let headers = tray_headers("tray-local", None);
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_non_service_routes() {
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        for path in ["/api/chat", "/api/services", "/api/services/mem/restart/extra"] {
+            assert_bootstrap_rejected(&headers, path, loopback(), "http://127.0.0.1:1").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_non_loopback_peer() {
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let remote = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, remote, "http://127.0.0.1:1").await;
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, None, "http://127.0.0.1:1").await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_disabled_when_env_key_unset_or_empty() {
+        {
+            let _tray = TrayEnv::new(None);
+            let headers = tray_headers("tray-local", Some(TRAY_KEY));
+            assert_bootstrap_rejected(
+                &headers,
+                SERVICE_ROUTE,
+                loopback(),
+                "http://127.0.0.1:1",
+            )
+            .await;
+        }
+        {
+            let _tray = TrayEnv::new(Some(""));
+            let headers = tray_headers("tray-local", Some(TRAY_KEY));
+            assert_bootstrap_rejected(
+                &headers,
+                SERVICE_ROUTE,
+                loopback(),
+                "http://127.0.0.1:1",
+            )
+            .await;
+        }
+    }
+
+    /// memoria 明确拒绝（空授予）即便密钥与环境都正确也必须 401，不得触发引导。
+    #[tokio::test]
+    async fn bootstrap_rejects_memoria_empty_grant() {
+        let fake = FakeMemoria::spawn();
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+    }
+
+    /// memoria 明确拒绝（JSON-RPC 错误，如鉴权错误 -32001）同样 401。
+    #[tokio::test]
+    async fn bootstrap_rejects_memoria_jsonrpc_error() {
+        let fake = FakeMemoria::spawn();
+        fake.set_transport_fail("get_allowed_ns");
+        let headers = tray_headers("tray-local", Some(TEST_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+    }
+}
