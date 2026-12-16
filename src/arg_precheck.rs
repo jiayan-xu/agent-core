@@ -238,17 +238,44 @@ fn missing_field_problem(
     Some(ArgProblem::new(field, message))
 }
 
+fn has_placeholder_problem_for(problems: &[ArgProblem], field: &str) -> bool {
+    problems.iter().any(|p| {
+        p.message.contains("未还原的脱敏占位符")
+            && (p.field == field
+                || p.field
+                    .strip_prefix(field)
+                    .map(|rest| rest.starts_with('['))
+                    .unwrap_or(false))
+    })
+}
+
+/// 对归一化拼接后的有效值复查占位符（防跨数组元素拆分 `「公司`+`12」` 绕过）。
+fn check_normalized_placeholder(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+    problems: &mut Vec<ArgProblem>,
+) {
+    if has_placeholder_problem_for(problems, field) {
+        return;
+    }
+    let normalized = normalized_field(map, field);
+    if let Some(tok) = find_placeholder(&normalized) {
+        problems.push(ArgProblem::new(field, placeholder_message(&tok, true)));
+    }
+}
+
 fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
     let Value::Object(map) = args else {
         problems.push(ArgProblem::new("arguments", "arguments 必须为 JSON 对象"));
         return;
     };
 
-    let valid_action = map
-        .get("action")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim())
-        .filter(|a| !a.is_empty());
+    let action_norm = norm_str(map.get("action"));
+    let valid_action = if action_norm.is_empty() {
+        None
+    } else {
+        Some(action_norm.as_str())
+    };
     match valid_action {
         Some(a) if WHITELIST_ACTIONS.contains(&a) => {}
         Some(a) => problems.push(ArgProblem::new(
@@ -268,17 +295,23 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
         }
     }
 
+    // 归一化拼接后再复查占位符（原始树扫描无法看到跨元素拼出的完整占位符）。
+    check_normalized_placeholder(map, "plate", problems);
+    check_normalized_placeholder(map, "company_name", problems);
+    check_normalized_placeholder(map, "waste_type", problems);
+
     let plate = normalized_field(map, "plate");
     if plate.is_empty() {
         if let Some(p) = missing_field_problem(map, "plate", Some("license_plate")) {
             problems.push(p);
         }
     } else if !agent_core::privacy::is_plate(&plate) {
+        let shown: String = plate.chars().take(40).collect();
         problems.push(ArgProblem::new(
             "plate",
             format!(
                 "车牌格式不正确：{}。应为 省份简称加字母加 5 到 6 位字母数字，如 苏B12345",
-                plate
+                shown
             ),
         ));
     }
@@ -296,17 +329,15 @@ fn check_whitelist_contract(args: &Value, problems: &mut Vec<ArgProblem>) {
             }
         } else if action == "add" {
             // 下游 _add_plate 读 kwargs.get("waste_type", kwargs.get("waste", ""))
-            let waste_value = if map.contains_key("waste_type") {
-                normalized_field(map, "waste_type")
-            } else {
+            let uses_waste_alias = !map.contains_key("waste_type");
+            let waste_value = if uses_waste_alias {
+                check_normalized_placeholder(map, "waste", problems);
                 normalized_field(map, "waste")
+            } else {
+                normalized_field(map, "waste_type")
             };
             if waste_value.is_empty() {
-                let alias = if map.contains_key("waste_type") {
-                    None
-                } else {
-                    Some("waste")
-                };
+                let alias = if uses_waste_alias { Some("waste") } else { None };
                 if let Some(p) = missing_field_problem(map, "waste_type", alias) {
                     problems.push(p);
                 }
