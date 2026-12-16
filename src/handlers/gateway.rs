@@ -692,6 +692,29 @@ async fn execute_auto_approved(
 
 // ── 白名单快速通道 / 人工回落结果通知（ADR-018）────────────────────────────
 
+/// 通知后台任务在途上限（RED STUB：计数器与 limit 待实现）。
+pub(crate) struct NoticeLimiter {
+    limit: usize,
+}
+
+pub(crate) struct NoticePermit<'a> {
+    _limiter: &'a NoticeLimiter,
+}
+
+impl NoticeLimiter {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn try_acquire(&self) -> Option<NoticePermit<'_>> {
+        Some(NoticePermit { _limiter: self })
+    }
+}
+
 /// 调用方结果通知（构造时已过 privacy 脱敏；发送经可注入闭包，便于单测）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FastlaneNotice {
@@ -1189,10 +1212,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejected_gateway_approval_custom_session_id_notifies() {
-        let cfg = notice_on_cfg();
-        let mut p = agent_core::approval::PendingApproval {
+    fn pending_for_test(
+        session_id: &str,
+        execution_id: Option<&str>,
+    ) -> agent_core::approval::PendingApproval {
+        agent_core::approval::PendingApproval {
             approval_id: "ap_custom_1".to_string(),
             tool_name: "manage_whitelist".to_string(),
             arguments: notice_args(),
@@ -1202,27 +1226,127 @@ mod tests {
             status: agent_core::approval::ApprovalStatus::Pending,
             created_at: 0.0,
             operation_hash: "hash_custom_1".to_string(),
-            session_id: "partner/custom-session".to_string(),
+            session_id: session_id.to_string(),
             allowed_ns: None,
-            execution_id: Some("ex_custom_1".to_string()),
-        };
+            execution_id: execution_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn rejected_gateway_approval_custom_session_id_notifies() {
+        let cfg = notice_on_cfg();
+        // 自定义 session_id + execution_id：恢复执行判据为假（与基线一致），驳回会通知
+        let mut p = pending_for_test("partner/custom-session", Some("ex_custom_1"));
         assert!(
-            crate::handlers::approval::is_gateway_approval(&p),
-            "网关审批单以 execution_id 存在判定，不看自定义 session_id"
+            !crate::handlers::approval::should_resume_gateway_approval(&p),
+            "恢复执行判据看 session_id 前缀（基线），不看 execution_id"
         );
+        assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
         assert!(
             crate::handlers::approval::should_notify_rejected_approval(&p, &cfg),
             "自定义 session_id 的网关审批单被驳回后也应触发通知"
         );
-        p.session_id = "gateway/not-a-gateway-execution".to_string();
+
+        // session_id 以 gateway/ 开头且 execution_id=None（hydrate 后形态）：恢复执行与通知都为真
+        p.session_id = "gateway/u_test01".to_string();
         p.execution_id = None;
-        assert!(!crate::handlers::approval::is_gateway_approval(&p));
+        assert!(crate::handlers::approval::should_resume_gateway_approval(&p));
+        assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
+        assert!(crate::handlers::approval::should_notify_rejected_approval(&p, &cfg));
+
+        // 两者都没有的普通审批单：两个判据都为假
+        p.session_id = "chat/session".to_string();
+        p.execution_id = None;
+        assert!(!crate::handlers::approval::should_resume_gateway_approval(&p));
+        assert!(!crate::handlers::approval::is_gateway_approval_notice(&p));
         assert!(!crate::handlers::approval::should_notify_rejected_approval(&p, &cfg));
+
+        // 总开关关闭时不通知
+        let mut off = cfg.clone();
+        off.whitelist_fastlane = false;
+        p.session_id = "gateway/u_test01".to_string();
+        p.execution_id = Some("ex_custom_1".to_string());
+        assert!(!crate::handlers::approval::should_notify_rejected_approval(&p, &off));
+
         const APPROVAL_SRC: &str = include_str!("approval.rs");
         let prod = strip_comment_lines(APPROVAL_SRC);
-        assert!(!prod.contains(concat!("session_id.starts_with(\"", "gateway/\")")));
-        assert!(prod.contains(concat!("if is_gateway_approval", "(p)")));
+        assert!(prod.contains(concat!("if should_resume_gateway_approval", "(p)")));
         assert!(prod.contains(concat!("should_notify_rejected_approval", "(p,")));
+        let resume_idx = prod
+            .find(concat!("fn should_resume_gateway_approval", "("))
+            .expect("resume predicate function");
+        let resume_seg: String = prod[resume_idx..].chars().take(400).collect();
+        assert!(
+            resume_seg.contains(concat!("session_id.starts_with(\"", "gateway/\")")),
+            "恢复执行判据必须按基线 session_id 前缀"
+        );
+    }
+
+    /// 真实 SQLite 审批权威表往返：网关单经 hydrate_from_record 后 execution_id 置回 None，
+    /// session_id=gateway/... 保留；恢复执行判据（基线）与驳回通知判据都为真。
+    #[tokio::test]
+    async fn hydrated_gateway_approval_keeps_resume_and_rejected_notice() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fastlane_r3_hydrate_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("checkpoints.db").to_string_lossy().to_string();
+        let approval_id;
+        {
+            let store = agent_core::approval_store::ApprovalStore::open(&db_path)
+                .expect("open temp approvals sqlite");
+            let am = agent_core::approval::ApprovalManager::new_with_sqlite(Some(store), None);
+            approval_id = am
+                .create_request_for_session(
+                    "manage_whitelist",
+                    &notice_args(),
+                    "R3 hydrate 测试",
+                    "dashboard-admin",
+                    "u_test01",
+                    "gateway/u_test01",
+                    Some(vec!["agent/u_test01".to_string()]),
+                    Some("ex_gateway_before_restart".to_string()),
+                )
+                .await;
+            let before = am
+                .get_pending(&approval_id)
+                .await
+                .expect("pending before reopen");
+            assert_eq!(
+                before.execution_id.as_deref(),
+                Some("ex_gateway_before_restart")
+            );
+        }
+        let store2 = agent_core::approval_store::ApprovalStore::open(&db_path)
+            .expect("reopen temp approvals sqlite");
+        let am2 = agent_core::approval::ApprovalManager::new_with_sqlite(Some(store2), None);
+        let hydrated = am2
+            .get_pending(&approval_id)
+            .await
+            .expect("hydrated pending after reopen");
+        assert!(
+            hydrated.execution_id.is_none(),
+            "execution_id 未落库，hydrate_from_record 应置回 None"
+        );
+        assert_eq!(hydrated.session_id, "gateway/u_test01", "session_id 已落库并保留");
+        assert!(hydrated.allowed_ns.is_none(), "allowed_ns 未落库（既有缺口）");
+        assert!(
+            crate::handlers::approval::should_resume_gateway_approval(&hydrated),
+            "重启后批准仍应进入恢复执行（基线 session 前缀）"
+        );
+        assert!(crate::handlers::approval::is_gateway_approval_notice(&hydrated));
+        let cfg = notice_on_cfg();
+        assert!(
+            crate::handlers::approval::should_notify_rejected_approval(&hydrated, &cfg),
+            "重启后驳回仍应通知原调用方"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1243,6 +1367,189 @@ mod tests {
             prod.contains(concat!("is_whitelist_tool_name", "(")),
             "human fallback notification must be scoped to whitelist tool"
         );
+        assert!(
+            prod.contains("tracing::error!")
+                && prod.contains("approval_id = %notify_approval_id")
+                && prod.contains("execution_id"),
+            "approval recovery failure must log internal error server-side with approval_id/execution_id"
+        );
+    }
+
+    #[test]
+    fn source_assertion_anchor_avoids_unscoped_llm_auto_lookup() {
+        const SOURCE: &str = include_str!("gateway.rs");
+        let test_part = SOURCE
+            .split_once(concat!("#[cfg(", "test)]"))
+            .map(|(_, t)| t)
+            .expect("gateway.rs test module")
+            .replace("\r\n", "\n");
+        let old_anchor = [
+            "let llm_gate = prod",
+            "\n",
+            "            .find(concat!(\"llm_auto_\", \"enabled()\"))",
+        ]
+        .concat();
+        assert!(
+            !test_part.contains(old_anchor.as_str()),
+            "llm_auto gate lookup must be anchored after red guard, not first occurrence"
+        );
+    }
+
+    #[test]
+    fn agent_toml_example_documents_fastlane_mode_and_notify_default() {
+        const TOML: &str = include_str!("../../agent.toml.example");
+        assert!(
+            TOML.contains("仅在 mode = \"llm_auto\" 时生效"),
+            "template must state whitelist_fastlane requires llm_auto"
+        );
+        assert!(
+            TOML.contains("否则静默走原流程"),
+            "template must state silent original flow when mode is not llm_auto"
+        );
+        assert!(TOML.contains("fastlane_notify"), "template must document fastlane_notify");
+        assert!(
+            TOML.contains("默认 true"),
+            "template must mark fastlane_notify default true"
+        );
+    }
+
+    #[test]
+    fn notice_contract_names_and_docs_reflect_real_assertions() {
+        const SRC: &str = include_str!("gateway.rs");
+        let prod = SRC
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let doc_rule = ["正文只来自请求原始参数与结果摘要", "，禁止加入工具返回文本"].concat();
+        assert!(
+            prod.contains(&doc_rule),
+            "NoticeOutcome/build docs must state no-tool-output constraint"
+        );
+        let test_part = SRC
+            .split_once(concat!("#[cfg(", "test)]"))
+            .map(|(_, t)| t)
+            .expect("gateway.rs test module");
+        let old_name = ["whitelist_notice_masks_plate_and_", "omits_tool_result"].concat();
+        let new_name = ["whitelist_notice_masks_plate_and_", "includes_reference"].concat();
+        assert!(
+            !test_part.contains(&old_name),
+            "test name must not claim unverified omit-tool-result behavior"
+        );
+        assert!(test_part.contains(&new_name), "renamed notice test must exist");
+        let env_guard = ["agent_core::privacy::", "disabled()"].concat();
+        assert!(
+            test_part.contains(&env_guard),
+            "real-mask notice test must branch on global privacy switch"
+        );
+    }
+
+    #[test]
+    fn failure_notice_omits_internal_error_detail() {
+        let args = notice_args();
+        let internal_detail = "sqlite error: SELECT company_name FROM vehicle_whitelist at C:\\data\\fake\\db.sqlite";
+        let outcome = super::NoticeOutcome::Failure {
+            approval_id: "auto_r3_2_manage_whitelist".to_string(),
+            reason: internal_detail.to_string(),
+        };
+        let notice = super::build_whitelist_notice_with("u_admin01", &args, &outcome, fake_mask);
+        let sent = format!("{}\n{}", notice.title, notice.body);
+        assert!(
+            !sent.contains("vehicle_whitelist")
+                && !sent.contains("C:\\data\\fake")
+                && !sent.contains("sqlite error"),
+            "通知正文不得含内部错误原文: {sent}"
+        );
+        assert!(
+            sent.contains("执行未完成，详情见服务端日志"),
+            "通知应含通用失败文案: {sent}"
+        );
+        assert!(
+            sent.contains("auto_r3_2_manage_whitelist"),
+            "通知应含 approval_id: {sent}"
+        );
+        const SOURCE: &str = include_str!("gateway.rs");
+        let prod = strip_comment_lines(SOURCE.split(concat!("#[cfg(", "test)]")).next().unwrap());
+        assert!(
+            prod.contains("tracing::error!")
+                && prod.contains("approval_id = %approval_id")
+                && prod.contains("execution_id = %execution_id"),
+            "执行失败必须把原始错误带 approval_id/execution_id 记服务端日志"
+        );
+    }
+
+    #[test]
+    fn notice_limiter_caps_in_flight_and_releases_on_drop() {
+        let lim = super::NoticeLimiter::new(2);
+        let p1 = lim.try_acquire().expect("1st slot");
+        let p2 = lim.try_acquire().expect("2nd slot");
+        assert!(lim.try_acquire().is_none(), "limit 2 must reject 3rd in-flight");
+        drop(p1);
+        let p3 = lim.try_acquire().expect("released slot can be acquired again");
+        drop((p2, p3));
+        let p4 = lim.try_acquire().expect("all permits released after drop");
+        drop(p4);
+        const SRC: &str = include_str!("gateway.rs");
+        let prod = strip_comment_lines(SRC.split(concat!("#[cfg(", "test)]")).next().unwrap());
+        assert!(
+            prod.contains(concat!("FASTLANE_NOTICE_LIMITER", ".try_acquire()")),
+            "production spawn path must use the static in-flight limiter"
+        );
+    }
+
+    #[test]
+    fn gateway_reachable_action_variants_never_reach_fastlane_auto() {
+        let cfg = agent_core::gateway_approval::GatewayApprovalConfig {
+            mode: "llm_auto".to_string(),
+            whitelist_fastlane: true,
+            fastlane_callers: vec!["u_admin01".to_string()],
+            fastlane_notify: true,
+            ..Default::default()
+        };
+        let policy = agent_core::gateway_approval::AutoPolicy::from_config(&cfg);
+        let base = serde_json::json!({
+            "plate": "苏B12345",
+            "company_name": "示例环境科技有限公司",
+            "waste_type": "示例废料SW00",
+        });
+        let with_action = |action: serde_json::Value| {
+            let mut v = base.clone();
+            v["action"] = action;
+            v
+        };
+        // 真实可达链路由 precheck_tool_args + AutoPolicy::in_auto_zone 把关：
+        // - 数组 action（["add"]/["ADD"]）：in_auto_zone 只读 as_str → 假（["ADD"] 也被 precheck 拒）；
+        // - 大写 "ADD"：precheck 拒（合法动作只认小写）；
+        // - 带空白且大写 " Add "：precheck 归一化 trim 后为 "Add" 仍非白名单 → 拒；
+        // - 带空白小写 " add "：precheck trim 后通过，但 in_auto_zone 对含空白小写串不在动作名单 → 假。
+        let cases = [
+            (with_action(serde_json::json!(["add"])), "array lowercase"),
+            (with_action(serde_json::json!(["ADD"])), "array uppercase"),
+            (with_action(serde_json::json!("ADD")), "uppercase"),
+            (with_action(serde_json::json!(" Add ")), "spaced capital"),
+            (with_action(serde_json::json!(" add ")), "spaced lowercase"),
+        ];
+        for (args, label) in cases {
+            let precheck_ok = crate::arg_precheck::precheck_tool_args("manage_whitelist", &args).is_ok();
+            let in_zone = policy.in_auto_zone("manage_whitelist", &args);
+            let decision = agent_core::gateway_approval::decide_whitelist_fastlane(
+                "manage_whitelist",
+                &args,
+                "u_admin01",
+                &cfg,
+                in_zone,
+                0,
+                false,
+            );
+            assert!(
+                !(precheck_ok && in_zone
+                    && matches!(decision, agent_core::gateway_approval::FastlaneDecision::Auto(_))),
+                "{label} 不得在真实链路到达 Auto"
+            );
+            assert!(
+                !precheck_ok || !in_zone,
+                "{label} 必须至少被 precheck 或 in_auto_zone 拦下: precheck_ok={precheck_ok} in_zone={in_zone}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1270,33 +1577,6 @@ mod tests {
             notice.body
         );
         assert_eq!(notice.to, "u_admin01");
-
-        let long_reason = "失".repeat(300);
-        let fail = super::build_whitelist_notice_with(
-            "u_admin01",
-            &args,
-            &super::NoticeOutcome::Failure {
-                approval_id: "auto_2_manage_whitelist_deadbeef".to_string(),
-                reason: long_reason,
-            },
-            fake_mask,
-        );
-        assert!(fail.body.contains("失败"), "{}", fail.body);
-        assert!(
-            fail.body.contains(&"失".repeat(200)),
-            "失败原因摘要应保留 200 字符: {}",
-            fail.body
-        );
-        assert!(
-            !fail.body.contains(&"失".repeat(201)),
-            "失败原因摘要截断到 200 字符: {}",
-            fail.body
-        );
-        assert!(
-            fail.body.contains("auto_2_manage_whitelist_deadbeef"),
-            "失败通知含 approval_id: {}",
-            fail.body
-        );
 
         let rejected = super::build_whitelist_notice_with(
             "u_admin01",

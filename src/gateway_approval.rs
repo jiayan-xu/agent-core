@@ -1076,4 +1076,57 @@ mod tests {
             );
         }
     }
+
+    /// R3-6 文档契约（纵深防御）：红线分支文档说明 + 相关测试注释标明纵深防御。
+    #[test]
+    fn fastlane_red_branch_documented_as_defense_in_depth() {
+        const SRC: &str = include_str!("gateway_approval.rs");
+        const ADR: &str = include_str!("../docs/decisions/ADR-018-whitelist-fastlane.md");
+        let prod = SRC
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let label = ["纯函数契约（", "纵深防御）"].concat();
+        let test_part = SRC
+            .split_once(concat!("#[cfg(", "test)]"))
+            .map(|(_, t)| t)
+            .expect("test part");
+        let red_fn = test_part
+            .find("fn fastlane_red_quota_zone_and_switch_off")
+            .expect("red branch test");
+        let window = &test_part[red_fn.saturating_sub(260)..red_fn];
+        assert!(
+            prod.contains("纵深防御")
+                && prod.contains("外层门禁")
+                && prod.contains("red 恒为 false"),
+            "decide_whitelist_fastlane doc must mark red branch as defense-in-depth with outer gate + red always false"
+        );
+        assert!(
+            ADR.contains("纵深防御") && ADR.contains("red 恒为 false"),
+            "ADR-018 must mark red branch as defense-in-depth"
+        );
+        assert!(
+            window.contains(&label),
+            "red branch test must be labeled pure-function defense-in-depth"
+        );
+    }
+
+    /// R3-7 文档契约：归一化用例标明纯函数契约测试（纵深防御）。
+    #[test]
+    fn normalization_contract_test_labeled_defense_in_depth() {
+        const SRC: &str = include_str!("gateway_approval.rs");
+        let test_part = SRC
+            .split_once(concat!("#[cfg(", "test)]"))
+            .map(|(_, t)| t)
+            .expect("test part");
+        let label = ["纯函数契约测试（", "纵深防御）"].concat();
+        let pos = test_part
+            .find("fn fastlane_action_and_tool_normalization_variants")
+            .expect("normalization test");
+        let window = &test_part[pos.saturating_sub(300)..pos];
+        assert!(
+            window.contains(&label),
+            "normalization test must be labeled pure-contract defense-in-depth"
+        );
+    }
 }
