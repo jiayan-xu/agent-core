@@ -339,6 +339,11 @@ pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
     Some((auto, reason))
 }
 
+/// 判断工具名是否为白名单工具（manage_whitelist）。
+pub fn is_whitelist_tool_name(tool: &str) -> bool {
+    tool.eq_ignore_ascii_case("manage_whitelist")
+}
+
 /// 参数归一化（对齐 dashboard `WhitelistSkill._norm_str`，预检与撤销参数共用）：
 /// str -> strip；list/tuple -> 各元素 str(x).strip() 拼接非空项；None -> ""；
 /// 其余 -> str(v).strip()。
@@ -589,5 +594,27 @@ mod tests {
         )
         .expect("数组 action/plate 应产出撤销参数");
         assert_eq!(both_arrays, canonical);
+    }
+
+    #[test]
+    fn whitelist_tool_predicate_handles_case_and_whitespace() {
+        for good in [
+            "manage_whitelist",
+            "Manage_Whitelist",
+            "MANAGE_WHITELIST",
+            " manage_whitelist ",
+            "\tmanage_whitelist\n",
+        ] {
+            assert!(is_whitelist_tool_name(good), "{good:?} 应为白名单工具");
+        }
+        for bad in [
+            "sync_whitelist_plates",
+            "manage_whitelist_extra",
+            "manage_whitelist2",
+            "whitelist",
+            " manage_whitelist_ ",
+        ] {
+            assert!(!is_whitelist_tool_name(bad), "{bad:?} 不应为白名单工具");
+        }
     }
 }
