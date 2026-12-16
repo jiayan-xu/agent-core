@@ -261,6 +261,8 @@ pub(crate) struct FakeShared {
     pub(crate) malformed_body: Mutex<bool>,
     /// 响应前的延迟（零=立即回复）；模拟 memoria 挂住不应答。
     pub(crate) response_delay: Mutex<Duration>,
+    /// 仅对 `tools/call` 追加的响应延迟（initialize 等其它请求不受影响）。
+    pub(crate) tools_call_delay: Mutex<Duration>,
 }
 
 /// 本机回环临时端口上的最小 MCP HTTP 服务（协议照 mcp_client.rs）。
@@ -416,6 +418,11 @@ impl FakeMemoria {
         *self.shared.malformed_body.lock().unwrap() = true;
     }
 
+    /// 只延迟 `tools/call` 响应（initialize 仍立即回复），用于只测查询阶段超时。
+    pub(crate) fn set_tools_call_delay(&self, delay: Duration) {
+        *self.shared.tools_call_delay.lock().unwrap() = delay;
+    }
+
     /// P2-7：把 `tool` 设为**一次性**阻塞点——该工具第一次被调用时先停住，
     /// 直到 `release_block` 被调用；后续调用直接通过。用于让第一个轮换请求
     /// 确定性地停在 agent_revoke 上，第二个请求（无论是否被锁挡住）都不会
@@ -495,6 +502,7 @@ impl FakeMemoria {
             http_status_override: Mutex::new(None),
             malformed_body: Mutex::new(false),
             response_delay: Mutex::new(Duration::ZERO),
+            tools_call_delay: Mutex::new(Duration::ZERO),
         });
         let srv = shared.clone();
         std::thread::spawn(move || {
@@ -568,7 +576,10 @@ pub(crate) fn handle_conn(
         Err(_) => return Ok(()),
     };
     let resp = dispatch(shared, &req, &x_agent_key, &x_agent_id);
-    let delay = *shared.response_delay.lock().unwrap();
+    let mut delay = *shared.response_delay.lock().unwrap();
+    if req["method"].as_str() == Some("tools/call") {
+        delay += *shared.tools_call_delay.lock().unwrap();
+    }
     if !delay.is_zero() {
         std::thread::sleep(delay);
     }
