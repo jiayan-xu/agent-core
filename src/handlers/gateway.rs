@@ -435,6 +435,11 @@ pub(crate) async fn handle_tool_execute_get(
 
 // ── 分级审批辅助（2026-09-03）────────────────────────────────────────────
 
+/// 从 args 取规范化 plate（纯函数，便于单测；与 arg_precheck 归一化同口径）。
+fn normalized_plate_from_args(args: &serde_json::Value) -> Option<String> {
+    args.get("plate")?.as_str().map(|s| s.to_string())
+}
+
 /// T1 工具改前状态抓取（撤销依据）。首批 manage_whitelist 行级；其余 None。
 async fn capture_before_state(
     agent: &Arc<agent_core::agent::AgentCore>,
@@ -445,7 +450,7 @@ async fn capture_before_state(
     if !tool.trim().eq_ignore_ascii_case("manage_whitelist") {
         return None;
     }
-    let plate = args.get("plate")?.as_str()?.to_string();
+    let plate = normalized_plate_from_args(args)?;
     // confirmed=true 过受控写红线（boundary 对 manage_whitelist 全动作黄线，query 也拦）
     let q = serde_json::json!({"action": "query", "plate": plate, "confirmed": true});
     // allowed_ns 不能为空：源级门控拒空授权域（网关 R2 同坑）
@@ -775,6 +780,26 @@ mod tests {
         assert!(
             window.contains(concat!("\"invalid-", "params\"")),
             "precheck failure must return invalid-params"
+        );
+    }
+
+    #[test]
+    fn normalized_plate_from_args_handles_array_and_whitespace() {
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":[" 苏B ","12345 "]})),
+            Some("苏B12345".to_string())
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":" 苏B12345 "})),
+            Some("苏B12345".to_string())
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({"plate":[]})),
+            None
+        );
+        assert_eq!(
+            super::normalized_plate_from_args(&serde_json::json!({})),
+            None
         );
     }
 

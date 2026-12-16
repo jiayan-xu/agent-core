@@ -2889,6 +2889,8 @@ mod tests {
         assert!(b.is_dangerous_floor(" manage_whitelist "));
         assert!(b.is_dangerous_floor("SYNC_WHITELIST_PLATES"));
         assert!(b.is_dangerous_floor("Sync_Whitelist_Plates"));
+        assert!(b.is_dangerous_floor(" delete_entrance_record "));
+        assert!(b.is_dangerous_floor(" delete_temporary_cache "));
         assert!(!b.is_dangerous_floor("unrelated_tool_name"));
     }
 
