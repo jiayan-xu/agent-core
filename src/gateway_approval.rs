@@ -28,14 +28,18 @@ pub struct GatewayApprovalConfig {
     /// 的第一个 fallback（通常更快），再退主 provider。judge 需要快而稳的分类模型。
     #[serde(default)]
     pub judge: Option<crate::llm::LlmProvider>,
-    /// 白名单写操作快速通道总开关（默认 false：关着时本功能不存在）
+    /// 白名单写操作快速通道总开关（默认 false：关着时本功能不存在，行为零变化）。
+    /// 快速通道直通判定与人工审批结果通知都还要求 mode 为 llm_auto。
     #[serde(default)]
     pub whitelist_fastlane: bool,
-    /// 允许走快速通道的调用方身份名单（不含 `*` 完整相等；以 `*` 开头为后缀通配；
-    /// 空条目与只有 `*` 的条目忽略；默认填完整 id，通配只给确认过命名规则的场景）
+    /// 允许走快速通道并接收人工审批结果通知的调用方身份名单（不含 `*` 完整相等；
+    /// 以 `*` 开头为后缀通配；空条目与只有 `*` 的条目忽略；默认填完整 id，通配只给
+    /// 确认过命名规则的场景）。不要填 agent-core 自身的身份。
     #[serde(default)]
     pub fastlane_callers: Vec<String>,
-    /// 是否往调用方收件箱发结果通知（默认 true；仅 whitelist_fastlane 开启时生效）
+    /// 结果通知子开关（默认 true）：直通执行结果与人工审批结果的通知都受它控制；
+    /// 仅总开关开启且 mode 为 llm_auto 时有意义；false 时静音通知但保留直通执行。
+    /// 失败日志只受总开关控制，不受这个子开关控制。
     #[serde(default = "default_fastlane_notify")]
     pub fastlane_notify: bool,
 }
