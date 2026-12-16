@@ -699,3 +699,48 @@ pub(crate) async fn handle_auto_write_undo(
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-failed", &e),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// 预检必须在「tool 不能为空」之后、工具分级 / check_tool / create_request_for_session 之前。
+    /// 不下手起假 AppState：test_support::build_state 的 agent 字段为 None，
+    /// handle_tool_execute 在预检之前就返回 503；带完整 AgentCore 的假环境成本过高。
+    /// 故用源码顺序断言锁定网关接线位置。
+    #[test]
+    fn whitelist_arg_precheck_wired_before_approval() {
+        const SOURCE: &str = include_str!("gateway.rs");
+        let prod = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let empty_check = prod
+            .find(concat!("body.tool.trim()", ".is_empty()"))
+            .expect("tool empty check");
+        let precheck = prod
+            .find(concat!("precheck_tool_args", "("))
+            .expect("gateway must call precheck_tool_args");
+        let check_tool = prod
+            .find(concat!("check_tool", "("))
+            .expect("check_tool call site");
+        let approval = prod
+            .find(concat!("create_request_for_session", "("))
+            .expect("create_request_for_session call site");
+        assert!(
+            empty_check < precheck,
+            "precheck must run after tool-empty check (empty={empty_check}, precheck={precheck})"
+        );
+        assert!(
+            precheck < check_tool,
+            "precheck must run before check_tool (precheck={precheck}, check_tool={check_tool})"
+        );
+        assert!(
+            precheck < approval,
+            "precheck must run before create_request_for_session (precheck={precheck}, approval={approval})"
+        );
+        let window: String = prod[precheck..].chars().take(400).collect();
+        assert!(
+            window.contains(concat!("\"invalid-", "params\"")),
+            "precheck failure must return invalid-params"
+        );
+    }
+}
