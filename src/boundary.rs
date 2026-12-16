@@ -884,10 +884,14 @@ impl ComplianceBoundary {
     /// 破坏数据类前缀兜底，确保危险工具无论分类器如何都进入黄线（审批闸）。
     /// 既有 `is_dangerous_tool`（蒸馏门，空分类器版）保持不变，避免回归。
     pub fn is_dangerous_floor(&self, name: &str) -> bool {
-        if HARD_DANGEROUS.contains(&name) {
+        let trimmed = name.trim();
+        if HARD_DANGEROUS
+            .iter()
+            .any(|t| trimmed.eq_ignore_ascii_case(t))
+        {
             return true;
         }
-        let l = name.to_lowercase();
+        let l = trimmed.to_lowercase();
         l.starts_with("delete_")
             || l.starts_with("batch_delete")
             || l.starts_with("shutdown_")
@@ -2879,6 +2883,18 @@ mod tests {
     }
 
     #[test]
+    fn test_dangerous_floor_case_and_whitespace() {
+        let b = ComplianceBoundary::new(None);
+        assert!(b.is_dangerous_floor("Manage_Whitelist"));
+        assert!(b.is_dangerous_floor(" manage_whitelist "));
+        assert!(b.is_dangerous_floor("SYNC_WHITELIST_PLATES"));
+        assert!(b.is_dangerous_floor("Sync_Whitelist_Plates"));
+        assert!(b.is_dangerous_floor(" delete_entrance_record "));
+        assert!(b.is_dangerous_floor(" delete_temporary_cache "));
+        assert!(!b.is_dangerous_floor("unrelated_tool_name"));
+    }
+
+    #[test]
     fn test_scenario_tool_classification() {
         let b = ComplianceBoundary::new(None);
         let mut classifier = b.classifier.lock().unwrap();
@@ -2968,7 +2984,7 @@ mod tests {
             // ⑥ query 携带写参数（effective_date）
             ("manage_whitelist", serde_json::json!({"action": "query", "plate": "苏B12345", "effective_date": "2026-08-01"}), "query 带 effective_date"),
             // ⑦ query_oplog 携带 plates 数组
-            ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "plates": ["苏B12345", "皖NB7691"]}), "query_oplog 带 plates"),
+            ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "plates": ["苏B12345", "皖A10001"]}), "query_oplog 带 plates"),
             // ⑧ 未知 action（fail-closed）
             ("manage_whitelist", serde_json::json!({"action": "export", "plate": "苏B12345"}), "未知 action"),
             // ⑨ query 携带嵌套对象写参数（filters.company_name）

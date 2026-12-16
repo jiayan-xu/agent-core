@@ -2080,6 +2080,14 @@ impl LlmClient {
                 }
                 let data = &line[6..];
                 if data == "[DONE]" {
+                    let tail = think_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+                    }
+                    let tail = text_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::TextEvt { content: tail });
+                    }
                     let _ = sender.send(SseEvent::DoneEvt);
                     return Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text));
                 }
@@ -2135,6 +2143,14 @@ impl LlmClient {
             }
         }
 
+        let tail = think_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+        }
+        let tail = text_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::TextEvt { content: tail });
+        }
         let _ = sender.send(SseEvent::DoneEvt);
         Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text))
     }
@@ -2477,7 +2493,7 @@ mod dsml_tests {
             "<｜DSML｜tool_calls>",
             "<｜DSML｜invoke name=\"sync_whitelist_plates\">",
             "<｜DSML｜parameter name=\"action\" string=\"true\">update_company</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"plate\" string=\"true\">苏EZQ117</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"plate\" string=\"true\">苏A10004</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"company_name\" string=\"true\">佳士能环境工程有限公司</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"confirmed\" string=\"false\">true</｜DSML｜parameter>",
             "</｜DSML｜invoke>",
@@ -2492,7 +2508,7 @@ mod dsml_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "sync_whitelist_plates");
         assert_eq!(calls[0].arguments["action"], "update_company");
-        assert_eq!(calls[0].arguments["plate"], "苏EZQ117");
+        assert_eq!(calls[0].arguments["plate"], "苏A10004");
         assert_eq!(calls[0].arguments["company_name"], "佳士能环境工程有限公司");
         assert_eq!(calls[0].arguments["confirmed"], true);
         assert!(!clean.contains("DSML"));
@@ -2691,13 +2707,13 @@ mod sanitize_messages_tests {
         // P0-5：user 消息中的手机号（含 +86 前缀）出站前占位符化
         let msgs = vec![Message {
             role: "user".into(),
-            content: Some("联系 +8613812345678 核对".into()),
+            content: Some("联系 +8613900000001 核对".into()),
             tool_calls: None,
             tool_call_id: None,
         }];
         let out = sanitize_messages(&msgs);
         let c = out[0].content.as_ref().unwrap();
-        assert!(!c.contains("13812345678"), "手机号未掩码: {}", c);
+        assert!(!c.contains("13900000001"), "手机号未掩码: {}", c);
         assert!(c.contains("「手机"), "缺占位符: {}", c);
     }
 
@@ -2710,5 +2726,64 @@ mod sanitize_messages_tests {
         assert_eq!(u2.effective_total(), 150);
         let u3 = LlmUsage { prompt_tokens: u64::MAX, completion_tokens: u64::MAX, total_tokens: 0 };
         assert_eq!(u3.effective_total(), u64::MAX); // saturating 不溢出
+    }
+}
+
+#[cfg(test)]
+mod stream_flush_tests {
+    fn strip_comment_lines(src: &str) -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn stream_flushes_unmaskers_before_done() {
+        const SOURCE: &str = include_str!("llm.rs");
+        let prod_owned = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let prod_stripped = strip_comment_lines(prod_owned);
+        let prod = prod_stripped.as_str();
+        let think_needle = concat!("think_unmasker", ".flush()");
+        let text_needle = concat!("text_unmasker", ".flush()");
+        let done_needle = concat!("SseEvent::", "DoneEvt");
+        let think_positions: Vec<usize> = prod
+            .match_indices(think_needle)
+            .map(|(i, _)| i)
+            .collect();
+        let text_positions: Vec<usize> = prod.match_indices(text_needle).map(|(i, _)| i).collect();
+        let done_positions: Vec<usize> = prod.match_indices(done_needle).map(|(i, _)| i).collect();
+        assert!(
+            think_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush think_unmasker, got {}",
+            think_positions.len()
+        );
+        assert!(
+            text_positions.len() >= 2,
+            "both [DONE] and loop-end paths must flush text_unmasker, got {}",
+            text_positions.len()
+        );
+        assert!(done_positions.len() >= 2, "expected two DoneEvt sites");
+        let first_done = done_positions[0];
+        assert!(
+            think_positions[0] < first_done && text_positions[0] < first_done,
+            "[DONE] branch must flush before DoneEvt"
+        );
+        let last_done = *done_positions.last().unwrap();
+        assert!(
+            think_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush think_unmasker before DoneEvt"
+        );
+        assert!(
+            text_positions
+                .iter()
+                .any(|&p| p > first_done && p < last_done),
+            "loop-end path must flush text_unmasker before DoneEvt"
+        );
     }
 }

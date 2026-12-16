@@ -26,9 +26,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-/// 车牌省份简称（与 Python `_PLATE_RE` 逐字一致——28 个，琼/晋/蒙不在其中，
-/// 属已知覆盖边界，与既有审计口径保持 parity）
-const PROVINCES: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新";
+/// 车牌省份简称（31 个省级简称）：脱敏识别、参数校验、agent.rs 快速路由与
+/// agentcore-mcp `_PLATE_RE` 共用同一口径（含 晋/琼/蒙；跨语言文件同步维护）。
+pub(crate) const PROVINCES: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
 /// 车牌分隔符（P0-2 审计修订：苏E·1A2B3 等写法此前漏脱敏）
 const PLATE_SEPS: &str = "·•.・";
 const ORG_SUFFIXES: [&str; 4] = ["有限公司", "股份公司", "集团", "合伙企业"];
@@ -96,17 +96,48 @@ fn marker_exists() -> bool {
     std::path::Path::new(r"C:\Users\user\.agent-core-mask-off").exists()
 }
 
+/// 默认 mask 映射路径。判据用 debug_assertions 而非 cfg(test)：`--bin` 测试与
+/// `tests/` 集成测试把库 crate 作为依赖编译（不带 cfg(test)）；默认的 dev 与 test
+/// profile 都带调试断言，所以 lib 单测、主程序单测、集成测试的默认路径都落临时目录。
+/// 生产部署固定用 `cargo build --release --locked`（调试断言关闭，逻辑逐字不变）。
+/// 未覆盖的范围：`cargo test --release` 不带调试断言。release profile 的单元测试会因
+/// 缺少 `debug_default_mask_path` 编译失败，这是有意的护栏。release profile 的集成测试
+/// （如手工启用的 `tests/eval_*.rs`）仍会回落生产默认路径，不得在生产机上运行，除非
+/// 显式设置 AGENTCORE_MASK_FILE 与 AGENTCORE_ORG_DICT。带调试断言的非测试构建
+/// （`cargo run`）同样落临时目录。AGENTCORE_MASK_FILE 环境变量仍优先。
+fn default_mask_map_path() -> std::path::PathBuf {
+    #[cfg(debug_assertions)]
+    {
+        // dev 与 test profile 默认落临时目录（与 init_env 一致），绝不回落生产默认路径。
+        return std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
+        std::path::Path::new(&root)
+            .join("agent_core_chat")
+            .join("work")
+            .join("pfaix_mask_map.json")
+    }
+}
+
+/// 调试断言构建下暴露“环境变量未设时 mask_map_path 会用的默认路径”，
+/// 供测试二进制验证默认路径隔离（直接复用内部默认分支，不复制逻辑）。
+/// 只在调试断言下存在：release profile 的单元测试因此编译失败，而不是去碰生产路径。
+#[cfg(debug_assertions)]
+pub fn debug_default_mask_path() -> std::path::PathBuf {
+    default_mask_map_path()
+}
+
 fn mask_map_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("AGENTCORE_MASK_FILE") {
         if !p.trim().is_empty() {
             return std::path::PathBuf::from(p);
         }
     }
-    let root = std::env::var("PFAIX_AGENTS_ROOT").unwrap_or_else(|_| r"D:\pfaix_agents".into());
-    std::path::Path::new(&root)
-        .join("agent_core_chat")
-        .join("work")
-        .join("pfaix_mask_map.json")
+    default_mask_map_path()
 }
 
 struct State {
@@ -169,15 +200,29 @@ fn org_dict(state: &mut State) -> Arc<Vec<String>> {
     arc
 }
 
+/// 默认组织词典路径：判据同 default_mask_map_path 用 debug_assertions，
+/// 覆盖 dev 与 test profile 下的主程序单测与集成测试；release profile 不在
+/// 保护范围内（见 default_mask_map_path 的说明），release（debug_assertions 关闭）
+/// 逻辑逐字不变。AGENTCORE_ORG_DICT 环境变量仍优先。
+#[cfg(debug_assertions)]
+fn default_org_dict_path() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("agent_core_privacy_tests")
+        .join("org_dict.json")
+}
+
+#[cfg(not(debug_assertions))]
+fn default_org_dict_path() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    std::path::Path::new(&home).join(".pfaix_org_dict.json")
+}
+
 fn load_org_dict() -> Vec<String> {
     let path = std::env::var("AGENTCORE_ORG_DICT")
         .ok()
         .filter(|p| !p.trim().is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("USERPROFILE").unwrap_or_default();
-            std::path::Path::new(&home).join(".pfaix_org_dict.json")
-        });
+        .unwrap_or_else(default_org_dict_path);
     let mut names: Vec<String> = Vec::new();
     match std::fs::read_to_string(&path) {
         Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
@@ -271,6 +316,40 @@ fn match_plate(chars: &[char], i: usize) -> Option<(PiiKind, String, usize)> {
         return None;
     }
     Some((PiiKind::Car, chars[i..j].iter().collect(), j - i))
+}
+
+fn is_plate_letter_ci(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c.to_ascii_uppercase(), 'I' | 'O')
+}
+
+fn is_plate_body_char_ci(c: char) -> bool {
+    c.is_ascii_digit() || is_plate_letter_ci(c)
+}
+
+/// 白名单参数校验用车牌格式：31 省份简称 + 无 I/O 英文字母 + 可选一位分隔符
+/// （·•.・）+ 5-6 位字母数字，整串匹配，忽略大小写（仅允许首尾 trim，不做其它
+/// 归一化）。注意与识别用的 `match_plate` 口径不同：不误拒真实车牌优先。
+pub fn is_plate(s: &str) -> bool {
+    let chars: Vec<char> = s.trim().chars().collect();
+    let n = chars.len();
+    if n == 0 || !PROVINCES.contains(chars[0]) {
+        return false;
+    }
+    if n < 2 || !is_plate_letter_ci(chars[1]) {
+        return false;
+    }
+    let mut i = 2;
+    if i < n && PLATE_SEPS.contains(chars[i]) {
+        i += 1;
+    }
+    let body_start = i;
+    while i < n {
+        if !is_plate_body_char_ci(chars[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    (5..=6).contains(&(i - body_start))
 }
 
 fn match_phone(chars: &[char], i: usize) -> Option<(PiiKind, String, usize)> {
@@ -383,26 +462,152 @@ pub fn mask_text(text: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
-/// 反掩码：有改写返回 Some(新串)。
-pub fn unmask_text(text: &str) -> Option<String> {
-    if text.is_empty() || disabled() {
+/// 解析 token 括号内文本（如 `「车牌137」` → `车牌137`）；非括号 token 返回 None。
+fn token_inner(tok: &str) -> Option<&str> {
+    let t = tok.trim();
+    if let Some(inner) = t.strip_prefix('「').and_then(|r| r.strip_suffix('」')) {
+        return Some(inner);
+    }
+    t.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+}
+
+/// 识别标准占位符内文（类别 + 1 位以上数字），返回类别名。
+fn token_kind(inner: &str) -> Option<&'static str> {
+    for kind in ["车牌", "公司", "手机", "证件"] {
+        if let Some(rest) = inner.strip_prefix(kind) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// 车牌类裸写法 `车牌N` 还原：前后紧邻字符都不是 ASCII 数字时才替换，
+/// 避免 `车牌13` 误吃 `车牌137` 的一段或吃掉更长数字的一部分。
+fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
+    if !s.contains(bare) {
         return None;
     }
+    let chars: Vec<char> = s.chars().collect();
+    let needle: Vec<char> = bare.chars().collect();
+    if needle.is_empty() || needle.len() > chars.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < chars.len() {
+        if i + needle.len() <= chars.len() && chars[i..i + needle.len()] == needle[..] {
+            let prev_ok = i == 0 || !chars[i - 1].is_ascii_digit();
+            let next_ok =
+                i + needle.len() == chars.len() || !chars[i + needle.len()].is_ascii_digit();
+            if prev_ok && next_ok {
+                out.push_str(real);
+                i += needle.len();
+                changed = true;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if changed { Some(out) } else { None }
+}
+
+/// 括号互认替换：`「inner」` 与 `[inner]` 任意位置互认。用 match_indices 定位
+/// inner，检查前后字符是否对应括号，命中才分配输出 String（零命中零分配）。
+fn replace_bracket_forms(s: &mut String, inner: &str, real: &str) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut changed = false;
+    for (idx, _) in s.match_indices(inner) {
+        if idx < last {
+            continue;
+        }
+        let prev = s[..idx].chars().next_back();
+        let rest = idx + inner.len();
+        let next = s[rest..].chars().next();
+        let (open, close) = match (prev, next) {
+            (Some('「'), Some('」')) => ('「', '」'),
+            (Some('['), Some(']')) => ('[', ']'),
+            _ => continue,
+        };
+        let start = idx - open.len_utf8();
+        if out.is_none() {
+            out = Some(String::with_capacity(s.len()));
+        }
+        let buf = out.as_mut().expect("out initialized");
+        buf.push_str(&s[last..start]);
+        buf.push_str(real);
+        last = rest + close.len_utf8();
+        changed = true;
+    }
+    if !changed {
+        return false;
+    }
+    let mut result = out.expect("changed implies out");
+    result.push_str(&s[last..]);
+    *s = result;
+    true
+}
+
+/// 纯函数核心：按给定映射表做反掩码（测试可用本地映射表隔离全局 STATE）。
+fn unmask_with_map(
+    map: &BTreeMap<String, String>,
+    text: &str,
+    bare: bool,
+) -> Option<String> {
     let mut s = text.to_string();
     let mut changed = false;
-    {
-        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        // 长值优先替换（防「车牌1」是「车牌10」的前缀）
-        let mut pairs: Vec<(&String, &String)> = guard.map.iter().map(|(k, v)| (k, v)).collect();
-        pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
-        for (real, tok) in pairs {
+    // 两种左括号都不在文本中时，整轮跳过括号互认扫描（常见无括号正文）。
+    let has_brackets = s.contains('「') || s.contains('[');
+    // 长值优先替换（防「车牌1」是「车牌10」的前缀）
+    let mut pairs: Vec<(&String, &String)> = map.iter().map(|(k, v)| (k, v)).collect();
+    pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
+    for (real, tok) in pairs {
+        let Some(inner) = token_inner(tok) else {
             if s.contains(tok.as_str()) {
                 s = s.replace(tok.as_str(), real);
+                changed = true;
+            }
+            continue;
+        };
+        // ① 括号写法互认：「X」与 [X] 任意位置均可还原。
+        if has_brackets && replace_bracket_forms(&mut s, inner, real) {
+            changed = true;
+        }
+        // ② 裸写法容错（流式 push 传 bare=false 时完全跳过，避免切段误还原）。
+        if bare {
+            let Some(kind) = token_kind(inner) else {
+                continue;
+            };
+            if kind == "车牌" {
+                if let Some(updated) = replace_bare_plate(&s, inner, real) {
+                    s = updated;
+                    changed = true;
+                }
+            } else if s.trim() == inner {
+                // 公司/手机/证件裸写法只在整串 trim 后恰好等于它时还原，
+                // 避免 `公司1楼`、`手机1个` 这类正文被误改。
+                s = s.replacen(inner, real, 1);
                 changed = true;
             }
         }
     }
     if changed { Some(s) } else { None }
+}
+
+/// 反掩码：有改写返回 Some(新串)。
+pub fn unmask_text(text: &str) -> Option<String> {
+    if text.is_empty() || disabled() {
+        return None;
+    }
+    let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    unmask_with_map(&guard.map, text, true)
 }
 
 /// 便宜的启发式门控：文本是否可能含任一类 PII（供 sanitize_messages 零克隆
@@ -471,20 +676,28 @@ impl StreamUnmasker {
     pub fn new() -> Self {
         Self { carry: String::new() }
     }
-    pub fn push(&mut self, chunk: &str) -> String {
+    /// 测试接缝：与 `push` 同一实现，映射表与 disabled 状态由参数注入
+    /// （`push` 在取 STATE 锁之前先探测 disabled 再传入）。
+    fn push_with_map(
+        &mut self,
+        chunk: &str,
+        map: &BTreeMap<String, String>,
+        disabled: bool,
+    ) -> String {
         if chunk.is_empty() {
             return String::new();
         }
         self.carry.push_str(chunk);
         let mut s = std::mem::take(&mut self.carry);
-        if let Some(u) = unmask_text(&s) {
-            s = u;
+        if !disabled {
+            if let Some(u) = unmask_with_map(map, &s, false) {
+                s = u;
+            }
         }
         // 尾部 holdback：s 的某后缀是已知 token 的真前缀 → 留待下轮
         let hold_chars = {
-            let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
             let mut best = 0usize;
-            for tok in guard.map.values() {
+            for tok in map.values() {
                 let tc: Vec<char> = tok.chars().collect();
                 for k in (1..tc.len()).rev() {
                     if k <= best {
@@ -511,9 +724,27 @@ impl StreamUnmasker {
         }
         s
     }
-    pub fn flush(&mut self) -> String {
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let disabled = disabled();
+        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        self.push_with_map(chunk, &guard.map, disabled)
+    }
+    /// 测试接缝：与 `flush` 同一实现，映射表与 disabled 状态由参数注入
+    /// （`flush` 在取 STATE 锁之前先探测 disabled 再传入）。
+    fn flush_with_map(&mut self, map: &BTreeMap<String, String>, disabled: bool) -> String {
         let s = std::mem::take(&mut self.carry);
-        unmask_text(&s).unwrap_or(s)
+        if disabled {
+            return s;
+        }
+        unmask_with_map(map, &s, true).unwrap_or(s)
+    }
+    pub fn flush(&mut self) -> String {
+        let disabled = disabled();
+        let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        self.flush_with_map(&guard.map, disabled)
     }
 }
 
@@ -543,7 +774,7 @@ mod tests {
             let dict = dir.join("org_dict.json");
             let _ = std::fs::write(
                 &dict,
-                "[\"江苏理文造纸\",\"理文造纸\",\"苏州天悦环保\",\"天悦环保\",\"舒心环境\",\"苏州新立丰\"]",
+                "[\"江苏示例生态科技\",\"示例生态科技\",\"苏州天悦环保\",\"天悦环保\",\"舒心环境\",\"苏州新立丰\"]",
             );
             std::env::set_var("AGENTCORE_ORG_DICT", &dict);
         });
@@ -569,7 +800,7 @@ mod tests {
 
     #[test]
     fn phone_variants() {
-        for p in ["13812345678", "+8613812345678", "8613812345678"] {
+        for p in ["13900000001", "+8613900000001", "8613900000001"] {
             let out = mask(&format!("联系{}即可", p));
             assert!(!out.contains(p), "{} 应被掩码，got {}", p, out);
         }
@@ -579,7 +810,7 @@ mod tests {
 
     #[test]
     fn idcard_variants() {
-        for p in ["320581199001011234", "32058119900101123X", "32058119900101123x"] {
+        for p in ["320102199001010010", "32010219900101007X", "32010219900101007x"] {
             let out = mask(p);
             assert!(!out.contains(p), "got {}", out);
             assert!(out.contains("「证件"), "got {}", out);
@@ -591,7 +822,7 @@ mod tests {
         let out = mask("苏州新立丰环保科技有限公司进场");
         assert!(out.contains("「公司"), "got {}", out);
         // roundtrip：mask 后 unmask 应还原原文
-        let src = "苏E·1A2B3 江苏理文造纸 +8613812345678 32058119900101123X 常熟市雷博尔再生资源有限公司 吨位23.5";
+        let src = "苏E·1A2B3 江苏示例生态科技 +8613900000001 32010219900101007X 示例环保服务有限公司 吨位23.5";
         let m = mask(src);
         let back = unmask_text(&m).unwrap_or_else(|| m.clone());
         assert_eq!(back, src, "roundtrip 失败: {}", m);
@@ -623,5 +854,275 @@ mod tests {
         unmask_value(&mut v);
         assert_eq!(v["plate"], "苏E88888");
         assert_eq!(v["nested"]["list"][0], "苏E88888");
+    }
+
+    fn local_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(real, tok)| (real.to_string(), tok.to_string()))
+            .collect()
+    }
+
+    fn unmask_in(map: &BTreeMap<String, String>, s: &str) -> String {
+        unmask_with_map(map, s, true).unwrap_or_else(|| s.to_string())
+    }
+
+    #[test]
+    fn unmask_tolerates_bracket_variants_and_bare_plate_form() {
+        let map = local_map(&[("苏B12345", "「车牌137」")]);
+        // 既有行为保留：书名号整串还原
+        assert_eq!(unmask_in(&map, "「车牌137」"), "苏B12345");
+        // 方括号写法互认（任意位置）
+        assert_eq!(unmask_in(&map, "[车牌137]"), "苏B12345");
+        assert_eq!(
+            unmask_in(&map, "车牌：[车牌137] 进场"),
+            "车牌：苏B12345 进场"
+        );
+        // 裸车牌写法在句中还原
+        assert_eq!(unmask_in(&map, "车牌：车牌137"), "车牌：苏B12345");
+        // 裸车牌前后紧贴 ASCII 数字时不还原
+        assert_eq!(unmask_in(&map, "1车牌137"), "1车牌137");
+        assert_eq!(unmask_in(&map, "车牌1378"), "车牌1378");
+        assert_eq!(unmask_in(&map, "2车牌1379"), "2车牌1379");
+    }
+
+    #[test]
+    fn unmask_longest_token_wins_and_respects_digit_boundaries() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+        ]);
+        assert_eq!(unmask_in(&map, "车牌137"), "苏B22222");
+        assert_eq!(unmask_in(&map, "车牌13"), "苏B11111");
+        // 只有短 token 时，不误吃更长数字的前缀
+        let map13 = local_map(&[("苏B11111", "「车牌13」")]);
+        assert_eq!(unmask_in(&map13, "车牌137"), "车牌137");
+    }
+
+    #[test]
+    fn unmask_non_plate_bare_only_when_whole_trimmed_string() {
+        let map = local_map(&[
+            ("示例环境科技有限公司", "「公司1」"),
+            ("示例环境", "「公司12」"),
+            ("测试手机号", "「手机1」"),
+            ("测试证件号", "「证件1」"),
+        ]);
+        assert_eq!(unmask_in(&map, "公司12点来"), "公司12点来");
+        assert_eq!(unmask_in(&map, "手机1个"), "手机1个");
+        assert_eq!(unmask_in(&map, "公司1"), "示例环境科技有限公司");
+        assert_eq!(unmask_in(&map, "手机1"), "测试手机号");
+        assert_eq!(unmask_in(&map, "[公司12]"), "示例环境");
+        assert_eq!(unmask_in(&map, "「公司12」"), "示例环境");
+    }
+
+    #[test]
+    fn unmask_bare_flag_controls_bare_forms_but_not_brackets() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+            ("示例环境科技有限公司", "「公司1」"),
+        ]);
+        assert_eq!(unmask_with_map(&map, "车牌13", false), None);
+        assert_eq!(
+            unmask_with_map(&map, "车牌137", true),
+            Some("苏B22222".to_string())
+        );
+        assert_eq!(
+            unmask_with_map(&map, "[车牌137]", false),
+            Some("苏B22222".to_string())
+        );
+        assert_eq!(unmask_with_map(&map, "[车牌13", false), None);
+        assert_eq!(unmask_with_map(&map, "公司1", false), None);
+        assert_eq!(
+            unmask_with_map(&map, "公司1", true),
+            Some("示例环境科技有限公司".to_string())
+        );
+    }
+
+    #[test]
+    fn stream_push_skips_bare_rules_while_flush_applies_them() {
+        let map = local_map(&[
+            ("苏B11111", "「车牌13」"),
+            ("苏B22222", "「车牌137」"),
+        ]);
+        // push 路径半截裸写法不得按「车牌13」误还原成另一辆车
+        let mut u = StreamUnmasker::new();
+        assert_eq!(u.push_with_map("车牌13", &map, false), "车牌13");
+        // 闭合方括号 token 在 push 路径照常还原
+        let mut u2 = StreamUnmasker::new();
+        assert_eq!(u2.push_with_map("[车牌137]", &map, false), "苏B22222");
+        // flush 路径（bare = true）可做裸写法还原
+        let mut u3 = StreamUnmasker {
+            carry: "车牌137".to_string(),
+        };
+        assert_eq!(u3.flush_with_map(&map, false), "苏B22222");
+        let company_map = local_map(&[("示例环境科技有限公司", "「公司1」")]);
+        let mut u4 = StreamUnmasker {
+            carry: "公司1".to_string(),
+        };
+        assert_eq!(
+            u4.flush_with_map(&company_map, false),
+            "示例环境科技有限公司"
+        );
+    }
+
+    #[test]
+    fn stream_seams_respect_disabled_flag() {
+        let map = local_map(&[("苏B22222", "「车牌137」")]);
+        // disabled=true：push/flush 都不得做任何还原
+        let mut u = StreamUnmasker::new();
+        assert_eq!(u.push_with_map("「车牌137」", &map, true), "「车牌137」");
+        let mut u2 = StreamUnmasker {
+            carry: "「车牌137」".to_string(),
+        };
+        assert_eq!(u2.flush_with_map(&map, true), "「车牌137」");
+        // disabled=false：正常还原
+        let mut u3 = StreamUnmasker::new();
+        assert_eq!(u3.push_with_map("「车牌137」", &map, false), "苏B22222");
+    }
+
+    #[test]
+    fn unmask_bracket_forms_multiple_occurrences() {
+        let map = local_map(&[("苏B12345", "「车牌137」")]);
+        assert_eq!(
+            unmask_in(&map, "「车牌137」与[车牌137]"),
+            "苏B12345与苏B12345"
+        );
+    }
+
+    #[test]
+    fn is_plate_boundaries() {
+        // 31 个省份逐个通过
+        assert_eq!(PROVINCES.chars().count(), 31);
+        for p in PROVINCES.chars() {
+            let s = format!("{p}A12345");
+            assert!(is_plate(&s), "{s} 应通过");
+        }
+        // 字母位含 I/O、全角数字、内部空白、多余字符、4/7 位均不通过
+        assert!(!is_plate("苏I12345"));
+        assert!(!is_plate("苏O12345"));
+        assert!(!is_plate("苏B１２３４５"));
+        assert!(is_plate("苏B·12345"));
+        assert!(is_plate("苏b12345"));
+        assert!(!is_plate("苏B 12345"));
+        assert!(!is_plate("x苏B12345"));
+        assert!(!is_plate("苏B12345#"));
+        assert!(!is_plate("苏B1234"));
+        assert!(!is_plate("苏B1234567"));
+    }
+
+    #[test]
+    fn new_province_plates_mask_unmask_bracket_and_bare_forms() {
+        for (province, plate) in [("晋", "晋A12345"), ("琼", "琼B12345"), ("蒙", "蒙C123456")] {
+            let src = format!("车辆{}进场签到", plate);
+            // 脱敏
+            let masked = mask(&src);
+            assert!(!masked.contains(plate), "{province} 车牌未脱敏: {masked}");
+            assert!(masked.contains("「车牌"), "{province} 缺占位符: {masked}");
+            // 反掩码
+            let back = unmask_text(&masked).unwrap_or_else(|| masked.clone());
+            assert_eq!(back, src, "{province} 反掩码还原失败: {masked}");
+
+            // 括号互认（「」/[  ]）+ 裸写法容错（本地映射隔离）
+            let map = local_map(&[(plate, "「车牌137」")]);
+            assert_eq!(unmask_in(&map, "「车牌137」"), plate);
+            assert_eq!(unmask_in(&map, "[车牌137]"), plate);
+            assert_eq!(unmask_in(&map, "车牌：车牌137"), format!("车牌：{}", plate));
+        }
+    }
+
+    #[test]
+    fn recognition_and_validation_province_sets_match() {
+        use std::collections::BTreeSet;
+        const ALL_31: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
+        let recognize: BTreeSet<char> = PROVINCES.chars().collect();
+        let validate: BTreeSet<char> = ALL_31
+            .chars()
+            .filter(|p| is_plate(&format!("{}A12345", p)))
+            .collect();
+        assert_eq!(recognize, validate, "识别与校验省份集合应完全一致");
+        assert_eq!(recognize, ALL_31.chars().collect::<BTreeSet<char>>());
+    }
+
+    #[test]
+    fn mask_map_default_path_in_test_build_is_temp_not_production() {
+        if let Ok(v) = std::env::var("AGENTCORE_MASK_FILE") {
+            if !v.trim().is_empty() {
+                eprintln!(
+                    "skip mask_map_default_path_in_test_build_is_temp_not_production: AGENTCORE_MASK_FILE 已设置"
+                );
+                return;
+            }
+        }
+        let path = mask_map_path();
+        let rendered = path.to_string_lossy().to_string();
+        let expected = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        let lower = rendered.to_ascii_lowercase();
+        assert_eq!(
+            path, expected,
+            "测试构建默认 mask_map 路径应为临时目录路径，got: {rendered}"
+        );
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn mask_text_without_init_env_writes_default_map_into_temp() {
+        // 不调用 init_env：模拟其他模块单元测试直接走默认路径。
+        let out = mask_text("苏B12345");
+        assert!(out.is_some(), "合成车牌应被脱敏");
+        let map_path = std::env::temp_dir()
+            .join("agent_core_privacy_tests")
+            .join("mask_map.json");
+        // 与其他测试并行时 init_env 的 Once 可能恰好重置文件，短暂轮询等落盘稳定。
+        let mut last = String::new();
+        let mut found = false;
+        for _ in 0..100 {
+            if let Ok(body) = std::fs::read_to_string(&map_path) {
+                last = body;
+                if last.contains("苏B12345") {
+                    found = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            found,
+            "临时目录 mask_map.json 应含合成车牌条目: {}; last={}",
+            map_path.display(),
+            last
+        );
+    }
+
+    #[test]
+    fn debug_default_mask_path_is_temp_not_production() {
+        let path = debug_default_mask_path();
+        let rendered = path.to_string_lossy().to_string();
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "默认 mask_map 路径应在临时目录下，got: {rendered}"
+        );
+        assert!(
+            !lower.starts_with("d:\\"),
+            "默认 mask_map 路径不应以 D:\\ 开头，got: {rendered}"
+        );
+        assert!(
+            !lower.contains("pfaix_agents"),
+            "默认 mask_map 路径不应包含 pfaix_agents，got: {rendered}"
+        );
     }
 }

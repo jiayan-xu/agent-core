@@ -339,14 +339,59 @@ pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
     Some((auto, reason))
 }
 
+/// 判断工具名是否为白名单工具：去首尾空白后忽略 ASCII 大小写比较。
+pub fn is_whitelist_tool_name(tool: &str) -> bool {
+    tool.trim().eq_ignore_ascii_case("manage_whitelist")
+}
+
+/// 参数归一化（对齐 dashboard `WhitelistSkill._norm_str`，预检与撤销参数共用）：
+/// str -> strip；list/tuple -> 各元素 str(x).strip() 拼接非空项；None -> ""；
+/// 其余 -> str(v).strip()。
+pub fn norm_str_value(v: Option<&serde_json::Value>) -> String {
+    fn python_str(v: &serde_json::Value) -> String {
+        match v {
+            serde_json::Value::Null => "None".to_string(),
+            serde_json::Value::Bool(b) => {
+                if *b {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => v.to_string(),
+        }
+    }
+    match v {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                let piece = python_str(item);
+                let t = piece.trim();
+                if !t.is_empty() {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        Some(other) => python_str(other).trim().to_string(),
+    }
+}
+
 /// 改前状态抓取：返回 (before_state, undo_args)。
 /// 首批仅 manage_whitelist（行级可逆）；其余自动区工具返回 None（不可撤销但可审计）。
 pub fn build_undo_for(tool: &str, executed_args: &serde_json::Value, before: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    if tool != "manage_whitelist" {
+    if !is_whitelist_tool_name(tool) {
         return None;
     }
-    let action = executed_args.get("action").and_then(|a| a.as_str())?.to_lowercase();
-    let plate = executed_args.get("plate").and_then(|p| p.as_str())?.to_string();
+    let action = norm_str_value(executed_args.get("action")).to_lowercase();
+    let plate = norm_str_value(executed_args.get("plate"));
+    if plate.is_empty() {
+        return None;
+    }
     match action.as_str() {
         // add 的逆按 before 分支：改前已存在（覆盖写）→ 恢复原 company/waste_type；
         // 改前不存在（纯新增）→ remove 软删。ocr 审查 high：无条件 remove 会误删
@@ -504,5 +549,72 @@ mod tests {
         .unwrap();
         assert_eq!(u["action"], "update_waste_type");
         assert_eq!(u["waste_type"], "旧种类");
+    }
+
+    #[test]
+    fn undo_tool_name_case_and_whitespace_matches_canonical() {
+        let args = serde_json::json!({"action":"add","plate":"苏B12345"});
+        let before = serde_json::json!({"found": false});
+        let canonical = build_undo_for("manage_whitelist", &args, Some(&before))
+            .expect("规范名应产出撤销参数");
+        for variant in ["Manage_Whitelist", "manage_whitelist ", "  MANAGE_WHITELIST  "] {
+            let u = build_undo_for(variant, &args, Some(&before))
+                .unwrap_or_else(|| panic!("variant={variant} 应产出撤销参数"));
+            assert_eq!(u, canonical, "variant={variant} 撤销参数应与规范名一致");
+        }
+    }
+
+    #[test]
+    fn undo_normalizes_array_plate_and_spaced_action() {
+        let before = serde_json::json!({"found": false});
+        let canonical_args = serde_json::json!({"action":"add","plate":"苏B12345"});
+        let canonical = build_undo_for("manage_whitelist", &canonical_args, Some(&before))
+            .expect("规范输入应产出撤销参数");
+
+        let arr_plate = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":"add","plate":["苏B","12345"]}),
+            Some(&before),
+        )
+        .expect("数组 plate 应产出撤销参数");
+        assert_eq!(arr_plate, canonical);
+
+        let spaced = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":"  ADD  ","plate":"苏B12345"}),
+            Some(&before),
+        )
+        .expect("带首尾空白 action 应产出撤销参数");
+        assert_eq!(spaced, canonical);
+
+        let both_arrays = build_undo_for(
+            "manage_whitelist",
+            &serde_json::json!({"action":[" ad","d "],"plate":[" 苏B ","12345"]}),
+            Some(&before),
+        )
+        .expect("数组 action/plate 应产出撤销参数");
+        assert_eq!(both_arrays, canonical);
+    }
+
+    #[test]
+    fn whitelist_tool_predicate_handles_case_and_whitespace() {
+        for good in [
+            "manage_whitelist",
+            "Manage_Whitelist",
+            "MANAGE_WHITELIST",
+            " manage_whitelist ",
+            "\tmanage_whitelist\n",
+        ] {
+            assert!(is_whitelist_tool_name(good), "{good:?} 应为白名单工具");
+        }
+        for bad in [
+            "sync_whitelist_plates",
+            "manage_whitelist_extra",
+            "manage_whitelist2",
+            "whitelist",
+            " manage_whitelist_ ",
+        ] {
+            assert!(!is_whitelist_tool_name(bad), "{bad:?} 不应为白名单工具");
+        }
     }
 }
