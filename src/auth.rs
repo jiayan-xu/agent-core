@@ -11,7 +11,8 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 
-use agent_core::mcp_client::McpClient;
+use agent_core::audit::AuditLogger;
+use agent_core::mcp_client::{McpCallError, McpClient};
 
 use crate::config::{env_memoria_admin_key, extract_register_badge, memoria_proxy_client};
 use crate::state::{AppState, NsCacheEntry};
@@ -23,6 +24,24 @@ pub(crate) fn unauthorized(message: &str) -> axum::response::Response {
         axum::Json(serde_json::json!({"error": "unauthorized", "message": message})),
     )
         .into_response()
+}
+
+/// 鉴权失败原因（2026-12-16）。现状 `Err(Response)` 藏住原因，中间件无法区分
+/// 「Memoria 不可达」与「Memoria 明确拒绝」——用最小枚举把原因透出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthFailure {
+    /// 无身份标识（x-agent-id 与 x-user-tag 均未提供）
+    NoIdentity,
+    /// Memoria 明确拒绝（空授予 / JSON-RPC 错误 / 身份不存在或已吊销）
+    Denied,
+    /// Memoria 不可达（传输失败 / 超时 / HTTP 5xx），身份未得到判定
+    Unavailable,
+}
+
+/// 内部鉴权错误：失败分类 + 对外 401 响应（文案保持原样，不暴露内部细节）。
+struct AuthError {
+    failure: AuthFailure,
+    response: axum::response::Response,
 }
 
 /// 身份认证：从 header 取 X-Agent-Id + X-Agent-Key，向 Memoria 反查调用者命名空间授权。
@@ -114,14 +133,48 @@ pub(crate) async fn authenticate(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
-    authenticate_with(headers, st, xtag_require_key()).await
+    authenticate_with(headers, st, xtag_require_key())
+        .await
+        .map_err(|e| e.response)
 }
 
+/// 旧签名薄委托：参照 [`authenticate_with_lookup_budget`]，`lookup_budget = None`（不限时）。
 async fn authenticate_with(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
     require_key: bool,
-) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+) -> Result<(String, Vec<String>, bool), AuthError> {
+    authenticate_with_lookup_budget(headers, st, require_key, None).await
+}
+
+/// 鉴权失败审计落点：`Unavailable` 原本就走后台上报；有查询预算的引导候选路径
+/// （`lookup_budget.is_some()`）无论失败分类（含 `Denied`）一律走 detached，避免
+/// Memoria 给出明确拒绝后在上报阶段挂住，把 401 延迟拖过托盘超时。
+/// 无预算的非候选路径保持原样：`Denied` 仍同步等待远程上报完成。
+async fn audit_auth_fail(
+    logger: &AuditLogger,
+    lookup_budget: Option<Duration>,
+    failure: AuthFailure,
+    agent_id: &str,
+    detail: &str,
+) {
+    if failure == AuthFailure::Unavailable || lookup_budget.is_some() {
+        logger.auth_fail_detached(agent_id, detail).await;
+    } else {
+        logger.auth_fail(agent_id, detail).await;
+    }
+}
+
+/// 同 [`authenticate_with`]，但 `get_allowed_ns` 查询可受 `lookup_budget` 限时：
+/// `None` 不限时；`Some(budget)` 只对 `mcp.call_json_typed_once("get_allowed_ns", ...)`
+/// 这一个单次尝试查询套超时，超时按传输不可达（`Unavailable`）处理。查询得出明确
+/// 拒绝之后的所有逻辑（回滚通道、审计、缓存、返回）都在超时之外执行，不会被取消改写。
+async fn authenticate_with_lookup_budget(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    require_key: bool,
+    lookup_budget: Option<Duration>,
+) -> Result<(String, Vec<String>, bool), AuthError> {
     // 身份：优先 x-agent-id；否则回退 x-user-tag（默认仍须有效 x-agent-key，仅回滚开关置 0 时走旧自动开户）。
     let raw_agent_id = headers
         .get("x-agent-id")
@@ -145,13 +198,17 @@ async fn authenticate_with(
     } else if !user_tag.is_empty() {
         (user_tag, true)
     } else {
-        // P2-2：鉴权失败审计（无身份）
-        if let Some(ref a) = *st.agent.lock().await {
+        // P2-2：鉴权失败审计（无身份）；先 clone 锁内 Option 再锁外审计，不跨 await 持锁
+        let agent = st.agent.lock().await.clone();
+        if let Some(a) = agent {
             a.audit_logger
                 .auth_fail("", "缺少身份标识（x-agent-id / x-user-tag 均未提供）")
                 .await;
         }
-        return Err(unauthorized("请先通过 /api/register 注册身份"));
+        return Err(AuthError {
+            failure: AuthFailure::NoIdentity,
+            response: unauthorized("请先通过 /api/register 注册身份"),
+        });
     };
 
     let cfg_admin = st.config.lock().await.memoria_admin_key.clone();
@@ -185,11 +242,28 @@ async fn authenticate_with(
         }
     };
     if allowed_ns.is_empty() {
+        let mut ns_failure: Option<AuthFailure> = None;
         let mcp = McpClient::new(&server, &agent_id, &agent_key);
-        match mcp
-            .call_json("get_allowed_ns", &serde_json::json!({}))
-            .await
-        {
+        let query_args = serde_json::json!({});
+        let query_result = match lookup_budget {
+            Some(budget) => {
+                // 有预算的引导候选查询只尝试一次（无重试与退避）：预算超时只表示
+                // 这一次答复没能在预算内到达，4xx / 畸形响应当场按其答复分类。
+                match tokio::time::timeout(
+                    budget,
+                    mcp.call_json_typed_once("get_allowed_ns", &query_args),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(McpCallError::Transport(
+                        "get_allowed_ns 查询超过引导预算".to_string(),
+                    )),
+                }
+            }
+            None => mcp.call_json_typed("get_allowed_ns", &query_args).await,
+        };
+        match query_result {
             Ok(v) => {
                 allowed_ns = v
                     .get("allowed_ns")
@@ -201,7 +275,10 @@ async fn authenticate_with(
                     })
                     .unwrap_or_default();
             }
-            Err(_) => {}
+            // 传输不可达与对端明确拒绝（JSON-RPC 错误/4xx/畸形响应）必须分开：
+            // 前者身份未得到判定（Unavailable），后者就是拒绝（Denied）。
+            Err(McpCallError::Transport(_)) => ns_failure = Some(AuthFailure::Unavailable),
+            Err(McpCallError::Rpc(_)) => ns_failure = Some(AuthFailure::Denied),
         }
         // 过渡开关回滚通道：仅当 XTAG_REQUIRE_KEY=0（require_key 为假）时，
         // 安装实例（x-user-tag）才允许用管理密钥自动开户；缺省（开关为真）时
@@ -251,14 +328,23 @@ async fn authenticate_with(
         // 任意同事身份（渗透测试实证）。现要求登录态身份必须携带有效 badge
         // （x-agent-key），失效时客户端按正常登录流程重新取 badge。
         if allowed_ns.is_empty() {
+            let failure = ns_failure.unwrap_or(AuthFailure::Denied);
             // P2-2：鉴权失败审计（身份校验未通过）
-            if let Some(ref a) = *st.agent.lock().await {
-                a.audit_logger
-                    .auth_fail(&agent_id, "身份校验未通过（Memoria 未返回授权命名空间）")
-                    .await;
+            // 文案与实际原因一致：传输不可达 ≠ Memoria 未返回命名空间，否则同一请求
+            // 随后经本地引导放行时，审计里会同时出现互相矛盾的 auth_fail/auth_bootstrap。
+            let detail = match failure {
+                AuthFailure::Unavailable => "Memoria 不可达，未能校验身份",
+                _ => "身份校验未通过（Memoria 未返回授权命名空间）",
+            };
+            let agent = st.agent.lock().await.clone();
+            if let Some(a) = agent {
+                audit_auth_fail(&a.audit_logger, lookup_budget, failure, &agent_id, detail).await;
             }
             // 不向外部暴露内部错误细节（R6）
-            return Err(unauthorized("身份校验失败，请稍后重试"));
+            return Err(AuthError {
+                failure,
+                response: unauthorized("身份校验失败，请稍后重试"),
+            });
         }
         // P0：固废本部门工具包 ns  enrichment，保证 dashboard 技能可见。
         // P1-1b：缓存同时保留 Memoria 原始授予——enrich 仅为读/技能可见性，
@@ -287,6 +373,166 @@ pub(crate) struct AuthContext {
     pub(crate) from_usertag: bool,
 }
 
+/// 请求级鉴权入口（auth_middleware 唯一调用点；测试可直接调用）。
+///
+/// 本地引导通道（2026-12-16）：当且仅当 Memoria 传输不可达（Unavailable）且
+/// 身份来自 HTTP 头（非 query 注入）/ 对端回环 / x-agent-id=tray-local /
+/// x-agent-key 等于 TRAY_AGENT_KEY / 路径为服务编排受保护路由全部成立时放行，
+/// allowed_ns 为空且不写 ns_cache。Memoria 明确拒绝（Denied）绝不触发引导。
+pub(crate) async fn authorize_request(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
+) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+    authorize_request_with_budget(
+        headers,
+        st,
+        path,
+        peer,
+        identity_from_query,
+        TRAY_BOOTSTRAP_LOOKUP_BUDGET,
+    )
+    .await
+}
+
+/// 同 [`authorize_request`](authorize_request)，但引导候选请求等待 Memoria
+/// 鉴权结论的时间预算由调用方给定（生产传 [`TRAY_BOOTSTRAP_LOOKUP_BUDGET`]，
+/// 单测可调短）。
+///
+/// 预算语义：仅对引导候选请求的 `get_allowed_ns` 查询套预算；Memoria 在预算内
+/// 答复则以其结论为准（明确拒绝仍 401），超过预算未答复按 `Unavailable` 处理
+/// 并进入既有本地引导分支。查询之后的审计/缓存/返回逻辑都在超时之外执行。
+/// 非候选请求保持原路径、不加超时（`lookup_budget = None`）。
+async fn authorize_request_with_budget(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
+    budget: Duration,
+) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+    // 纯本地检查、无副作用：先算候选再决定是否给 authenticate_with 套预算。
+    let candidate = tray_bootstrap_allowed(headers, path, peer, identity_from_query);
+    let auth_result = if candidate {
+        authenticate_with_lookup_budget(headers, st, xtag_require_key(), Some(budget)).await
+    } else {
+        authenticate_with(headers, st, xtag_require_key()).await
+    };
+    match auth_result {
+        Ok(ok) => Ok(ok),
+        Err(e) => {
+            if e.failure == AuthFailure::Unavailable && candidate {
+                tracing::warn!(
+                    target: "auth",
+                    path = %path,
+                    agent_id = TRAY_BOOTSTRAP_AGENT_ID,
+                    reason = "memoria 不可达",
+                    "本地引导通道放行：memoria 不可达，tray-local 经回环调用服务编排路由"
+                );
+                let agent = st.agent.lock().await.clone();
+                if let Some(a) = agent {
+                    a.audit_logger
+                        .auth_bootstrap(
+                            TRAY_BOOTSTRAP_AGENT_ID,
+                            &format!("path={path} reason=memoria_unreachable"),
+                        )
+                        .await;
+                }
+                // allowed_ns 为空且不写 ns_cache：引导权限只覆盖服务编排受保护路由
+                // 的中间件放行，不形成可缓存的命名空间授予。
+                return Ok((TRAY_BOOTSTRAP_AGENT_ID.to_string(), Vec::new(), false));
+            }
+            Err(e.response)
+        }
+    }
+}
+
+const TRAY_BOOTSTRAP_AGENT_ID: &str = "tray-local";
+/// 引导候选请求等待 Memoria 鉴权结论的时间预算（2026-12-16）：
+/// memoria 挂住不应答时，完整重试链可达 90s+，而托盘请求 45s 超时；
+/// 预算内未答复按不可达进入本地引导分支。
+const TRAY_BOOTSTRAP_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// 常量时间等值比较（等长时逐字节异或累积；长度不同直接 false）。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 服务编排受保护路由（routes.rs protected 组）：
+/// `/api/services/detail`、`/api/services/tick`、`/api/services/{key}/start|stop|restart`。
+fn is_tray_service_route(path: &str) -> bool {
+    if path == "/api/services/detail" || path == "/api/services/tick" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/services/") else {
+        return false;
+    };
+    let mut segs = rest.split('/');
+    let (Some(key), Some(action), None) = (segs.next(), segs.next(), segs.next()) else {
+        return false;
+    };
+    !key.is_empty() && matches!(action, "start" | "stop" | "restart")
+}
+
+/// 托盘本地引导通道条件（全部满足才为真；`TRAY_AGENT_KEY` 未配置或为空 → 停用 fail-closed）：
+/// 身份来自 HTTP 头（非 query 注入）+ 对端回环 + `x-agent-id` 严格等于 `tray-local` +
+/// `x-agent-key` 常量时间等于 `TRAY_AGENT_KEY` + 路径属于服务编排受保护路由。
+fn tray_bootstrap_allowed(
+    headers: &axum::http::HeaderMap,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
+) -> bool {
+    // 身份必须来自 HTTP 头：query 注入的 agent_id / agent_key（EventSource 路径）会进
+    // URL 与访问日志，不得作为托盘引导凭据（fail-closed）。
+    if identity_from_query {
+        return false;
+    }
+    let Some(ip) = peer else {
+        return false;
+    };
+    // IPv4 映射的 IPv6 地址（如 ::ffff:127.0.0.1）需先规范化为 IPv4 再判回环：
+    // `IpAddr::is_loopback()` 对 `::ffff:127.0.0.1` 返回 false。
+    if !ip.to_canonical().is_loopback() {
+        return false;
+    }
+    if !is_tray_service_route(path) {
+        return false;
+    }
+    let header_id = headers
+        .get("x-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_id != TRAY_BOOTSTRAP_AGENT_ID {
+        return false;
+    }
+    let Ok(expected) = std::env::var("TRAY_AGENT_KEY") else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let header_key = headers
+        .get("x-agent-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_key.is_empty() {
+        return false;
+    }
+    constant_time_eq(header_key, expected)
+}
+
 /// 统一鉴权中间件。成功时把身份写入 extension；失败直接返回 401。
 /// 豁免路径：静态壳 / 健康检查 / 注册/登录 onboarding。
 pub(crate) async fn auth_middleware(
@@ -304,10 +550,17 @@ pub(crate) async fn auth_middleware(
     if exempt {
         return next.run(request).await;
     }
+    // 本地引导通道边界输入：请求路径 + 对端地址（主服务挂了 ConnectInfo）。
+    let path_for_auth = request.uri().path().to_string();
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
     // SECFIX 2026-11-21：EventSource 无法自定义 header，GET /api/chat/stream 允许
     // 通过 query 参数 agent_id / agent_key 携带身份（query 值保持原始编码，
     // authenticate 内部统一做 percent_decode）。
     let mut headers = request.headers().clone();
+    let mut identity_from_query = false;
     if !headers.contains_key("x-agent-id") {
         if let Some(q) = request.uri().query() {
             let mut q_agent_id = String::new();
@@ -324,6 +577,8 @@ pub(crate) async fn auth_middleware(
             if !q_agent_id.is_empty() {
                 if let Ok(hv) = axum::http::HeaderValue::from_str(&q_agent_id) {
                     headers.insert("x-agent-id", hv);
+                    // 记录身份来自 query：仅用于拒绝托盘本地引导（普通鉴权行为不变）。
+                    identity_from_query = true;
                 }
                 if !q_agent_key.is_empty() {
                     if let Ok(hv) = axum::http::HeaderValue::from_str(&q_agent_key) {
@@ -333,7 +588,7 @@ pub(crate) async fn auth_middleware(
             }
         }
     }
-    match authenticate(&headers, &st).await {
+    match authorize_request(&headers, &st, &path_for_auth, peer, identity_from_query).await {
         Ok((agent_id, allowed_ns, from_usertag)) => {
             let mut req = request;
             req.extensions_mut().insert(AuthContext {
@@ -554,12 +809,12 @@ mod ns_cache_gate_tests {
     #[test]
     fn authenticate_cache_read_goes_through_usable_gate() {
         let source: &str = include_str!("auth.rs");
-        // 只取 authenticate 函数体（止于其后的 AuthContext 定义），
-        // 排除本测试模块内对 ns_cache_usable 的正常调用
+        // 只取 authenticate_with_lookup_budget 函数体（止于其后的 AuthContext
+        // 定义），排除本测试模块内对 ns_cache_usable 的正常调用
         let auth_body: &str = source
-            .split("pub(crate) async fn authenticate(")
+            .split("async fn authenticate_with_lookup_budget(")
             .nth(1)
-            .expect("authenticate")
+            .expect("authenticate_with_lookup_budget")
             .split("pub(crate) struct AuthContext")
             .next()
             .expect("auth_body end anchor");
@@ -885,5 +1140,998 @@ mod xtag_gate_tests {
             on,
             "测试环境不得设置 XTAG_REQUIRE_KEY=0，否则行为用例的红灯没有意义"
         );
+    }
+}
+
+#[cfg(test)]
+mod tray_bootstrap_tests {
+    //! 托盘本地引导鉴权用例（2026-12-16）：memoria 不可达时托盘经回环调用
+    //! 服务编排受保护路由应放行；其余情形一律 401（不可达与拒绝不得混淆）。
+    //! 安全闸：Config.server 必须回环（死端口或假 memoria）；TRAY_AGENT_KEY 只放测试假值。
+
+    use super::*;
+    use crate::test_support::{assert_safe_server, build_state, FakeMemoria, TEST_KEY};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    static TRAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const TRAY_KEY: &str = "tray-bootstrap-test-key";
+    const SERVICE_ROUTE: &str = "/api/services/mem/restart";
+
+    /// 串行化 TRAY_AGENT_KEY 环境变量读写，测试结束恢复原值（绝不打印值）。
+    struct TrayEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TrayEnv {
+        fn new(key: Option<&str>) -> Self {
+            let lock = TRAY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("TRAY_AGENT_KEY");
+            match key {
+                Some(k) => std::env::set_var("TRAY_AGENT_KEY", k),
+                None => std::env::remove_var("TRAY_AGENT_KEY"),
+            }
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for TrayEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("TRAY_AGENT_KEY", v),
+                None => std::env::remove_var("TRAY_AGENT_KEY"),
+            }
+        }
+    }
+
+    fn tray_headers(id: &str, key: Option<&str>) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            "x-agent-id",
+            axum::http::HeaderValue::from_str(id).expect("id header"),
+        );
+        if let Some(k) = key {
+            h.insert(
+                "x-agent-key",
+                axum::http::HeaderValue::from_str(k).expect("key header"),
+            );
+        }
+        h
+    }
+
+    fn loopback() -> Option<IpAddr> {
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    async fn assert_bootstrap_rejected(
+        headers: &axum::http::HeaderMap,
+        path: &str,
+        peer: Option<IpAddr>,
+        server: &str,
+    ) {
+        let env = build_state(server).await;
+        assert_safe_server(&env.st).await;
+        match authorize_request(headers, &env.st, path, peer, false).await {
+            Ok(_) => panic!("bootstrap must be rejected"),
+            Err(resp) => {
+                assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
+    /// 反向对照：同一组请求在「其余条件全满足（回环 + 服务路由 + tray-local +
+    /// 正确 key + memoria 不可达）」时必须放行，证明被拒用例不是被无关条件空转挡住。
+    async fn assert_bootstrap_allowed(
+        headers: &axum::http::HeaderMap,
+        path: &str,
+        peer: Option<IpAddr>,
+        server: &str,
+    ) {
+        let env = build_state(server).await;
+        assert_safe_server(&env.st).await;
+        let (agent_id, allowed_ns, from_usertag) =
+            authorize_request(headers, &env.st, path, peer, false)
+                .await
+                .unwrap_or_else(|resp| {
+                    panic!(
+                        "reverse control must allow bootstrap (status={})",
+                        resp.status()
+                    )
+                });
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+        assert!(!from_usertag);
+        let cached = env.st.ns_cache.lock().await.contains_key("tray-local");
+        assert!(!cached, "引导放行不得写入 ns_cache");
+    }
+
+    /// 不可达 + 正确密钥 + 回环 + 服务编排路由 → 放行；allowed_ns 为空且不写 ns_cache。
+    #[tokio::test]
+    async fn bootstrap_passes_when_memoria_unreachable_on_service_route() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback(), false).await;
+        let (agent_id, allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("bootstrap must pass when memoria unreachable"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予任何命名空间");
+        assert!(!from_usertag);
+        let cached = env.st.ns_cache.lock().await.contains_key("tray-local");
+        assert!(!cached, "引导放行不得写入 ns_cache");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_wrong_key() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let wrong = tray_headers("tray-local", Some("wrong-tray-key"));
+        assert_bootstrap_rejected(
+            &wrong,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+        // 反向对照：只把 key 换成正确值即放行，证明拒绝只因 key 不符。
+        let good = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_allowed(&good, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_missing_key() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let missing = tray_headers("tray-local", None);
+        assert_bootstrap_rejected(
+            &missing,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+        // 反向对照：补上正确 key 即放行，证明拒绝只因缺 key。
+        let good = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_allowed(&good, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_non_service_routes() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        for path in ["/api/chat", "/api/services", "/api/services/mem/restart/extra"] {
+            assert_bootstrap_rejected(&headers, path, loopback(), "http://127.0.0.1:1").await;
+        }
+        // 反向对照：同一组请求换到受保护服务路由即放行，证明拒绝只因路径不符。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_non_loopback_peer() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let remote = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, remote, "http://127.0.0.1:1").await;
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, None, "http://127.0.0.1:1").await;
+        // 反向对照：同一组请求改为回环对端即放行，证明拒绝只因对端非回环。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_disabled_when_env_key_unset_or_empty() {
+        {
+            let _tray = TrayEnv::new(None);
+            let headers = tray_headers("tray-local", Some(TRAY_KEY));
+            assert_bootstrap_rejected(
+                &headers,
+                SERVICE_ROUTE,
+                loopback(),
+                "http://127.0.0.1:1",
+            )
+            .await;
+        }
+        {
+            let _tray = TrayEnv::new(Some(""));
+            let headers = tray_headers("tray-local", Some(TRAY_KEY));
+            assert_bootstrap_rejected(
+                &headers,
+                SERVICE_ROUTE,
+                loopback(),
+                "http://127.0.0.1:1",
+            )
+            .await;
+        }
+    }
+
+    /// memoria 明确拒绝（空授予）即便密钥与环境都正确也必须 401，不得触发引导。
+    #[tokio::test]
+    async fn bootstrap_rejects_memoria_empty_grant() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+        // 反向对照：同组请求换成不可达 memoria（Unavailable）即放行，
+        // 证明拒绝只因对端明确拒绝（空授予），不是环境/key/路由。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    /// memoria 明确拒绝（JSON-RPC 错误，如鉴权错误 -32001）同样 401。
+    #[tokio::test]
+    async fn bootstrap_rejects_memoria_jsonrpc_error() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_transport_fail("get_allowed_ns");
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+        // 反向对照：同组请求换成不可达 memoria（Unavailable）即放行，
+        // 证明拒绝只因 JSON-RPC 错误被判为明确拒绝（Denied）。
+        assert_bootstrap_allowed(&headers, SERVICE_ROUTE, loopback(), "http://127.0.0.1:1").await;
+    }
+
+    #[test]
+    fn service_route_matcher_is_strict() {
+        for p in [
+            "/api/services/detail",
+            "/api/services/tick",
+            "/api/services/mem/start",
+            "/api/services/mem/stop",
+            "/api/services/mem/restart",
+        ] {
+            assert!(is_tray_service_route(p), "should allow: {p}");
+        }
+        for p in [
+            "/api/chat",
+            "/api/services",
+            "/api/services/",
+            "/api/services/mem",
+            "/api/services/mem/restart/",
+            "/api/services/mem/restart/extra",
+            "/api/services//restart",
+            "/api/services/mem/other",
+            "/api/services/detail/x",
+        ] {
+            assert!(!is_tray_service_route(p), "should reject: {p}");
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_basic() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "ab"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    /// 真链路：Router + auth_middleware + axum::serve(ConnectInfo)。证明中间件里
+    /// 取得到 ConnectInfo，托盘头走回环到服务编排路由不是 401。
+    async fn spawn_auth_router(
+        st: Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::middleware;
+        use axum::routing::post;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/api/services/{key}/restart",
+                post(|| async { axum::http::StatusCode::OK }),
+            )
+            .layer(middleware::from_fn_with_state(st, auth_middleware));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind auth test router");
+        let addr = listener.local_addr().expect("auth test router addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        (addr, handle)
+    }
+
+    async fn http_post_status(url: &str, headers: &[(&str, &str)]) -> u16 {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test http client");
+        let mut req = client.post(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.expect("http request").status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn bootstrap_passes_over_real_http_middleware_with_connect_info() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let (addr, server) = spawn_auth_router(env.st.clone()).await;
+        let url = format!("http://{addr}{SERVICE_ROUTE}");
+        let status = http_post_status(
+            &url,
+            &[("x-agent-id", "tray-local"), ("x-agent-key", TRAY_KEY)],
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            status, 200,
+            "real HTTP chain must expose ConnectInfo to middleware and allow bootstrap (got {status})"
+        );
+    }
+
+    /// query 里的身份（EventSource 注入路径）不得走引导通道：密钥不能进 URL 与访问日志。
+    #[tokio::test]
+    async fn bootstrap_rejects_query_supplied_identity_over_real_http() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let (addr, server) = spawn_auth_router(env.st.clone()).await;
+        let url =
+            format!("http://{addr}{SERVICE_ROUTE}?agent_id=tray-local&agent_key={TRAY_KEY}");
+        let status = http_post_status(&url, &[]).await;
+        server.abort();
+        assert_eq!(
+            status, 401,
+            "query-supplied identity must not use tray bootstrap channel (got {status})"
+        );
+    }
+
+    /// 审计文案与实际原因一致：memoria 不可达时 auth_fail detail 应如实说明
+    /// 不可达未校验（而不是「未返回授权命名空间」）。源码锚定，避免同一请求出现
+    /// 自相矛盾的 auth_fail 与 auth_bootstrap。
+    #[test]
+    fn unavailable_auth_fail_detail_matches_actual_reason() {
+        let source: &str = include_str!("auth.rs");
+        let expected = concat!("Memoria 不可达，", "未能校验身份");
+        assert!(
+            source.contains(expected),
+            "unreachable auth_fail detail must describe unreachable identity check"
+        );
+    }
+
+    // ── 缺口补齐：分类传导、IPv6 回环、路由边界、401 文案回归 ──
+
+    /// 非 tray-local 身份在 memoria 不可达时仍必须 401（引导不放行他人）。
+    #[tokio::test]
+    async fn bootstrap_rejects_non_tray_identity_when_memoria_unreachable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("other-agent", Some(TRAY_KEY));
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// x-user-tag: tray-local（无 x-agent-id）不得触发引导：引导只认 x-agent-id 头。
+    #[tokio::test]
+    async fn bootstrap_rejects_usertag_only_tray_local_when_memoria_unreachable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-user-tag",
+            axum::http::HeaderValue::from_static("tray-local"),
+        );
+        headers.insert(
+            "x-agent-key",
+            axum::http::HeaderValue::from_str(TRAY_KEY).expect("key header"),
+        );
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// TRAY_AGENT_KEY 只含空白时视为未配置，引导停用（fail-closed）。
+    #[tokio::test]
+    async fn bootstrap_disabled_when_env_key_is_whitespace_only() {
+        let _tray = TrayEnv::new(Some("  \t \n "));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(
+            &headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+        let whitespace_headers = tray_headers("tray-local", Some("  \t "));
+        assert_bootstrap_rejected(
+            &whitespace_headers,
+            SERVICE_ROUTE,
+            loopback(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+    }
+
+    /// IPv6 回环 ::1 的现状：is_loopback 为真，与 127.0.0.1 同等放行引导；
+    /// 非回环 IPv6 一律拒绝。
+    #[tokio::test]
+    async fn bootstrap_treats_ipv6_loopback_peer_as_loopback() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let v6_loopback = Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, v6_loopback, false).await;
+        let (agent_id, allowed_ns, _) =
+            res.unwrap_or_else(|_| panic!("::1 peer must be treated as loopback"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+
+        let env2 = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env2.st).await;
+        let remote_v6: IpAddr = "2001:db8::1".parse().expect("v6 addr");
+        match authorize_request(&headers, &env2.st, SERVICE_ROUTE, Some(remote_v6), false).await {
+            Ok(_) => panic!("non-loopback IPv6 peer must be rejected"),
+            Err(resp) => {
+                assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
+    /// 分类传导：memoria HTTP 5xx 属于传输不可达（Unavailable）→ 触发引导放行。
+    #[tokio::test]
+    async fn bootstrap_passes_when_memoria_returns_http_5xx() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(503);
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback(), false).await;
+        let (agent_id, allowed_ns, _) = res
+            .unwrap_or_else(|_| panic!("HTTP 5xx must be treated as unavailable and allow bootstrap"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty());
+    }
+
+    /// 分类传导：memoria HTTP 4xx 属于明确拒绝（Denied）→ 绝不触发引导。
+    #[tokio::test]
+    async fn bootstrap_rejects_when_memoria_returns_http_4xx() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(401);
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        assert_bootstrap_rejected(&headers, SERVICE_ROUTE, loopback(), &fake.addr).await;
+    }
+
+    /// is_tray_service_route 额外边界：尾斜杠、双斜杠、百分号编码 key/动作、大写动作名。
+    #[test]
+    fn service_route_matcher_extra_boundaries() {
+        // 百分号编码的 key 在原始路径里仍是一个非空段 → 归类为受保护服务路由；
+        // key 是否存在由 handler 校验。
+        for p in [
+            "/api/services/mem%2Frestart/start",
+            "/api/services/%6dem/restart",
+        ] {
+            assert!(is_tray_service_route(p), "should allow: {p}");
+        }
+        for p in [
+            "/api/services/detail/",
+            "/api/services/tick/",
+            "/api/services///start",
+            "/api/services/mem//start",
+            "/api/services/mem/restart//",
+            "/api/services/mem/START",
+            "/api/services/mem/Restart",
+            "/api/services/mem/%72estart",
+            "/api/services/%6dem/other",
+        ] {
+            assert!(!is_tray_service_route(p), "should reject: {p}");
+        }
+    }
+
+    /// constant_time_eq：长度不同（含多字节 UTF-8 与等长末字节差异）返回 false。
+    #[test]
+    fn constant_time_eq_rejects_length_mismatch() {
+        assert!(!constant_time_eq("", "a"));
+        assert!(!constant_time_eq("a", ""));
+        assert!(!constant_time_eq("abcd", "abc"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(!constant_time_eq("abc", "abc "));
+        assert!(!constant_time_eq("é", "e"));
+        assert!(!constant_time_eq("abcd", "abce"));
+    }
+
+    async fn read_401_body(resp: axum::response::Response) -> serde_json::Value {
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read 401 body");
+        serde_json::from_slice(&bytes).expect("401 body json")
+    }
+
+    /// 公开入口 authenticate 的 401 响应体与改前一致（缺身份 / 明确拒绝 / 不可达）。
+    #[tokio::test]
+    async fn authenticate_401_bodies_unchanged() {
+        // 1) 缺身份
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let resp = authenticate(&axum::http::HeaderMap::new(), &env.st)
+            .await
+            .expect_err("missing identity must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "请先通过 /api/register 注册身份"
+            })
+        );
+
+        // 2) 明确拒绝：假 memoria 对错误 key 回空授予
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let resp = authenticate(&headers, &env.st)
+            .await
+            .expect_err("denied identity must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "身份校验失败，请稍后重试"
+            })
+        );
+
+        // 3) 不可达：死端口
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some(TEST_KEY));
+        let resp = authenticate(&headers, &env.st)
+            .await
+            .expect_err("unreachable memoria must fail");
+        assert_eq!(
+            read_401_body(resp).await,
+            serde_json::json!({
+                "error": "unauthorized",
+                "message": "身份校验失败，请稍后重试"
+            })
+        );
+    }
+
+    /// 回环判定兼容 IPv4 映射地址：`::ffff:127.0.0.1` 放行，
+    /// `::ffff:10.0.0.1` 拒绝（`IpAddr::is_loopback` 对映射地址返回 false）。
+    #[test]
+    fn loopback_peer_accepts_ipv4_mapped_addresses() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped loopback");
+        assert!(
+            tray_bootstrap_allowed(&headers, SERVICE_ROUTE, Some(mapped_loopback), false),
+            "::ffff:127.0.0.1 必须按回环放行"
+        );
+        let mapped_remote: IpAddr = "::ffff:10.0.0.1".parse().expect("mapped remote");
+        assert!(
+            !tray_bootstrap_allowed(&headers, SERVICE_ROUTE, Some(mapped_remote), false),
+            "::ffff:10.0.0.1 不是回环，必须拒绝"
+        );
+    }
+
+    /// 假 memoria 超过预算才回复（延迟 2s > 预算 200ms）：候选请求超时按
+    /// 不可达进入引导放行，且在延迟结束前返回。
+    #[tokio::test]
+    async fn bootstrap_budget_allows_when_memoria_replies_after_budget() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let (agent_id, allowed_ns, from_usertag) =
+            res.unwrap_or_else(|_| panic!("超预算未答复应按不可达进入引导放行"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予命名空间");
+        assert!(!from_usertag);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "放行必须等满预算才按不可达走引导，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "必须在假 memoria 2s 延迟结束前返回，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            !env.st.ns_cache.lock().await.contains_key("tray-local"),
+            "引导放行不得写入 ns_cache"
+        );
+    }
+
+    /// 慢 memoria（延迟 2s、预算 200ms）下密钥错误（非候选）：不得走引导，
+    /// 仍按原路径等待结论并 401。
+    #[tokio::test]
+    async fn slow_memoria_wrong_key_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some("wrong-tray-key"));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        match res {
+            Ok(_) => panic!("非候选（密钥错误）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "非候选请求必须等 memoria 的结论（2s）再 401，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 慢 memoria（延迟 2s、预算 200ms）下正确密钥但非服务编排路由（非候选）：
+    /// 不得走引导，仍按原路径等待结论并 401。
+    #[tokio::test]
+    async fn slow_memoria_correct_key_non_service_route_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            "/api/chat",
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        match res {
+            Ok(_) => panic!("非服务路由不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "非候选请求必须等 memoria 的结论（2s）再 401，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 候选请求在宽预算内快速收到 memoria 的明确拒绝（空授予 / JSON-RPC 错误）
+    /// 必须 401：预算只限制查询等待，不得把明确拒绝改写成不可达引导放行。
+    #[tokio::test]
+    async fn bootstrap_budget_rejects_fast_memoria_denial_within_wide_budget() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+
+        // 空授予（假 memoria 对非 TEST_KEY 回 []）
+        let fake_empty = FakeMemoria::spawn();
+        let env = build_state(&fake_empty.addr).await;
+        assert_safe_server(&env.st).await;
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_secs(30),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("明确拒绝（空授予）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+
+        // JSON-RPC 错误
+        let fake_rpc = FakeMemoria::spawn();
+        fake_rpc.set_transport_fail("get_allowed_ns");
+        let env2 = build_state(&fake_rpc.addr).await;
+        assert_safe_server(&env2.st).await;
+        let res = authorize_request_with_budget(
+            &headers,
+            &env2.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_secs(30),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("明确拒绝（JSON-RPC 错误）不得走引导放行"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 直接钉 `authenticate_with_lookup_budget(..., None)`：无预算（不限时）时慢 memoria
+    /// 必须等到 memoria 的结论再 401，不得提前按不可达返回。
+    #[tokio::test]
+    async fn authenticate_with_without_budget_waits_for_slow_memoria_conclusion() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let t0 = std::time::Instant::now();
+        let res = authenticate_with_lookup_budget(&headers, &env.st, true, None).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "无预算慢 memoria 也应按其结论拒绝");
+        let resp = res.err().expect("checked is_err");
+        assert_eq!(resp.response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "lookup_budget=None 必须等 memoria 的结论返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 经原签名薄委托 `authenticate_with` 的慢 memoria 下界用例：薄委托必须绑定
+    /// `lookup_budget = None`（不加预算），仍等 memoria 的结论再 401。
+    #[tokio::test]
+    async fn authenticate_with_thin_delegate_waits_for_slow_memoria_conclusion() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_secs(1));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("some-agent", Some("wrong-key"));
+        let t0 = std::time::Instant::now();
+        let res = authenticate_with(&headers, &env.st, true).await;
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "薄委托无预算慢 memoria 也应按其结论拒绝");
+        let resp = res.err().expect("checked is_err");
+        assert_eq!(resp.response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "authenticate_with 必须等 memoria 的结论返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// initialize 快、`tools/call` 慢（延迟 2s、预算 200ms）：超时发生在查询阶段
+    /// 同样归为 `Unavailable` 并进入引导放行；证明锚点在第二阶段而不是 initialize。
+    #[tokio::test]
+    async fn bootstrap_budget_times_out_in_tools_call_phase_as_unavailable() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_tools_call_delay(Duration::from_secs(2));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let t0 = std::time::Instant::now();
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(200),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let (agent_id, allowed_ns, from_usertag) = res
+            .unwrap_or_else(|_| panic!("tools/call 阶段超时同样应归为不可达并进入引导放行"));
+        assert_eq!(agent_id, "tray-local");
+        assert!(allowed_ns.is_empty(), "引导放行不得授予命名空间");
+        assert!(!from_usertag);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "放行必须等满预算才按不可达走引导，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "应在 tools/call 阶段超时而不是等完 2s 延迟，实际耗时 {elapsed:?}"
+        );
+        let methods = fake.shared.methods.lock().unwrap().clone();
+        assert!(
+            methods.iter().any(|m| m == "initialize"),
+            "initialize 应已快速完成: {methods:?}"
+        );
+        assert!(
+            methods.iter().any(|m| m == "get_allowed_ns"),
+            "慢点应在 tools/call（get_allowed_ns）阶段: {methods:?}"
+        );
+        assert!(
+            !env.st.ns_cache.lock().await.contains_key("tray-local"),
+            "引导放行不得写入 ns_cache"
+        );
+    }
+
+    /// 源码锚定：鉴权路径的三处审计站点（无身份 / 鉴权失败 / 引导放行）不得跨
+    /// await 持有 `st.agent` 全局锁——先 clone 出 Option 再在锁外审计。
+    #[test]
+    fn auth_audit_lock_scope_does_not_hold_agent_guard_across_await() {
+        let source: &str = include_str!("auth.rs");
+        let prod = source.split("#[cfg(test)]").next().expect("prod part");
+        let old = concat!("if let Some(ref a) = *st.agent", ".lock().await");
+        let new = concat!("let agent = st.agent", ".lock().await.clone();");
+        assert_eq!(
+            prod.matches(old).count(),
+            0,
+            "不得跨 await 持有 st.agent 全局锁（先 clone 再锁外审计）"
+        );
+        assert!(
+            prod.matches(new).count() >= 3,
+            "无身份 / 鉴权失败 / 引导放行三处须先 clone 再锁外审计"
+        );
+    }
+
+    /// 预算只能包住 memoria 查询本身：明确拒绝（空授予）已得出结论后，
+    /// 在 `st.agent` 锁上等待的时间不得被预算截断改写成 `Unavailable`
+    /// （否则候选请求会被引导放行，违反「memoria 明确拒绝必须 401」）。
+    #[tokio::test]
+    async fn bootstrap_budget_does_not_cancel_after_denied_determined() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        // 持住 st.agent 锁：模拟 Denied 已得出、但后续 st.agent.lock().await 被挡住。
+        let guard = env.st.agent.lock().await;
+        let t0 = std::time::Instant::now();
+        let call = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(150),
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(guard);
+        };
+        let (res, ()) = tokio::join!(call, release);
+        let elapsed = t0.elapsed();
+        match res {
+            Ok(_) => panic!(
+                "memoria 明确拒绝不得因预算取消被改写成不可达而放行引导（elapsed={elapsed:?}）"
+            ),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 源码锚定：候选路径（lookup_budget = Some）的鉴权失败审计一律走 detached——
+    /// `authenticate_with_lookup_budget` 内不得直接同步调用 `auth_fail`（Denied 也
+    /// 不得等待远程 memory_observe），改由 `audit_auth_fail` 按预算分流。
+    #[test]
+    fn candidate_auth_fail_audit_never_blocks_on_remote_observe() {
+        let source: &str = include_str!("auth.rs");
+        let prod = source.split("#[cfg(test)]").next().expect("prod part");
+        let body = prod
+            .split("async fn authenticate_with_lookup_budget(")
+            .nth(1)
+            .expect("authenticate_with_lookup_budget")
+            .split("pub(crate) struct AuthContext")
+            .next()
+            .expect("auth body end anchor");
+        let sync_needle = concat!(".auth_fail(&agent_id", ", detail)");
+        assert_eq!(
+            body.matches(sync_needle).count(),
+            0,
+            "候选路径鉴权失败审计不得同步等待远程上报（须经 audit_auth_fail 分流）"
+        );
+        let helper_needle = concat!("audit_auth_fail(", "&a.audit_logger, lookup_budget");
+        assert!(
+            body.contains(helper_needle),
+            "鉴权失败审计须经 audit_auth_fail 按 lookup_budget 分流"
+        );
+    }
+
+    /// 有预算（候选路径）的明确拒绝审计走 detached：慢 memoria（延迟 800ms）下
+    /// `audit_auth_fail` 必须立即返回且本地环形缓冲已有 auth_fail 事件。
+    #[tokio::test]
+    async fn candidate_denied_audit_returns_without_waiting_remote_observe() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_millis(800));
+        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        audit_auth_fail(
+            &logger,
+            Some(Duration::from_millis(600)),
+            AuthFailure::Denied,
+            "tray-local",
+            "身份校验未通过（Memoria 未返回授权命名空间）",
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "候选路径 Denied 审计不得等待远程上报，实际耗时 {elapsed:?}"
+        );
+        let events = logger.recent_events(None, Some("auth_fail"), 10);
+        assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
+    }
+
+    /// 无预算（非候选路径）的明确拒绝审计保持同步等待远程上报（行为零变化）。
+    #[tokio::test]
+    async fn non_candidate_denied_audit_still_waits_remote_observe() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_millis(150));
+        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        audit_auth_fail(
+            &logger,
+            None,
+            AuthFailure::Denied,
+            "some-agent",
+            "身份校验未通过（Memoria 未返回授权命名空间）",
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "无预算 Denied 审计应保持同步等待远程上报，实际耗时 {elapsed:?}"
+        );
+        assert_eq!(logger.recent_events(None, Some("auth_fail"), 10).len(), 1);
+    }
+
+    /// 慢 4xx（延迟 150ms、预算 600ms）：候选请求必须仍拿到 memoria 的明确拒绝
+    /// （401），不得因重试与退避耗尽预算被改写成 Unavailable 而放行引导。
+    #[tokio::test]
+    async fn bootstrap_slow_http_401_within_budget_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_http_status(401);
+        fake.set_delay(Duration::from_millis(150));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(600),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("慢 4xx 是 memoria 明确拒绝，预算内必须 401，不得放行引导"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    /// 慢畸形响应体（延迟 150ms、预算 600ms）：畸形响应归 Rpc（明确拒绝），
+    /// 候选请求必须 401，不得因重试退避超预算被改写成不可达放行引导。
+    #[tokio::test]
+    async fn bootstrap_slow_malformed_body_within_budget_still_rejected() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let fake = FakeMemoria::spawn();
+        fake.set_malformed_body();
+        fake.set_delay(Duration::from_millis(150));
+        let env = build_state(&fake.addr).await;
+        assert_safe_server(&env.st).await;
+        let headers = tray_headers("tray-local", Some(TRAY_KEY));
+        let res = authorize_request_with_budget(
+            &headers,
+            &env.st,
+            SERVICE_ROUTE,
+            loopback(),
+            false,
+            Duration::from_millis(600),
+        )
+        .await;
+        match res {
+            Ok(_) => panic!("畸形响应是 memoria 明确答复（Rpc），预算内必须 401"),
+            Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
+        }
     }
 }

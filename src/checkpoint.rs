@@ -511,10 +511,10 @@ mod tests {
         );
         // 成功登记摘要 → 二次调用命中返回摘要
         store
-            .finalize_write_dedup("s1", "cw_write", "h1", "白名单已更新：苏EZQ117")
+            .finalize_write_dedup("s1", "cw_write", "h1", "白名单已更新：苏A10004")
             .unwrap();
         match store.claim_write_dedup("s1", "cw_write", "h1").unwrap() {
-            WriteDedupClaim::Duplicate { summary } => assert!(summary.contains("苏EZQ117")),
+            WriteDedupClaim::Duplicate { summary } => assert!(summary.contains("苏A10004")),
             other => panic!("expect Duplicate, got {:?}", other),
         }
         // 不同指纹互不影响

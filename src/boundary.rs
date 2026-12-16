@@ -2984,7 +2984,7 @@ mod tests {
             // ⑥ query 携带写参数（effective_date）
             ("manage_whitelist", serde_json::json!({"action": "query", "plate": "苏B12345", "effective_date": "2026-08-01"}), "query 带 effective_date"),
             // ⑦ query_oplog 携带 plates 数组
-            ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "plates": ["苏B12345", "皖NB7691"]}), "query_oplog 带 plates"),
+            ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "plates": ["苏B12345", "皖A10001"]}), "query_oplog 带 plates"),
             // ⑧ 未知 action（fail-closed）
             ("manage_whitelist", serde_json::json!({"action": "export", "plate": "苏B12345"}), "未知 action"),
             // ⑨ query 携带嵌套对象写参数（filters.company_name）
