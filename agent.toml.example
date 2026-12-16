@@ -122,3 +122,20 @@ log_origin = true
 # agent.toml 的 [[services]] 中 key = "mem" 的 env 追加：
 #   MEMORIA_WRITE_DENY_NS = "agent/user,agent/user/user/user"
 # 未显式注入时，memoria 侧使用同名默认值。
+
+# ── 本机常驻服务编排（[[services]]，可选；空表 = 编排未启用）──────────
+# startup_grace_sec = 启动宽限期（秒，默认 120）：拉起后在宽限期内探测失败视为
+# 「慢启动」，保留句柄不树杀重启；超过宽限期仍探测失败才树杀旧进程。其他服务
+# 不配即保持默认 120 行为不变。memoria 冷启动 85–120s，默认值刚好被保活轮次
+# 越过会触发树杀死循环（2026-12-16 事故），key = "mem" 建议显式配 300。
+# 被管服务的 stdout/stderr 由子进程直接追加写 `svc_<key>_YYYY-MM-DD.log`
+# （文件句柄直连，不经 agent-core 中转；当天文件达 16 MiB 上限时本次拉起换用
+# `.<n>.log`，保留 7 天按 mtime 清理；目录优先级同 AGENT_CORE_LOG_FILE > cwd > exe 同目录；
+# 日志文件打不开时回退丢弃，不阻塞服务启动）。
+# [[services]]
+# key = "mem"
+# name = "Memoria"
+# port = 9003
+# health = "/health"
+# exe = "<被管服务可执行文件绝对路径>"
+# startup_grace_sec = 300

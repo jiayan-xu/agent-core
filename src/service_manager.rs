@@ -23,7 +23,7 @@
 //! 落 `agent.toml` 的 `[[services]]` 表（该文件已 gitignore，可写本机路径）。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,15 @@ fn default_keepalive_fails() -> u32 {
 fn default_slow_confirm() -> u64 {
     10
 }
+fn default_startup_grace_sec() -> u64 {
+    120
+}
+
+/// 被管服务日志单文件大小上限（字节）：拉起时发现当天文件已达上限则改用
+/// `.<n>.log`；进程存活期间无法截断，达到上限仅在 tick 告警一次（避免写满 C 盘）。
+const SVC_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// 被管服务日志按 mtime 保留天数。仓库内没有既有的 agentcore 日志清理策略，取 7 天。
+const SVC_LOG_RETENTION_DAYS: i64 = 7;
 
 /// 单个被管服务的配置（`[[services]]` 表）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +165,15 @@ pub struct ServiceConfig {
     /// 不杀不重启。这是 2026-11-25 10:48「活进程被树杀」事故的直接对策。
     #[serde(default = "default_slow_confirm")]
     pub slow_confirm_sec: u64,
+    /// 启动宽限期（秒）。默认 120。
+    ///
+    /// 从本模块拉起子进程的 `started_at` 起算，宽限期内探测失败视为「慢启动」，
+    /// 保留句柄不树杀重启；超过宽限期仍探测失败才树杀旧进程。
+    /// 为什么需要（2026-12-16）：memoria 冷启动 85–120s，硬编码的 120s 宽限期
+    /// 刚好被保活轮次越过，导致保活树杀死循环（同日 01:09–09:15 重启 241 次）。
+    /// 慢启动服务应配更大值（mem 建议 300），其他服务默认 120 行为不变。
+    #[serde(default = "default_startup_grace_sec")]
+    pub startup_grace_sec: u64,
 }
 
 /// 对外暴露的服务状态快照。
@@ -176,6 +194,45 @@ pub struct ServiceStatus {
     pub restart: String,
 }
 
+/// 单次健康探测结果（2026-12-16）。
+///
+/// `probe()` 的 bool 语义不变，仅看 [`ProbeOutcome::healthy`]；带原因的结果
+/// 只入日志，用来区分「端口未监听 / HTTP 超时 / 状态码不符 / HTTP 传输错误」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    /// 期望状态码命中（或 health 为空且端口在听）
+    Healthy,
+    /// fallback_port 回退命中：端口在听，健康路径未按期望应答
+    HealthyFallback,
+    /// 端口未监听
+    PortClosed,
+    /// 健康路径请求超时
+    HttpTimeout,
+    /// 健康路径返回状态码不符
+    HttpStatus { got: u16, expect: u16 },
+    /// 健康路径 HTTP 传输错误
+    HttpTransport(String),
+}
+
+impl ProbeOutcome {
+    fn healthy(&self) -> bool {
+        matches!(self, ProbeOutcome::Healthy | ProbeOutcome::HealthyFallback)
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            ProbeOutcome::Healthy => "ok".to_string(),
+            ProbeOutcome::HealthyFallback => "fallback_port 回退命中（端口在听）".to_string(),
+            ProbeOutcome::PortClosed => "端口未监听".to_string(),
+            ProbeOutcome::HttpTimeout => "HTTP 超时".to_string(),
+            ProbeOutcome::HttpStatus { got, expect } => {
+                format!("HTTP 状态码不符（got={got}, expect={expect}）")
+            }
+            ProbeOutcome::HttpTransport(e) => format!("HTTP 传输错误（{e}）"),
+        }
+    }
+}
+
 /// 单服务的运行时状态。
 #[derive(Default)]
 struct Runtime {
@@ -183,6 +240,173 @@ struct Runtime {
     started_at: Option<Instant>,
     fail_count: u32,
     last_error: String,
+    /// 本次拉起子进程使用的日志文件路径（`tick()` 超限告警用）。
+    log_path: Option<PathBuf>,
+    /// 本进程生命周期内是否已发过日志超限 WARN（只告警一次）。
+    log_over_limit_warned: bool,
+}
+
+/// 被管服务日志目录候选（优先级与 `bootstrap.rs::resolve_log_file_path` 一致）：
+/// `AGENT_CORE_LOG_FILE`（目录；若为文件取其父目录）> 当前工作目录 > exe 同目录。
+fn service_log_dir_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(p) = std::env::var("AGENT_CORE_LOG_FILE") {
+        let p = PathBuf::from(p);
+        if p.is_dir() {
+            out.push(p);
+        } else if p.extension().is_some() {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    out.push(parent.to_path_buf());
+                }
+            }
+        } else {
+            out.push(p);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        out.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.to_path_buf());
+        }
+    }
+    out
+}
+
+fn sanitize_log_key(key: &str) -> String {
+    let s: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        "service".to_string()
+    } else {
+        s
+    }
+}
+
+/// 清理该服务超过保留期的日志文件：同目录 `svc_<key>_*.log` 中 mtime 早于 7 天的文件。
+/// 活跃文件 mtime 一直在刷新，天然不会被删。
+fn prune_old_svc_logs(dir: &Path, log_key: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(
+        (SVC_LOG_RETENTION_DAYS.max(0) as u64) * 24 * 60 * 60,
+    )) else {
+        return;
+    };
+    let prefix = format!("svc_{log_key}_");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".log") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 选定本次拉起的日志文件：当天基础文件未达上限就用它，否则从 `.1.log` 起
+/// 取第一个未达上限的 `.n.log`（n 递增），保证每次拉起边界单文件大小有界。
+fn pick_svc_log_path(dir: &Path, log_key: &str, today: &str, max_bytes: u64) -> PathBuf {
+    let full = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.len() >= max_bytes)
+            .unwrap_or(false)
+    };
+    let base = dir.join(format!("svc_{log_key}_{today}.log"));
+    if !full(&base) {
+        return base;
+    }
+    let mut n: u32 = 1;
+    loop {
+        let p = dir.join(format!("svc_{log_key}_{today}.{n}.log"));
+        if !full(&p) {
+            return p;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// 给子进程的 stdout/stderr 接上日志文件句柄（追加写、文件句柄直连、不经 agent-core 中转）。
+///
+/// 为什么不能用管道 + 排空线程：被管服务被刻意设计成 agent-core 重启不带走
+/// （见 `CREATE_BREAKAWAY_FROM_JOB` 注释）。agent-core 一退出管道读端即关闭，
+/// 子进程下次写 stdout/stderr 会失败（Rust `tracing_subscriber`/`println!` 等直接
+/// panic，退出码 120）。文件句柄由子进程直接持有，父进程退出不影响写入。
+///
+/// 按候选目录顺序找首个可打开的位置，并先清理该服务过期日志。全部失败时
+/// 回退 `Stdio::null()` 并打一条 WARN——日志问题绝不能阻塞服务启动。
+fn attach_service_log_file(
+    cmd: &mut Command,
+    key: &str,
+    dirs: &[PathBuf],
+    today: &str,
+    max_bytes: u64,
+) -> Option<PathBuf> {
+    let log_key = sanitize_log_key(key);
+    for dir in dirs {
+        if std::fs::create_dir_all(dir).is_err() {
+            continue;
+        }
+        prune_old_svc_logs(dir, &log_key);
+        let path = pick_svc_log_path(dir, &log_key, today, max_bytes);
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    target: "agent.services",
+                    "被管服务 {} 日志文件 {} 打开失败: {e}，尝试下一候选目录",
+                    key, path.display()
+                );
+                continue;
+            }
+        };
+        let stderr_file = match file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    target: "agent.services",
+                    "被管服务 {} 日志文件 {} 句柄复制失败: {e}，尝试下一候选目录",
+                    key, path.display()
+                );
+                continue;
+            }
+        };
+        cmd.stdout(Stdio::from(file))
+            .stderr(Stdio::from(stderr_file));
+        return Some(path);
+    }
+    tracing::warn!(
+        target: "agent.services",
+        "被管服务 {} 日志文件打开失败（候选目录均不可用），子进程输出将丢弃",
+        key
+    );
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    None
 }
 
 /// 服务编排器。克隆成本低（内部 Arc），可放进 `AppState` 共享。
@@ -247,6 +471,11 @@ impl ServiceManager {
     /// 可用性判定：端口 + 健康路径（含 fallback_port 语义）。
     /// HTTP 阶段超时取该服务配置的 `probe_timeout_sec`。
     async fn probe(&self, c: &ServiceConfig) -> bool {
+        self.probe_outcome(c).await.healthy()
+    }
+
+    /// 同 [`probe`](Self::probe)，但返回带失败原因的探测结果（仅日志观测用）。
+    async fn probe_outcome(&self, c: &ServiceConfig) -> ProbeOutcome {
         self.probe_with_timeout(c, c.probe_timeout_sec).await
     }
 
@@ -254,12 +483,12 @@ impl ServiceManager {
     ///
     /// 超时与传输错误走同一 fallback 分支，成功判据（状态码 / fallback_port）
     /// 与改动前逐字一致——只是「多久算超时」从全局 3s 变成按服务配置。
-    async fn probe_with_timeout(&self, c: &ServiceConfig, timeout_sec: u64) -> bool {
+    async fn probe_with_timeout(&self, c: &ServiceConfig, timeout_sec: u64) -> ProbeOutcome {
         if !self.port_open(c.port) {
-            return false;
+            return ProbeOutcome::PortClosed;
         }
         if c.health.is_empty() {
-            return true;
+            return ProbeOutcome::Healthy;
         }
         let url = format!("http://127.0.0.1:{}{}", c.port, c.health);
         // client 级不设超时，逐请求用 tokio::time::timeout 落实「这个服务的」超时
@@ -271,18 +500,37 @@ impl ServiceManager {
         let res = match tokio::time::timeout(Duration::from_secs(timeout_sec.max(1)), send).await {
             Ok(r) => r,
             // 超时与传输错误同语义：只有显式 fallback 才认定正常
-            Err(_) => return c.fallback_port && self.port_open(c.port),
+            Err(_) => {
+                return if c.fallback_port && self.port_open(c.port) {
+                    ProbeOutcome::HealthyFallback
+                } else {
+                    ProbeOutcome::HttpTimeout
+                };
+            }
         };
         match res {
             Ok(r) => {
-                if r.status().as_u16() == c.expect {
-                    return true;
+                let got = r.status().as_u16();
+                if got == c.expect {
+                    ProbeOutcome::Healthy
+                } else if c.fallback_port && got == 404 {
+                    // 404 且配置允许回退：端口在听即认为在跑（老版本健康路径未实现）
+                    ProbeOutcome::HealthyFallback
+                } else {
+                    ProbeOutcome::HttpStatus {
+                        got,
+                        expect: c.expect,
+                    }
                 }
-                // 404 且配置允许回退：端口在听即认为在跑（老版本健康路径未实现）
-                c.fallback_port && r.status().as_u16() == 404
             }
             // 端口在听但 HTTP 栈异常：只有显式 fallback 才认定正常
-            Err(_) => c.fallback_port && self.port_open(c.port),
+            Err(e) => {
+                if c.fallback_port && self.port_open(c.port) {
+                    ProbeOutcome::HealthyFallback
+                } else {
+                    ProbeOutcome::HttpTransport(e.to_string())
+                }
+            }
         }
     }
 
@@ -291,15 +539,19 @@ impl ServiceManager {
     /// 与 [`probe`](Self::probe) 的成功判据完全相同，只是超时更长——
     /// 树杀旧进程前的最后一道闸（2026-11-25：区分「活着但慢」与「卡死」）。
     async fn slow_confirm(&self, c: &ServiceConfig) -> bool {
-        self.probe_with_timeout(c, c.slow_confirm_sec).await
+        self.probe_with_timeout(c, c.slow_confirm_sec)
+            .await
+            .healthy()
     }
 
     /// 启动一个服务。已在跑则直接返回其外部 pid 语义（不重复起）。
     pub async fn start(&self, key: &str) -> Result<String, String> {
         let c = self.cfg(key).ok_or_else(|| format!("未知服务: {key}"))?;
-        if self.probe(c).await {
+        let initial_outcome = self.probe_outcome(c).await;
+        if initial_outcome.healthy() {
             return Ok(format!("{} 已在运行（端口 {}）", c.name, c.port));
         }
+        let initial_reason = initial_outcome.reason();
 
         // ── 慢确认（2026-11-25）：探测失败不等于进程卡死 ──
         // 探测失败有三种可能：真卡死、还没起来、**活着但应答慢**。
@@ -351,7 +603,7 @@ impl ServiceManager {
                         // 否则无进程可管却拒绝重启（2026-11-03 三审）
                         let fresh = s.child.is_some()
                             && s.started_at
-                                .map(|t| t.elapsed() < Duration::from_secs(120))
+                                .map(|t| t.elapsed() < Duration::from_secs(c.startup_grace_sec))
                                 .unwrap_or(false);
                         // 宽限期内不下手：句柄留在 slot，慢启动进程不失去管理
                         // （三审 HIGH 修：此前 take 后早退把句柄丢成孤儿）
@@ -365,7 +617,10 @@ impl ServiceManager {
                 }
             };
             if fresh {
-                return Ok(format!("{} 启动宽限期内（<120s），暂不重启", c.name));
+                return Ok(format!(
+                    "{} 启动宽限期内（<{}s），暂不重启（探测原因: {}）",
+                    c.name, c.startup_grace_sec, initial_reason
+                ));
             }
             if let Some(mut old) = old {
                 // try_wait 出错视为存活未知：仍尝试树杀（对已退出 pid 是无害空操作）
@@ -374,8 +629,8 @@ impl ServiceManager {
                     let pid = old.id();
                     tracing::warn!(
                         target: "agent.services",
-                        "服务 {} 探测失败但旧进程(pid={})存活或状态未知，树杀后重启",
-                        c.name, pid
+                        "服务 {} 探测失败（原因: {}）但旧进程(pid={})存活或状态未知，树杀后重启",
+                        c.name, initial_reason, pid
                     );
                     let task = tokio::task::spawn_blocking(move || {
                         crate::mcp_client::kill_pid(pid);
@@ -411,15 +666,21 @@ impl ServiceManager {
                     c.task_name
                 ));
             }
+            let mut last_outcome: Option<ProbeOutcome> = None;
             for _ in 0..40 {
-                if self.probe(c).await {
+                let outcome = self.probe_outcome(c).await;
+                if outcome.healthy() {
                     return Ok(format!("{} 已启动（计划任务 {}）", c.name, c.task_name));
                 }
+                last_outcome = Some(outcome);
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            let reason = last_outcome
+                .map(|o| o.reason())
+                .unwrap_or_else(|| "未知".to_string());
             return Err(format!(
-                "{} 计划任务已触发，但 20s 内端口 {} 未就绪",
-                c.name, c.port
+                "{} 计划任务已触发，但 20s 内端口 {} 未就绪（探测原因: {}）",
+                c.name, c.port, reason
             ));
         }
 
@@ -430,17 +691,26 @@ impl ServiceManager {
             return Err(format!("{} 未配置 exe 也未配置 task_name", c.name));
         }
 
-        let mut cmd = Command::new(&c.exe);
-        cmd.args(&c.args);
-        if !c.cwd.is_empty() {
-            cmd.current_dir(&c.cwd);
-        }
-        for (k, v) in &c.env {
-            cmd.env(k, v);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let log_dirs = service_log_dir_candidates();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let base_cmd = || {
+            let mut cmd = Command::new(&c.exe);
+            cmd.args(&c.args);
+            if !c.cwd.is_empty() {
+                cmd.current_dir(&c.cwd);
+            }
+            for (k, v) in &c.env {
+                cmd.env(k, v);
+            }
+            cmd.stdin(Stdio::null());
+            cmd
+        };
+
+        let mut cmd = base_cmd();
+        // 子进程 stdout/stderr 直接写日志文件（文件句柄直连，不经 agent-core 中转：
+        // agent-core 重启时管道读端关闭会让被管服务的下一次输出失败甚至崩溃）。
+        let first_log_path =
+            attach_service_log_file(&mut cmd, key, &log_dirs, &today, SVC_LOG_MAX_BYTES);
         #[cfg(windows)]
         {
             // 先尝试脱离父 Job（保证 agent-core 重启不带走被管服务）；
@@ -451,8 +721,8 @@ impl ServiceManager {
             );
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(ch) => ch,
+        let (child, log_path) = match cmd.spawn() {
+            Ok(ch) => (ch, first_log_path),
             Err(first_err) => {
                 #[cfg(windows)]
                 {
@@ -463,22 +733,16 @@ impl ServiceManager {
                         c.name, first_err
                     );
                     // 回退：重建命令（Command 不能复用），去掉 BREAKAWAY
-                    let mut c2 = Command::new(&c.exe);
-                    c2.args(&c.args);
-                    if !c.cwd.is_empty() {
-                        c2.current_dir(&c.cwd);
-                    }
-                    for (k, v) in &c.env {
-                        c2.env(k, v);
-                    }
-                    c2.stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
+                    let mut c2 = base_cmd();
+                    let p =
+                        attach_service_log_file(&mut c2, key, &log_dirs, &today, SVC_LOG_MAX_BYTES);
                     c2.creation_flags(
                         DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
                     );
-                    c2.spawn()
-                        .map_err(|e| format!("启动 {} 失败: {e}", c.name))?
+                    let ch = c2
+                        .spawn()
+                        .map_err(|e| format!("启动 {} 失败: {e}", c.name))?;
+                    (ch, p)
                 }
                 #[cfg(not(windows))]
                 {
@@ -504,6 +768,8 @@ impl ServiceManager {
                 slot.child = child_opt.take();
                 slot.started_at = Some(Instant::now());
                 slot.last_error.clear();
+                slot.log_path = log_path;
+                slot.log_over_limit_warned = false;
                 None
             }
         };
@@ -520,14 +786,33 @@ impl ServiceManager {
         }
 
         // 等端口就绪（最多 20s）：就绪才算启动成功，避免「假成功」后保活狂重试
+        let mut last_outcome: Option<ProbeOutcome> = None;
         for _ in 0..40 {
-            if self.probe(c).await {
+            let outcome = self.probe_outcome(c).await;
+            if outcome.healthy() {
                 return Ok(format!("{} 已启动 pid={pid}", c.name));
             }
+            last_outcome = Some(outcome);
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let msg = format!("{} 启动后 20s 内端口 {} 未就绪", c.name, c.port);
+        let reason = last_outcome
+            .map(|o| o.reason())
+            .unwrap_or_else(|| "未知".to_string());
         let mut rt = self.rt.lock().await;
+        // 只报告子进程是否已退出（try_wait 回收僵尸），不改变重试节奏/判定
+        let child_state = rt
+            .get_mut(key)
+            .and_then(|slot| slot.child.as_mut())
+            .map(|ch| match ch.try_wait() {
+                Ok(Some(_)) => "子进程已退出",
+                Ok(None) => "子进程仍存活",
+                Err(_) => "子进程状态未知",
+            })
+            .unwrap_or("无子进程句柄");
+        let msg = format!(
+            "{} 启动后 20s 内端口 {} 未就绪（探测原因: {}，{}）",
+            c.name, c.port, reason, child_state
+        );
         if let Some(slot) = rt.get_mut(key) {
             slot.last_error = msg.clone();
             slot.fail_count = slot.fail_count.saturating_add(1);
@@ -563,6 +848,8 @@ impl ServiceManager {
             let mut rt = self.rt.lock().await;
             rt.get_mut(key).and_then(|slot| {
                 slot.started_at = None;
+                slot.log_path = None;
+                slot.log_over_limit_warned = false;
                 slot.child.take()
             })
         };
@@ -773,13 +1060,35 @@ impl ServiceManager {
             if c.restart == "off" {
                 continue;
             }
-            if self.probe(c).await {
+            let outcome = self.probe_outcome(c).await;
+            if outcome.healthy() {
                 let mut rt = self.rt.lock().await;
                 if let Some(slot) = rt.get_mut(&c.key) {
                     slot.fail_count = 0;
+                    // 日志达到单文件上限且本进程生命周期内尚未告警：子进程直接持有
+                    // 文件句柄（agent-core 无读端），进程存活期间无法截断，只告警一次，
+                    // 等下次拉起按大小换用 `.n.log`。
+                    if !slot.log_over_limit_warned {
+                        let over = slot.log_path.as_ref().and_then(|p| {
+                            std::fs::metadata(p)
+                                .ok()
+                                .map(|m| (p.display().to_string(), m.len()))
+                        });
+                        if let Some((path_text, len)) = over {
+                            if len >= SVC_LOG_MAX_BYTES {
+                                slot.log_over_limit_warned = true;
+                                tracing::warn!(
+                                    target: "agent.services",
+                                    "服务 {} 日志 {} 已达单文件上限（{} 字节）；进程存活期间不截断，下次拉起将换用新文件",
+                                    c.name, path_text, len
+                                );
+                            }
+                        }
+                    }
                 }
                 continue;
             }
+            let probe_reason = outcome.reason();
             // 累计失败次数；on-failure 达到 keepalive_fails 轮才动手（默认 4 轮）
             let fails = {
                 let mut rt = self.rt.lock().await;
@@ -791,11 +1100,16 @@ impl ServiceManager {
                 // 被防抖挡住：留一条可检索日志，事后能区分「在防抖」与「漏保活」
                 tracing::info!(
                     target: "agent.services",
-                    "服务 {} 保活防抖中：连续失败 {} 轮 < 阈值 {}，本轮不动手",
-                    c.name, fails, c.keepalive_fails
+                    "服务 {} 保活防抖中：探测失败（原因: {}），连续失败 {} 轮 < 阈值 {}，本轮不动手",
+                    c.name, probe_reason, fails, c.keepalive_fails
                 );
                 continue;
             }
+            tracing::info!(
+                target: "agent.services",
+                "服务 {} 保活探测失败（原因: {}），连续失败 {} 轮，触发重启流程",
+                c.name, probe_reason, fails
+            );
             match self.start(&c.key).await {
                 Ok(m) => actions.push(format!("[保活] {m}")),
                 Err(e) => actions.push(format!("[保活失败] {e}")),
@@ -830,6 +1144,7 @@ mod tests {
             probe_timeout_sec: 3,
             keepalive_fails: 4,
             slow_confirm_sec: 10,
+            startup_grace_sec: 120,
         }
     }
 
@@ -913,6 +1228,7 @@ mod tests {
     /// 端口无人监听 + exe 不存在 → 第 4 轮动手必然失败，动作带「保活失败」。
     #[tokio::test]
     async fn tick_debounces_until_keepalive_fails_threshold() {
+        let _ = test_svc_log_dir();
         let mut c = cfg("deb", closed_port());
         c.restart = "on-failure".into();
         c.keepalive_fails = 4;
@@ -1053,6 +1369,340 @@ mod tests {
         })
     }
 
+    /// 把服务日志目录指向临时目录，避免测试拉起的子进程日志落进仓库工作目录。
+    fn test_svc_log_dir() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let d = std::env::temp_dir()
+                .join(format!("agent_core_svc_logs_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&d);
+            std::env::set_var("AGENT_CORE_LOG_FILE", &d);
+            d
+        })
+        .clone()
+    }
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "agent_core_svc_log_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).expect("create tmp dir");
+        d
+    }
+
+    /// 真实 Dummy 进程命令：向 stdout/stderr 交错输出三行。
+    fn stdout_stderr_dummy_cmd() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                "cmd".to_string(),
+                vec![
+                    "/C".to_string(),
+                    "echo svc-out-1 & echo svc-err-1 1>&2 & echo svc-out-2".to_string(),
+                ],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                "sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    "echo svc-out-1; echo svc-err-1 >&2; echo svc-out-2".to_string(),
+                ],
+            )
+        }
+    }
+
+    fn echo_dummy_cmd() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), "echo svc-log-line".to_string()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                "sh".to_string(),
+                vec!["-c".to_string(), "echo svc-log-line".to_string()],
+            )
+        }
+    }
+
+    /// 拉起真实 Dummy 进程：输出写进日志文件、stdout/stderr 交错追加不互相覆盖、
+    /// 子进程句柄没有管道读端、拉起时清理早于 7 天的旧日志。
+    #[tokio::test]
+    async fn service_start_connects_child_stdio_to_log_file() {
+        let dir = test_svc_log_dir();
+        let key = format!("ilog{}", std::process::id());
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let old = dir.join(format!("svc_{key}_2000-01-01.log"));
+        std::fs::write(&old, b"old").expect("write old log");
+        let old_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .expect("open old log");
+        old_file
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))
+            .expect("set old mtime");
+        drop(old_file);
+
+        let port = closed_port();
+        let mut c = cfg(&key, port);
+        let (exe, args) = stdout_stderr_dummy_cmd();
+        c.exe = exe;
+        c.args = args;
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(300));
+        let msg = m.start(&key).await.expect("dummy service should start");
+        assert!(msg.contains("已启动"), "unexpected: {msg}");
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+
+        {
+            let rt = m.rt.lock().await;
+            let child = rt
+                .get(&key)
+                .and_then(|s| s.child.as_ref())
+                .expect("child handle registered");
+            assert!(child.stdout.is_none(), "child.stdout must be None (no pipe)");
+            assert!(child.stderr.is_none(), "child.stderr must be None (no pipe)");
+        }
+
+        let path = dir.join(format!("svc_{key}_{today}.log"));
+        let mut content = String::new();
+        for _ in 0..60 {
+            if let Ok(bytes) = std::fs::read(&path) {
+                content = String::from_utf8_lossy(&bytes).to_string();
+                if content.contains("svc-out-2") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = m.stop(&key).await;
+        assert!(!old.exists(), "拉起时应清理超过 7 天的同服务旧日志");
+        let o1 = content.find("svc-out-1").expect("stdout first line");
+        let e1 = content.find("svc-err-1").expect("stderr line");
+        let o2 = content.find("svc-out-2").expect("stdout second line");
+        assert!(
+            o1 < e1 && e1 < o2,
+            "stdout/stderr should append interleaved without overwrite, got: {content:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 当天文件已达单文件上限时，本次拉起换用 `.1.log`，输出写进新文件。
+    #[tokio::test]
+    async fn service_start_rotates_to_dot_one_log_when_today_file_at_limit() {
+        let dir = test_svc_log_dir();
+        let key = format!("rlog{}", std::process::id());
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let base = dir.join(format!("svc_{key}_{today}.log"));
+        let f = std::fs::File::create(&base).expect("create base log");
+        f.set_len(SVC_LOG_MAX_BYTES).expect("size base log to limit");
+        drop(f);
+
+        let port = closed_port();
+        let mut c = cfg(&key, port);
+        let (exe, args) = echo_dummy_cmd();
+        c.exe = exe;
+        c.args = args;
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(300));
+        let msg = m.start(&key).await.expect("service should start");
+        assert!(msg.contains("已启动"), "unexpected: {msg}");
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+
+        let rotated = dir.join(format!("svc_{key}_{today}.1.log"));
+        let mut content = String::new();
+        for _ in 0..60 {
+            if let Ok(bytes) = std::fs::read(&rotated) {
+                content = String::from_utf8_lossy(&bytes).to_string();
+                if content.contains("svc-log-line") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = m.stop(&key).await;
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::remove_file(&base);
+        assert!(
+            content.contains("svc-log-line"),
+            "rotated .1.log should capture output, got: {content:?}"
+        );
+    }
+
+    #[test]
+    fn pick_svc_log_path_rotates_to_first_under_limit_suffix() {
+        let dir = unique_tmp_dir("rotate");
+        let today = "2026-12-16";
+        let base = dir.join(format!("svc_k_{today}.log"));
+        std::fs::write(&base, b"12345").expect("write base");
+        assert_eq!(
+            pick_svc_log_path(&dir, "k", today, 5),
+            dir.join(format!("svc_k_{today}.1.log")),
+            "base 已满应换 .1.log"
+        );
+        std::fs::write(dir.join(format!("svc_k_{today}.1.log")), b"12345").expect("write .1");
+        assert_eq!(
+            pick_svc_log_path(&dir, "k", today, 5),
+            dir.join(format!("svc_k_{today}.2.log")),
+            ".1 也已满应换 .2.log"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_old_svc_logs_deletes_by_mtime_and_keeps_fresh() {
+        let dir = unique_tmp_dir("prune");
+        let old = dir.join("svc_k_2020-01-01.log");
+        let old_rot = dir.join("svc_k_2026-12-16.1.log");
+        let fresh = dir.join("svc_k_2026-12-16.log");
+        let other = dir.join("svc_other_2020-01-01.log");
+        for p in [&old, &old_rot, &fresh, &other] {
+            std::fs::write(p, b"x").expect("write log");
+        }
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        for p in [&old, &old_rot, &other] {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .expect("open log");
+            f.set_modified(old_time).expect("set old mtime");
+        }
+        prune_old_svc_logs(&dir, "k");
+        assert!(!old.exists(), "超过 7 天的同服务旧日志应被清理");
+        assert!(!old_rot.exists(), "超过 7 天的同服务分卷日志应被清理");
+        assert!(fresh.exists(), "未过期的新日志应保留");
+        assert!(other.exists(), "其他服务的旧日志不得被清理");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// tick 对运行中的服务查一次日志大小：达到上限标记告警（每进程生命周期一次），
+    /// 进程存活期间不截断日志文件。
+    #[tokio::test]
+    async fn tick_warns_once_when_running_service_log_reaches_limit() {
+        let dir = unique_tmp_dir("tickwarn");
+        let log = dir.join("svc_warn_2026-12-16.log");
+        let f = std::fs::File::create(&log).expect("create log");
+        f.set_len(SVC_LOG_MAX_BYTES).expect("size log to limit");
+        drop(f);
+
+        let (port, _server) = spawn_fake_http(0, Duration::ZERO).await;
+        let mut c = cfg("warn", port);
+        c.restart = "on-failure".into();
+        let m = ServiceManager::new(vec![c]);
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(log.clone());
+            rt.insert("warn".into(), slot);
+        }
+
+        let actions = m.tick().await;
+        assert!(actions.is_empty(), "running service should not restart: {actions:?}");
+        {
+            let rt = m.rt.lock().await;
+            assert!(
+                rt.get("warn").map(|s| s.log_over_limit_warned).unwrap_or(false),
+                "达到上限的日志应标记已告警"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0),
+            SVC_LOG_MAX_BYTES,
+            "进程存活期间不得截断日志文件"
+        );
+
+        let _ = m.tick().await;
+        assert!(
+            m.rt.lock().await.get("warn").unwrap().log_over_limit_warned,
+            "同一进程生命周期内告警标志保持，不重复告警"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 候选目录不可写时回退 Stdio::null() 并打 WARN，服务命令照常拉起。
+    #[test]
+    fn attach_service_log_file_falls_back_to_null_and_command_still_spawns() {
+        let dir = unique_tmp_dir("badlog");
+        let blocker = dir.join("not_a_dir");
+        std::fs::write(&blocker, b"x").expect("write blocker file");
+        // blocker/child 无法 create_dir_all，候选目录全部不可用
+        let bad_dirs = vec![blocker.join("child")];
+
+        let (exe, args) = echo_dummy_cmd();
+        let mut cmd = Command::new(exe);
+        cmd.args(&args);
+        let path = attach_service_log_file(&mut cmd, "bad", &bad_dirs, "2026-12-16", 1024);
+        assert!(path.is_none(), "不可写候选目录应回退 None/null");
+        let mut child = cmd.spawn().expect("fallback must not block spawn");
+        assert!(
+            child.stdout.is_none() && child.stderr.is_none(),
+            "回退应使用 Stdio::null()"
+        );
+        let status = child.wait().expect("wait dummy child");
+        assert!(status.success(), "dummy child should exit 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_outcome_reports_distinct_reasons() {
+        let closed = closed_port();
+        let m = ServiceManager::new(vec![]);
+        let mut c = cfg("p", closed);
+        assert_eq!(m.probe_outcome(&c).await, ProbeOutcome::PortClosed);
+
+        let (port, _srv) = spawn_fake_http(0, Duration::from_millis(1500)).await;
+        c = cfg("p2", port);
+        c.health = "/health".into();
+        c.probe_timeout_sec = 1;
+        assert_eq!(m.probe_outcome(&c).await, ProbeOutcome::HttpTimeout);
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind status server");
+        let port2 = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let mut c3 = cfg("p3", port2);
+        c3.health = "/health".into();
+        c3.probe_timeout_sec = 2;
+        assert_eq!(
+            m.probe_outcome(&c3).await,
+            ProbeOutcome::HttpStatus {
+                got: 500,
+                expect: 200
+            }
+        );
+    }
+
     /// 测试失败提前 panic 时兜底树杀已拉起的假子进程（避免残留 ping/sleep）。
     struct KillOnDrop(Option<u32>);
     impl Drop for KillOnDrop {
@@ -1091,6 +1741,7 @@ mod tests {
     /// 返回消息带配置值（<30s）且句柄保留、进程仍存活。
     #[tokio::test]
     async fn startup_grace_keeps_slow_starting_child_within_configured_window() {
+        let _ = test_svc_log_dir();
         let port = closed_port();
         let c = cfg_sleeper_toml("gracehold", port, 30);
         let m = ServiceManager::new(vec![c]);
@@ -1119,6 +1770,7 @@ mod tests {
     /// 超过自定义宽限期（grace=1，默认 120 仍在宽限期内）才树杀旧进程并重启。
     #[tokio::test]
     async fn startup_grace_expiry_tree_kills_old_child_and_restarts() {
+        let _ = test_svc_log_dir();
         let port = closed_port();
         let c = cfg_sleeper_toml("graceexp", port, 1);
         let m = ServiceManager::new(vec![c]);
