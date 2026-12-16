@@ -1179,6 +1179,46 @@ mod tests {
             decide < skip_guard && skip_guard < judge,
             "NotApplicable falls through to unchanged judge block (decide={decide}, guard={skip_guard}, judge={judge})"
         );
+        assert!(
+            !prod.contains(concat!("verdict.model == \"rule:whitelist-", "fastlane\"")),
+            "fastlane notification control flow must use an explicit parameter, not display model string"
+        );
+    }
+
+    #[test]
+    fn rejected_gateway_approval_custom_session_id_notifies() {
+        let cfg = notice_on_cfg();
+        let mut p = agent_core::approval::PendingApproval {
+            approval_id: "ap_custom_1".to_string(),
+            tool_name: "manage_whitelist".to_string(),
+            arguments: notice_args(),
+            description: "测试".to_string(),
+            approver_id: "dashboard-admin".to_string(),
+            requester_id: "u_admin01".to_string(),
+            status: agent_core::approval::ApprovalStatus::Pending,
+            created_at: 0.0,
+            operation_hash: "hash_custom_1".to_string(),
+            session_id: "partner/custom-session".to_string(),
+            allowed_ns: None,
+            execution_id: Some("ex_custom_1".to_string()),
+        };
+        assert!(
+            crate::handlers::approval::is_gateway_approval(&p),
+            "网关审批单以 execution_id 存在判定，不看自定义 session_id"
+        );
+        assert!(
+            crate::handlers::approval::should_notify_rejected_approval(&p, &cfg),
+            "自定义 session_id 的网关审批单被驳回后也应触发通知"
+        );
+        p.session_id = "gateway/not-a-gateway-execution".to_string();
+        p.execution_id = None;
+        assert!(!crate::handlers::approval::is_gateway_approval(&p));
+        assert!(!crate::handlers::approval::should_notify_rejected_approval(&p, &cfg));
+        const APPROVAL_SRC: &str = include_str!("approval.rs");
+        let prod = strip_comment_lines(APPROVAL_SRC);
+        assert!(!prod.contains(concat!("session_id.starts_with(\"", "gateway/\")")));
+        assert!(prod.contains(concat!("if is_gateway_approval", "(p)")));
+        assert!(prod.contains(concat!("should_notify_rejected_approval", "(p,")));
     }
 
     #[test]
@@ -1389,7 +1429,8 @@ mod tests {
         let cap = captured.lock().unwrap();
         assert_eq!(cap.len(), 1, "仅发送一封");
         assert_eq!(cap[0].0, "u_admin01");
-        assert_eq!(cap[0].1["type"], "notify");
+        assert_eq!(cap[0].1["type"], "message");
+        assert_eq!(cap[0].1["kind"], "whitelist-write-result");
         let text = serde_json::to_string(&cap[0].1).unwrap();
         assert!(!text.contains("苏B12345"), "发送信封不得含明文车牌: {text}");
         assert!(text.contains("「车牌"), "车牌应为脱敏占位符: {text}");
