@@ -11,6 +11,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 
+use agent_core::audit::AuditLogger;
 use agent_core::mcp_client::{McpCallError, McpClient};
 
 use crate::config::{env_memoria_admin_key, extract_register_badge, memoria_proxy_client};
@@ -144,6 +145,24 @@ async fn authenticate_with(
     require_key: bool,
 ) -> Result<(String, Vec<String>, bool), AuthError> {
     authenticate_with_lookup_budget(headers, st, require_key, None).await
+}
+
+/// 鉴权失败审计落点：`Unavailable` 原本就走后台上报；有查询预算的引导候选路径
+/// （`lookup_budget.is_some()`）无论失败分类（含 `Denied`）一律走 detached，避免
+/// Memoria 给出明确拒绝后在上报阶段挂住，把 401 延迟拖过托盘超时。
+/// 无预算的非候选路径保持原样：`Denied` 仍同步等待远程上报完成。
+async fn audit_auth_fail(
+    logger: &AuditLogger,
+    lookup_budget: Option<Duration>,
+    failure: AuthFailure,
+    agent_id: &str,
+    detail: &str,
+) {
+    if failure == AuthFailure::Unavailable || lookup_budget.is_some() {
+        logger.auth_fail_detached(agent_id, detail).await;
+    } else {
+        logger.auth_fail(agent_id, detail).await;
+    }
 }
 
 /// 同 [`authenticate_with`]，但 `get_allowed_ns` 查询可受 `lookup_budget` 限时：
@@ -319,13 +338,7 @@ async fn authenticate_with_lookup_budget(
             };
             let agent = st.agent.lock().await.clone();
             if let Some(a) = agent {
-                if failure == AuthFailure::Unavailable {
-                    a.audit_logger
-                        .auth_fail_detached(&agent_id, detail)
-                        .await;
-                } else {
-                    a.audit_logger.auth_fail(&agent_id, detail).await;
-                }
+                audit_auth_fail(&a.audit_logger, lookup_budget, failure, &agent_id, detail).await;
             }
             // 不向外部暴露内部错误细节（R6）
             return Err(AuthError {
@@ -1950,6 +1963,54 @@ mod tray_bootstrap_tests {
             body.contains(helper_needle),
             "鉴权失败审计须经 audit_auth_fail 按 lookup_budget 分流"
         );
+    }
+
+    /// 有预算（候选路径）的明确拒绝审计走 detached：慢 memoria（延迟 800ms）下
+    /// `audit_auth_fail` 必须立即返回且本地环形缓冲已有 auth_fail 事件。
+    #[tokio::test]
+    async fn candidate_denied_audit_returns_without_waiting_remote_observe() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_millis(800));
+        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        audit_auth_fail(
+            &logger,
+            Some(Duration::from_millis(600)),
+            AuthFailure::Denied,
+            "tray-local",
+            "身份校验未通过（Memoria 未返回授权命名空间）",
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "候选路径 Denied 审计不得等待远程上报，实际耗时 {elapsed:?}"
+        );
+        let events = logger.recent_events(None, Some("auth_fail"), 10);
+        assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
+    }
+
+    /// 无预算（非候选路径）的明确拒绝审计保持同步等待远程上报（行为零变化）。
+    #[tokio::test]
+    async fn non_candidate_denied_audit_still_waits_remote_observe() {
+        let fake = FakeMemoria::spawn();
+        fake.set_delay(Duration::from_millis(150));
+        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+        let t0 = std::time::Instant::now();
+        audit_auth_fail(
+            &logger,
+            None,
+            AuthFailure::Denied,
+            "some-agent",
+            "身份校验未通过（Memoria 未返回授权命名空间）",
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "无预算 Denied 审计应保持同步等待远程上报，实际耗时 {elapsed:?}"
+        );
+        assert_eq!(logger.recent_events(None, Some("auth_fail"), 10).len(), 1);
     }
 
     /// 慢 4xx（延迟 150ms、预算 600ms）：候选请求必须仍拿到 memoria 的明确拒绝
