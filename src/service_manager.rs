@@ -1114,6 +1114,74 @@ impl ServiceManager {
     /// 同 [`tick`](Self::tick)，但运行期日志硬上限由调用方给定（单测可调小，
     /// 不改变生产默认值）。
     async fn tick_with_log_cap(&self, log_hard_cap: u64) -> Vec<String> {
+        // 运行期日志硬上限独立巡检：不区分重启策略与探活结果，先对所有
+        // 挂着 log_path 的 slot 检查一遍。锁内只收集 (key, 服务名, log_path, 已告警)，
+        // 锁外做文件系统操作，最后用一次短锁回写告警标志。
+        let log_slots: Vec<(String, String, PathBuf, bool)> = {
+            let rt = self.rt.lock().await;
+            rt.iter()
+                .filter_map(|(key, slot)| {
+                    let path = slot.log_path.clone()?;
+                    let name = self
+                        .configs
+                        .iter()
+                        .find(|c| &c.key == key)
+                        .map(|c| {
+                            if c.name.is_empty() {
+                                c.key.clone()
+                            } else {
+                                c.name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| key.clone());
+                    Some((key.clone(), name, path, slot.log_over_limit_warned))
+                })
+                .collect()
+        };
+        let mut flag_updates: Vec<(String, bool)> = Vec::new();
+        for (key, name, path, warned) in log_slots {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() >= log_hard_cap {
+                // 运行期硬上限：达到即原地清空，并复位软上限告警标志，
+                // 这样再次涨到软上限时还能重新告警。
+                if enforce_svc_log_hard_cap(&path, log_hard_cap) {
+                    flag_updates.push((key, false));
+                    tracing::warn!(
+                        target: "agent.services",
+                        "服务 {} 日志 {} 达到运行期硬上限（{} 字节），已原地清空；再次达到软上限会重新告警",
+                        name, path.display(), log_hard_cap
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "agent.services",
+                        "服务 {} 日志 {} 达到运行期硬上限（{} 字节），原地清空失败（打开或截断失败）",
+                        name, path.display(), log_hard_cap
+                    );
+                }
+            } else if !warned && meta.len() >= SVC_LOG_MAX_BYTES {
+                // 软上限只告警一次（不截断）：运行期到硬上限才清空，
+                // 下次拉起会换用 `.n.log` 新分卷。
+                flag_updates.push((key, true));
+                tracing::warn!(
+                    target: "agent.services",
+                    "服务 {} 日志 {} 已达单文件软上限（{} 字节）；运行期达到硬上限（{} 字节）将由保活 tick 原地清空，下次拉起换用新文件",
+                    name, path.display(), SVC_LOG_MAX_BYTES, log_hard_cap
+                );
+            }
+        }
+        if !flag_updates.is_empty() {
+            let mut rt = self.rt.lock().await;
+            for (key, warned) in flag_updates {
+                if let Some(slot) = rt.get_mut(&key) {
+                    slot.log_over_limit_warned = warned;
+                }
+            }
+        }
         let mut actions = Vec::new();
         for c in &self.configs {
             if c.restart == "off" {
@@ -1124,43 +1192,6 @@ impl ServiceManager {
                 let mut rt = self.rt.lock().await;
                 if let Some(slot) = rt.get_mut(&c.key) {
                     slot.fail_count = 0;
-                    let log_path = slot.log_path.clone();
-                    if let Some(path) = log_path {
-                        // 运行期硬上限：达到即原地清空，并复位软上限告警标志，
-                        // 这样再次涨到软上限时还能重新告警。
-                        let over_hard = std::fs::metadata(&path)
-                            .map(|m| m.len() >= log_hard_cap)
-                            .unwrap_or(false);
-                        if over_hard {
-                            if enforce_svc_log_hard_cap(&path, log_hard_cap) {
-                                slot.log_over_limit_warned = false;
-                                tracing::warn!(
-                                    target: "agent.services",
-                                    "服务 {} 日志 {} 达到运行期硬上限（{} 字节），已原地清空；再次达到软上限会重新告警",
-                                    c.name, path.display(), log_hard_cap
-                                );
-                            } else {
-                                tracing::warn!(
-                                    target: "agent.services",
-                                    "服务 {} 日志 {} 达到运行期硬上限（{} 字节），原地清空失败（打开或截断失败）",
-                                    c.name, path.display(), log_hard_cap
-                                );
-                            }
-                        } else if !slot.log_over_limit_warned {
-                            // 软上限只告警一次（不截断）：运行期到硬上限才清空，
-                            // 下次拉起会换用 `.n.log` 新分卷。
-                            if let Ok(meta) = std::fs::metadata(&path) {
-                                if meta.len() >= SVC_LOG_MAX_BYTES {
-                                    slot.log_over_limit_warned = true;
-                                    tracing::warn!(
-                                        target: "agent.services",
-                                        "服务 {} 日志 {} 已达单文件软上限（{} 字节）；运行期达到硬上限（{} 字节）将由保活 tick 原地清空，下次拉起换用新文件",
-                                        c.name, path.display(), SVC_LOG_MAX_BYTES, log_hard_cap
-                                    );
-                                }
-                            }
-                        }
-                    }
                 }
                 continue;
             }
