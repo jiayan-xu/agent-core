@@ -422,6 +422,56 @@ pub fn mask_text(text: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
+/// 解析 token 括号内文本（如 `「车牌137」` → `车牌137`）；非括号 token 返回 None。
+fn token_inner(tok: &str) -> Option<&str> {
+    let t = tok.trim();
+    if let Some(inner) = t.strip_prefix('「').and_then(|r| r.strip_suffix('」')) {
+        return Some(inner);
+    }
+    t.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+}
+
+/// 识别标准占位符内文（类别 + 1 位以上数字），返回类别名。
+fn token_kind(inner: &str) -> Option<&'static str> {
+    for kind in ["车牌", "公司", "手机", "证件"] {
+        if let Some(rest) = inner.strip_prefix(kind) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// 车牌类裸写法 `车牌N` 还原：前后紧邻字符都不是 ASCII 数字时才替换，
+/// 避免 `车牌13` 误吃 `车牌137` 的一段或吃掉更长数字的一部分。
+fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let needle: Vec<char> = bare.chars().collect();
+    if needle.is_empty() || needle.len() > chars.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < chars.len() {
+        if i + needle.len() <= chars.len() && chars[i..i + needle.len()] == needle[..] {
+            let prev_ok = i == 0 || !chars[i - 1].is_ascii_digit();
+            let next_ok =
+                i + needle.len() == chars.len() || !chars[i + needle.len()].is_ascii_digit();
+            if prev_ok && next_ok {
+                out.push_str(real);
+                i += needle.len();
+                changed = true;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if changed { Some(out) } else { None }
+}
+
 /// 纯函数核心：按给定映射表做反掩码（测试可用本地映射表隔离全局 STATE）。
 fn unmask_with_map(map: &BTreeMap<String, String>, text: &str) -> Option<String> {
     let mut s = text.to_string();
@@ -430,8 +480,37 @@ fn unmask_with_map(map: &BTreeMap<String, String>, text: &str) -> Option<String>
     let mut pairs: Vec<(&String, &String)> = map.iter().map(|(k, v)| (k, v)).collect();
     pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
     for (real, tok) in pairs {
-        if s.contains(tok.as_str()) {
-            s = s.replace(tok.as_str(), real);
+        let Some(inner) = token_inner(tok) else {
+            if s.contains(tok.as_str()) {
+                s = s.replace(tok.as_str(), real);
+                changed = true;
+            }
+            continue;
+        };
+        // ① 括号写法互认：「X」与 [X] 任意位置均可还原。
+        let curly = format!("「{}」", inner);
+        let square = format!("[{}]", inner);
+        if s.contains(&curly) {
+            s = s.replace(&curly, real);
+            changed = true;
+        }
+        if s.contains(&square) {
+            s = s.replace(&square, real);
+            changed = true;
+        }
+        // ② 裸写法容错。
+        let Some(kind) = token_kind(inner) else {
+            continue;
+        };
+        if kind == "车牌" {
+            if let Some(updated) = replace_bare_plate(&s, inner, real) {
+                s = updated;
+                changed = true;
+            }
+        } else if s.trim() == inner {
+            // 公司/手机/证件裸写法只在整串 trim 后恰好等于它时还原，
+            // 避免 `公司1楼`、`手机1个` 这类正文被误改。
+            s = s.replacen(inner, real, 1);
             changed = true;
         }
     }
