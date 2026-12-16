@@ -2080,6 +2080,14 @@ impl LlmClient {
                 }
                 let data = &line[6..];
                 if data == "[DONE]" {
+                    let tail = think_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+                    }
+                    let tail = text_unmasker.flush();
+                    if !tail.is_empty() {
+                        let _ = sender.send(SseEvent::TextEvt { content: tail });
+                    }
                     let _ = sender.send(SseEvent::DoneEvt);
                     return Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text));
                 }
@@ -2135,6 +2143,14 @@ impl LlmClient {
             }
         }
 
+        let tail = think_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::ThinkingEvt { content: tail });
+        }
+        let tail = text_unmasker.flush();
+        if !tail.is_empty() {
+            let _ = sender.send(SseEvent::TextEvt { content: tail });
+        }
         let _ = sender.send(SseEvent::DoneEvt);
         Ok(crate::privacy::unmask_text(&full_text).unwrap_or(full_text))
     }

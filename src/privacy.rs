@@ -475,6 +475,46 @@ fn replace_bare_plate(s: &str, bare: &str, real: &str) -> Option<String> {
     if changed { Some(out) } else { None }
 }
 
+/// 括号互认替换：`「inner」` 与 `[inner]` 任意位置互认。用 match_indices 定位
+/// inner，检查前后字符是否对应括号，命中才分配输出 String（零命中零分配）。
+fn replace_bracket_forms(s: &mut String, inner: &str, real: &str) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut changed = false;
+    for (idx, _) in s.match_indices(inner) {
+        if idx < last {
+            continue;
+        }
+        let prev = s[..idx].chars().next_back();
+        let rest = idx + inner.len();
+        let next = s[rest..].chars().next();
+        let (open, close) = match (prev, next) {
+            (Some('「'), Some('」')) => ('「', '」'),
+            (Some('['), Some(']')) => ('[', ']'),
+            _ => continue,
+        };
+        let start = idx - open.len_utf8();
+        if out.is_none() {
+            out = Some(String::with_capacity(s.len()));
+        }
+        let buf = out.as_mut().expect("out initialized");
+        buf.push_str(&s[last..start]);
+        buf.push_str(real);
+        last = rest + close.len_utf8();
+        changed = true;
+    }
+    if !changed {
+        return false;
+    }
+    let mut result = out.expect("changed implies out");
+    result.push_str(&s[last..]);
+    *s = result;
+    true
+}
+
 /// 纯函数核心：按给定映射表做反掩码（测试可用本地映射表隔离全局 STATE）。
 fn unmask_with_map(
     map: &BTreeMap<String, String>,
@@ -483,9 +523,8 @@ fn unmask_with_map(
 ) -> Option<String> {
     let mut s = text.to_string();
     let mut changed = false;
-    // 两种左括号都不在文本中时，整轮跳过括号 format! 与 contains（常见无括号正文）。
-    let has_curly = s.contains('「');
-    let has_square = s.contains('[');
+    // 两种左括号都不在文本中时，整轮跳过括号互认扫描（常见无括号正文）。
+    let has_brackets = s.contains('「') || s.contains('[');
     // 长值优先替换（防「车牌1」是「车牌10」的前缀）
     let mut pairs: Vec<(&String, &String)> = map.iter().map(|(k, v)| (k, v)).collect();
     pairs.sort_by_key(|(_, tok)| std::cmp::Reverse(tok.chars().count()));
@@ -498,19 +537,8 @@ fn unmask_with_map(
             continue;
         };
         // ① 括号写法互认：「X」与 [X] 任意位置均可还原。
-        if has_curly {
-            let curly = format!("「{}」", inner);
-            if s.contains(&curly) {
-                s = s.replace(&curly, real);
-                changed = true;
-            }
-        }
-        if has_square {
-            let square = format!("[{}]", inner);
-            if s.contains(&square) {
-                s = s.replace(&square, real);
-                changed = true;
-            }
+        if has_brackets && replace_bracket_forms(&mut s, inner, real) {
+            changed = true;
         }
         // ② 裸写法容错（流式 push 传 bare=false 时完全跳过，避免切段误还原）。
         if bare {
@@ -608,19 +636,20 @@ impl StreamUnmasker {
     pub fn new() -> Self {
         Self { carry: String::new() }
     }
-    /// 测试接缝：与 `push` 同一实现，映射表由参数注入（`push` 传全局映射）。
+    /// 测试接缝：与 `push` 同一实现，映射表与 disabled 状态由参数注入
+    /// （`push` 在取 STATE 锁之前先探测 disabled 再传入）。
     fn push_with_map(
         &mut self,
         chunk: &str,
         map: &BTreeMap<String, String>,
-        _disabled: bool,
+        disabled: bool,
     ) -> String {
         if chunk.is_empty() {
             return String::new();
         }
         self.carry.push_str(chunk);
         let mut s = std::mem::take(&mut self.carry);
-        if !disabled() {
+        if !disabled {
             if let Some(u) = unmask_with_map(map, &s, false) {
                 s = u;
             }
@@ -659,20 +688,23 @@ impl StreamUnmasker {
         if chunk.is_empty() {
             return String::new();
         }
+        let disabled = disabled();
         let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        self.push_with_map(chunk, &guard.map, disabled())
+        self.push_with_map(chunk, &guard.map, disabled)
     }
-    /// 测试接缝：与 `flush` 同一实现，映射表由参数注入（`flush` 传全局映射）。
-    fn flush_with_map(&mut self, map: &BTreeMap<String, String>, _disabled: bool) -> String {
+    /// 测试接缝：与 `flush` 同一实现，映射表与 disabled 状态由参数注入
+    /// （`flush` 在取 STATE 锁之前先探测 disabled 再传入）。
+    fn flush_with_map(&mut self, map: &BTreeMap<String, String>, disabled: bool) -> String {
         let s = std::mem::take(&mut self.carry);
-        if disabled() {
+        if disabled {
             return s;
         }
         unmask_with_map(map, &s, true).unwrap_or(s)
     }
     pub fn flush(&mut self) -> String {
+        let disabled = disabled();
         let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        self.flush_with_map(&guard.map, disabled())
+        self.flush_with_map(&guard.map, disabled)
     }
 }
 
