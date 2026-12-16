@@ -2309,6 +2309,80 @@ mod tests {
     }
 
 
+    /// K（P3）：日期段必须恰好 10 字节 `DDDD-DD-DD`（纯 ASCII 数字），
+    /// 分卷序号必须非空、纯 ASCII 数字且不超过 9 位；chrono 宽容格式不得放行。
+    #[test]
+    fn prune_old_svc_logs_rejects_noncanonical_dates_and_long_sequences() {
+        let dir = unique_tmp_dir("prunestrict2");
+        let keep = [
+            dir.join("svc_mem_2026-1-1.log"),
+            dir.join("svc_mem_2026-01-1.log"),
+            dir.join("svc_mem_2026-1-01.log"),
+            dir.join("svc_mem_ 2026-01-01.log"),
+            dir.join("svc_mem_+2026-01-01.log"),
+            dir.join("svc_mem_2026-01-01.1234567890.log"),
+        ];
+        let del = dir.join("svc_mem_2026-01-01.123456789.log");
+        for p in keep.iter().chain(std::iter::once(&del)) {
+            std::fs::write(p, b"x").expect("write log");
+            set_old_mtime(p);
+        }
+        prune_old_svc_logs(&dir, "mem");
+        for p in &keep {
+            assert!(
+                p.exists(),
+                "非规范日期段或超长分卷序号不得被删: {}",
+                p.display()
+            );
+        }
+        assert!(!del.exists(), "规范日期段 + 9 位分卷序号过期应被删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    /// K（P3）：prune 与硬上限截断都跳过符号链接（Windows 含重解析点）。
+    #[test]
+    fn old_log_prune_and_hard_cap_skip_symlinks() {
+        let dir = unique_tmp_dir("symlinklog");
+        let target = dir.join("target.log");
+        std::fs::write(&target, vec![b'x'; 64]).expect("write target");
+        let old_link = dir.join("svc_k_2020-01-01.log");
+        if !try_create_file_symlink(&target, &old_link) {
+            eprintln!("skip: current environment cannot create file symlinks");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        set_old_mtime(&target);
+        prune_old_svc_logs(&dir, "k");
+        assert!(old_link.exists(), "符号链接日志不得被过期清理删除");
+
+        let cap_link = dir.join("cap-link.log");
+        assert!(
+            try_create_file_symlink(&target, &cap_link),
+            "second symlink creation should succeed"
+        );
+        assert!(
+            !enforce_svc_log_hard_cap(&cap_link, 16),
+            "硬上限截断不得跟随符号链接"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0),
+            64,
+            "符号链接指向的目标不得被截断"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 第一个候选目录不可用（无法创建 / 目标日志路径打不开）时改用第二个可写目录，
     /// 子进程输出落到第二个目录的日志文件。
     #[test]
