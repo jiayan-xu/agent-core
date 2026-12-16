@@ -2433,6 +2433,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// J（P2）：restart="off" 的服务不经过保活循环，但运行期日志硬上限检查
+    /// 必须独立巡检所有 slot：超限日志仍被原地清空。
+    #[tokio::test]
+    async fn tick_hard_cap_applies_to_restart_off_service() {
+        let dir = unique_tmp_dir("tickoffcap");
+        let log = dir.join("svc_offcap_2026-12-16.log");
+        std::fs::write(&log, vec![b'x'; 64]).expect("write log");
+
+        let mut c = cfg("offcap", 0);
+        c.restart = "off".into();
+        let m = ServiceManager::new(vec![c]);
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(log.clone());
+            slot.log_over_limit_warned = true;
+            rt.insert("offcap".into(), slot);
+        }
+
+        let actions = m.tick_with_log_cap(16).await;
+        assert!(actions.is_empty(), "restart=off 不触发保活动作: {actions:?}");
+        assert_eq!(
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(u64::MAX),
+            0,
+            "restart=off 服务超硬上限日志也应被清空"
+        );
+        assert!(
+            !m.rt.lock().await.get("offcap").unwrap().log_over_limit_warned,
+            "清空成功后应复位告警标志"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// J（P2）：探测不健康的服务同样要执行运行期日志硬上限检查。
+    #[tokio::test]
+    async fn tick_hard_cap_applies_to_unhealthy_service() {
+        let dir = unique_tmp_dir("tickunhealthcap");
+        let log = dir.join("svc_sickcap_2026-12-16.log");
+        std::fs::write(&log, vec![b'x'; 64]).expect("write log");
+
+        let mut c = cfg("sickcap", closed_port());
+        c.restart = "on-failure".into();
+        c.keepalive_fails = 4;
+        let m = ServiceManager::new(vec![c]);
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(log.clone());
+            rt.insert("sickcap".into(), slot);
+        }
+
+        let actions = m.tick_with_log_cap(16).await;
+        assert!(actions.is_empty(), "防抖期内不触发重启: {actions:?}");
+        assert_eq!(
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(u64::MAX),
+            0,
+            "探测不健康服务超硬上限日志也应被清空"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// tick 超限检查遇到日志文件已被删除：不 panic、不误标记告警。
     #[tokio::test]
     async fn tick_missing_log_file_is_silently_skipped() {
