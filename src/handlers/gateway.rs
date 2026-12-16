@@ -452,11 +452,14 @@ async fn capture_before_state(
     args: &serde_json::Value,
     allowed_ns: &[String],
 ) -> Option<serde_json::Value> {
-    // 自动批准路径仅在 AutoPolicy::in_auto_zone 放行后调用本函数；in_auto_zone
-    // 不 trim 工具名，带首尾空白的变体不可达，故这里只保留大小写不敏感比较。
-    if !tool.eq_ignore_ascii_case("manage_whitelist") {
+    // 工具名判定走共享谓词（去首尾空白 + ASCII 忽略大小写），不把正确性押在
+    // 调用方不变量上：空白变体同样能抓到改前状态。内部 query 也传去空白后的
+    // tool，避免空白变体在 call_tool_routed 解析阶段失败；不转小写——大小写
+    // 变体交给既有解析/纠错路径，且 to_lowercase 可能对非 ASCII 做 Unicode 折叠。
+    if !agent_core::gateway_approval::is_whitelist_tool_name(tool) {
         return None;
     }
+    let tool = tool.trim();
     let plate = normalized_plate_from_args(args)?;
     // confirmed=true 过受控写红线（boundary 对 manage_whitelist 全动作黄线，query 也拦）
     let q = serde_json::json!({"action": "query", "plate": plate, "confirmed": true});

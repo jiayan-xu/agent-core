@@ -339,9 +339,9 @@ pub fn parse_verdict(text: &str) -> Option<(bool, String)> {
     Some((auto, reason))
 }
 
-/// 判断工具名是否为白名单工具（manage_whitelist）。
+/// 判断工具名是否为白名单工具：去首尾空白后忽略 ASCII 大小写比较。
 pub fn is_whitelist_tool_name(tool: &str) -> bool {
-    tool.eq_ignore_ascii_case("manage_whitelist")
+    tool.trim().eq_ignore_ascii_case("manage_whitelist")
 }
 
 /// 参数归一化（对齐 dashboard `WhitelistSkill._norm_str`，预检与撤销参数共用）：
@@ -384,7 +384,7 @@ pub fn norm_str_value(v: Option<&serde_json::Value>) -> String {
 /// 改前状态抓取：返回 (before_state, undo_args)。
 /// 首批仅 manage_whitelist（行级可逆）；其余自动区工具返回 None（不可撤销但可审计）。
 pub fn build_undo_for(tool: &str, executed_args: &serde_json::Value, before: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    if !tool.trim().eq_ignore_ascii_case("manage_whitelist") {
+    if !is_whitelist_tool_name(tool) {
         return None;
     }
     let action = norm_str_value(executed_args.get("action")).to_lowercase();
