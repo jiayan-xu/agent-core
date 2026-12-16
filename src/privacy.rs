@@ -26,16 +26,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-/// 车牌省份简称（与 Python `_PLATE_RE` 逐字一致——28 个，琼/晋/蒙不在其中，
-/// 属已知覆盖边界，与既有审计口径保持 parity）
-const PROVINCES: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新";
+/// 车牌省份简称（31 个省级简称）：脱敏识别、参数校验、agent.rs 快速路由与
+/// agentcore-mcp `_PLATE_RE` 共用同一口径（含 晋/琼/蒙；跨语言文件同步维护）。
+pub(crate) const PROVINCES: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
 /// 车牌分隔符（P0-2 审计修订：苏E·1A2B3 等写法此前漏脱敏）
 const PLATE_SEPS: &str = "·•.・";
-/// 参数校验用车牌省份简称（31 个）：脱敏识别 `PROVINCES` 为 28 个（已知漏掩
-/// 边界，口径不动），校验不能把晋/琼/蒙的合法车牌误判成格式错误。两者用途
-/// 不同——识别求不漏掩的既有口径，校验求不误拒真实车牌（生产白名单存在这
-/// 三省启用车辆）。
-const PLATE_PROVINCES_VALIDATE: &str = "京津沪渝冀豫云辽黑吉苏浙皖闽赣鲁湘鄂粤桂川贵藏陕甘青宁新晋琼蒙";
 const ORG_SUFFIXES: [&str; 4] = ["有限公司", "股份公司", "集团", "合伙企业"];
 /// org 字典加载结果（含空表与失败负缓存）的重试间隔——ocr perf·medium 修复：
 /// 无字典部署此前每次 mask_text 持全局锁做阻塞 FS 读，探测/应用双扫再翻倍。
@@ -292,7 +287,7 @@ fn is_plate_body_char_ci(c: char) -> bool {
 pub fn is_plate(s: &str) -> bool {
     let chars: Vec<char> = s.trim().chars().collect();
     let n = chars.len();
-    if n == 0 || !PLATE_PROVINCES_VALIDATE.contains(chars[0]) {
+    if n == 0 || !PROVINCES.contains(chars[0]) {
         return false;
     }
     if n < 2 || !is_plate_letter_ci(chars[1]) {
@@ -953,8 +948,8 @@ mod tests {
     #[test]
     fn is_plate_boundaries() {
         // 31 个省份逐个通过
-        assert_eq!(PLATE_PROVINCES_VALIDATE.chars().count(), 31);
-        for p in PLATE_PROVINCES_VALIDATE.chars() {
+        assert_eq!(PROVINCES.chars().count(), 31);
+        for p in PROVINCES.chars() {
             let s = format!("{p}A12345");
             assert!(is_plate(&s), "{s} 应通过");
         }
@@ -987,7 +982,7 @@ mod tests {
             let map = local_map(&[(plate, "「车牌137」")]);
             assert_eq!(unmask_in(&map, "「车牌137」"), plate);
             assert_eq!(unmask_in(&map, "[车牌137]"), plate);
-            assert_eq!(unmask_in(&map, "车牌：车牌137"), plate);
+            assert_eq!(unmask_in(&map, "车牌：车牌137"), format!("车牌：{}", plate));
         }
     }
 
