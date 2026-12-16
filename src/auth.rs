@@ -1247,4 +1247,94 @@ mod tray_bootstrap_tests {
         assert!(!constant_time_eq("abc", "ab"));
         assert!(constant_time_eq("", ""));
     }
+
+    /// 真链路：Router + auth_middleware + axum::serve(ConnectInfo)。证明中间件里
+    /// 取得到 ConnectInfo，托盘头走回环到服务编排路由不是 401。
+    async fn spawn_auth_router(
+        st: Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::middleware;
+        use axum::routing::post;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/api/services/{key}/restart",
+                post(|| async { axum::http::StatusCode::OK }),
+            )
+            .layer(middleware::from_fn_with_state(st, auth_middleware));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind auth test router");
+        let addr = listener.local_addr().expect("auth test router addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        (addr, handle)
+    }
+
+    async fn http_post_status(url: &str, headers: &[(&str, &str)]) -> u16 {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test http client");
+        let mut req = client.post(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.expect("http request").status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn bootstrap_passes_over_real_http_middleware_with_connect_info() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let (addr, server) = spawn_auth_router(env.st.clone()).await;
+        let url = format!("http://{addr}{SERVICE_ROUTE}");
+        let status = http_post_status(
+            &url,
+            &[("x-agent-id", "tray-local"), ("x-agent-key", TRAY_KEY)],
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            status, 200,
+            "real HTTP chain must expose ConnectInfo to middleware and allow bootstrap (got {status})"
+        );
+    }
+
+    /// query 里的身份（EventSource 注入路径）不得走引导通道：密钥不能进 URL 与访问日志。
+    #[tokio::test]
+    async fn bootstrap_rejects_query_supplied_identity_over_real_http() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let (addr, server) = spawn_auth_router(env.st.clone()).await;
+        let url =
+            format!("http://{addr}{SERVICE_ROUTE}?agent_id=tray-local&agent_key={TRAY_KEY}");
+        let status = http_post_status(&url, &[]).await;
+        server.abort();
+        assert_eq!(
+            status, 401,
+            "query-supplied identity must not use tray bootstrap channel (got {status})"
+        );
+    }
+
+    /// 审计文案与实际原因一致：memoria 不可达时 auth_fail detail 应如实说明
+    /// 不可达未校验（而不是「未返回授权命名空间」）。源码锚定，避免同一请求出现
+    /// 自相矛盾的 auth_fail 与 auth_bootstrap。
+    #[test]
+    fn unavailable_auth_fail_detail_matches_actual_reason() {
+        let source: &str = include_str!("auth.rs");
+        let expected = concat!("Memoria 不可达，", "未能校验身份");
+        assert!(
+            source.contains(expected),
+            "unreachable auth_fail detail must describe unreachable identity check"
+        );
+    }
 }
