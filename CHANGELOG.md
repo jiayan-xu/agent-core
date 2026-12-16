@@ -10,11 +10,13 @@
   - `src/auth.rs`：鉴权失败透出 `AuthFailure`（`NoIdentity` / `Denied` /
     `Unavailable`），`get_allowed_ns` 传输失败归 `Unavailable`，JSON-RPC 错误 /
     4xx / 畸形响应归 `Denied`。新增 `authorize_request`：当且仅当 `Unavailable`
-    且对端回环、`x-agent-id=tray-local`、`x-agent-key` 与 `TRAY_AGENT_KEY` 常量
-    时间相等、路径为服务编排受保护路由（`/api/services/detail`、
-    `/api/services/tick`、`/api/services/{key}/start|stop|restart`）时放行，
-    allowed_ns 为空且不写 `ns_cache`；`TRAY_AGENT_KEY` 未配置/为空时通道停用。
-    放行打 WARN（path、agent_id、原因 memoria 不可达）并记 `auth_bootstrap` 审计。
+    且身份来自 HTTP 头（query 注入身份拒绝引导）、对端回环、`x-agent-id=tray-local`、
+    `x-agent-key` 与 `TRAY_AGENT_KEY` 常量时间相等、路径为服务编排受保护路由
+    （`/api/services/detail`、`/api/services/tick`、
+    `/api/services/{key}/start|stop|restart`）时放行，allowed_ns 为空且不写
+    `ns_cache`；`TRAY_AGENT_KEY` 未配置/为空时通道停用。放行打 WARN（path、
+    agent_id、原因 memoria 不可达）并记 `auth_bootstrap` 审计；`Unavailable`
+    的 `auth_fail` 审计文案改为「Memoria 不可达，未能校验身份」。
   - `src/audit.rs`：新增 `auth_bootstrap` 记录构造器。
   - `docs/decisions/ADR-003-unified-auth-localhost.md`：补「本地引导通道」说明。
 - **效果**：Memoria 挂掉时托盘可经 agent-core 重启/编排本机服务

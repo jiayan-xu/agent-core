@@ -280,10 +280,14 @@ async fn authenticate_with(
         if allowed_ns.is_empty() {
             let failure = ns_failure.unwrap_or(AuthFailure::Denied);
             // P2-2：鉴权失败审计（身份校验未通过）
+            // 文案与实际原因一致：传输不可达 ≠ Memoria 未返回命名空间，否则同一请求
+            // 随后经本地引导放行时，审计里会同时出现互相矛盾的 auth_fail/auth_bootstrap。
+            let detail = match failure {
+                AuthFailure::Unavailable => "Memoria 不可达，未能校验身份",
+                _ => "身份校验未通过（Memoria 未返回授权命名空间）",
+            };
             if let Some(ref a) = *st.agent.lock().await {
-                a.audit_logger
-                    .auth_fail(&agent_id, "身份校验未通过（Memoria 未返回授权命名空间）")
-                    .await;
+                a.audit_logger.auth_fail(&agent_id, detail).await;
             }
             // 不向外部暴露内部错误细节（R6）
             return Err(AuthError {
@@ -321,19 +325,21 @@ pub(crate) struct AuthContext {
 /// 请求级鉴权入口（auth_middleware 唯一调用点；测试可直接调用）。
 ///
 /// 本地引导通道（2026-12-16）：当且仅当 Memoria 传输不可达（Unavailable）且
-/// 对端回环 / x-agent-id=tray-local / x-agent-key 等于 TRAY_AGENT_KEY /
-/// 路径为服务编排受保护路由全部成立时放行，allowed_ns 为空且不写 ns_cache。
-/// Memoria 明确拒绝（Denied）绝不触发引导。
+/// 身份来自 HTTP 头（非 query 注入）/ 对端回环 / x-agent-id=tray-local /
+/// x-agent-key 等于 TRAY_AGENT_KEY / 路径为服务编排受保护路由全部成立时放行，
+/// allowed_ns 为空且不写 ns_cache。Memoria 明确拒绝（Denied）绝不触发引导。
 pub(crate) async fn authorize_request(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
     path: &str,
     peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
     match authenticate_with(headers, st, xtag_require_key()).await {
         Ok(ok) => Ok(ok),
         Err(e) => {
-            if e.failure == AuthFailure::Unavailable && tray_bootstrap_allowed(headers, path, peer)
+            if e.failure == AuthFailure::Unavailable
+                && tray_bootstrap_allowed(headers, path, peer, identity_from_query)
             {
                 tracing::warn!(
                     target: "auth",
@@ -391,13 +397,19 @@ fn is_tray_service_route(path: &str) -> bool {
 }
 
 /// 托盘本地引导通道条件（全部满足才为真；`TRAY_AGENT_KEY` 未配置或为空 → 停用 fail-closed）：
-/// 对端回环 + `x-agent-id` 严格等于 `tray-local` + `x-agent-key` 常量时间等于
-/// `TRAY_AGENT_KEY` + 路径属于服务编排受保护路由。
+/// 身份来自 HTTP 头（非 query 注入）+ 对端回环 + `x-agent-id` 严格等于 `tray-local` +
+/// `x-agent-key` 常量时间等于 `TRAY_AGENT_KEY` + 路径属于服务编排受保护路由。
 fn tray_bootstrap_allowed(
     headers: &axum::http::HeaderMap,
     path: &str,
     peer: Option<std::net::IpAddr>,
+    identity_from_query: bool,
 ) -> bool {
+    // 身份必须来自 HTTP 头：query 注入的 agent_id / agent_key（EventSource 路径）会进
+    // URL 与访问日志，不得作为托盘引导凭据（fail-closed）。
+    if identity_from_query {
+        return false;
+    }
     let Some(ip) = peer else {
         return false;
     };
@@ -458,6 +470,7 @@ pub(crate) async fn auth_middleware(
     // 通过 query 参数 agent_id / agent_key 携带身份（query 值保持原始编码，
     // authenticate 内部统一做 percent_decode）。
     let mut headers = request.headers().clone();
+    let mut identity_from_query = false;
     if !headers.contains_key("x-agent-id") {
         if let Some(q) = request.uri().query() {
             let mut q_agent_id = String::new();
@@ -474,6 +487,8 @@ pub(crate) async fn auth_middleware(
             if !q_agent_id.is_empty() {
                 if let Ok(hv) = axum::http::HeaderValue::from_str(&q_agent_id) {
                     headers.insert("x-agent-id", hv);
+                    // 记录身份来自 query：仅用于拒绝托盘本地引导（普通鉴权行为不变）。
+                    identity_from_query = true;
                 }
                 if !q_agent_key.is_empty() {
                     if let Ok(hv) = axum::http::HeaderValue::from_str(&q_agent_key) {
@@ -483,7 +498,7 @@ pub(crate) async fn auth_middleware(
             }
         }
     }
-    match authorize_request(&headers, &st, &path_for_auth, peer).await {
+    match authorize_request(&headers, &st, &path_for_auth, peer, identity_from_query).await {
         Ok((agent_id, allowed_ns, from_usertag)) => {
             let mut req = request;
             req.extensions_mut().insert(AuthContext {
@@ -1106,7 +1121,7 @@ mod tray_bootstrap_tests {
     ) {
         let env = build_state(server).await;
         assert_safe_server(&env.st).await;
-        match authorize_request(headers, &env.st, path, peer).await {
+        match authorize_request(headers, &env.st, path, peer, false).await {
             Ok(_) => panic!("bootstrap must be rejected"),
             Err(resp) => {
                 assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
@@ -1121,7 +1136,7 @@ mod tray_bootstrap_tests {
         let env = build_state("http://127.0.0.1:1").await;
         assert_safe_server(&env.st).await;
         let headers = tray_headers("tray-local", Some(TRAY_KEY));
-        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback()).await;
+        let res = authorize_request(&headers, &env.st, SERVICE_ROUTE, loopback(), false).await;
         let (agent_id, allowed_ns, from_usertag) =
             res.unwrap_or_else(|_| panic!("bootstrap must pass when memoria unreachable"));
         assert_eq!(agent_id, "tray-local");
