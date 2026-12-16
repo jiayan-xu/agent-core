@@ -126,6 +126,9 @@ pub fn fastlane_caller_allowed(caller: &str, allow: &[String]) -> bool {
 /// 总开关关闭 → 非白名单工具 → 非四个写动作（query 等）→ 调用方不在名单：
 /// 均 NotApplicable（交原流程）；红线 → Human；不在自动区 → NotApplicable；
 /// 配额满 → Human；其余 → Auto。
+///
+/// 纵深防御说明：网关接线中红线已在外层门禁（`check.level != Red`）拦下，red 恒为 false；
+/// 纯函数保留红线分支是自保，防止外层门禁调整或其他调用方误用时放行红线工具。
 #[allow(clippy::too_many_arguments)]
 pub fn decide_whitelist_fastlane(
     tool: &str,
@@ -912,6 +915,8 @@ mod tests {
         }
     }
 
+    /// 纯函数契约（纵深防御）：网关接线中红线已由外层门禁拦下（red 恒为 false），
+    /// 此处只验证纯函数自身的红线自保、配额、自动区与总开关。
     #[test]
     fn fastlane_red_quota_zone_and_switch_off() {
         let cfg = fastlane_cfg(&["u_admin01"]);
@@ -991,6 +996,8 @@ mod tests {
         );
     }
 
+    /// 纯函数契约测试（纵深防御）：验证纯函数对 action/工具名变体的归一化；
+    /// 网关真实可达路径还要过 precheck 与 in_auto_zone，见 handlers::gateway 的可达路径用例。
     #[test]
     fn fastlane_action_and_tool_normalization_variants() {
         let cfg = fastlane_cfg(&["u_admin01"]);

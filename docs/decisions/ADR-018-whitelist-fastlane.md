@@ -25,6 +25,7 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
 
 1. **配置**（`[gateway_approval]` 新增三个键，serde 默认值保证老配置零行为变化）：
    - `whitelist_fastlane`（bool，默认 `false`）：总开关；关闭时本功能不存在。
+     仅在 `mode = "llm_auto"` 时生效，否则静默走原流程。
    - `fastlane_callers`（Vec<String>，默认空）：允许走快速通道的调用方身份名单；默认填
      完整 id（与调用方 id 完全相等），只给确认过命名规则的场景用 `*` 开头通配后缀；
      空条目与只有 `*` 的条目忽略；为空等于无人生效。
@@ -46,10 +47,17 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
         `update_company` / `update_waste_type` / `remove`（query 等）→ `NotApplicable`；
      4. 调用方不在允许名单（只认服务端鉴权得到的 `auth.agent_id`，不认客户端自报的
         部门/角色）→ `NotApplicable`；
-     5. 红线（`red`）→ `Human("红线工具不进快速通道")`；
+     5. 红线（`red`）→ `Human("红线工具不进快速通道")`（纵深防御：网关接线中红线
+        已在外层门禁 `check.level != Red` 拦下，red 恒为 false；纯函数保留红线分支是
+        自保，防外层门禁调整或其他调用方误用）；
      6. 不在自动区（`in_auto_zone=false`，硬人工名单照旧由原流程处理）→ `NotApplicable`；
      7. 配额满（`quota_used >= daily_quota`）→ `Human("每日自动批准配额已满")`；
      8. 其余 → `Auto("fastlane: allowlisted caller action=<action>")`。
+   - 纯函数归一化契约与网关可达路径：`fastlane_action_and_tool_normalization_variants`
+     只验证纯函数契约（纵深防御）；网关真实路径还要先过 `precheck_tool_args` 与
+     `AutoPolicy::in_auto_zone`：数组 action 在 `in_auto_zone` 因 `as_str` 读不到而假，
+     大写/空白大写 action 被 precheck 拒，空白小写 action 被 `in_auto_zone` 拒，均到不了
+     `Auto`（见 `handlers::gateway` 的可达路径用例）。
 3. **接线**（`src/handlers/gateway.rs::handle_tool_execute`）：
    - 仅在 `check.level != Some(BlockLevel::Red)` 且
      `agent.config.gateway_approval.llm_auto_enabled()` 的既有入口分支内、judge 之前判定；
@@ -70,17 +78,37 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      `type=message` 消息（PFAiX 私信页与通讯录聊天浮层只拉 `types=message`，`notify`
      在界面看不到；保留 `"kind": "whitelist-write-result"` 供程序过滤）；经
      `tokio::spawn` 脱离响应，不在持锁时 await 网络，发送超时 10s。
-   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且审批单属于网关链路
-     （`execution_id` 存在；批准恢复执行分支与驳回通知分支共用同一判定函数
-     `is_gateway_approval`，不看调用方可自定义的 `session_id` 前缀）时，在
-     `handle_approval_respond` 里批准后执行完（成功/失败）或驳回后，也向原调用方
-     （`requester_id`）发结果通知。
-   - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只含
-     调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要（失败/驳回原因截断
-     200 字符）+ undo 路径或 `approval_id`；**绝不拼入工具返回文本**。标题与正文各自过
-     注入的脱敏函数：生产路径传 `crate::privacy::mask_text`（与发给模型前同一函数），
-     单测传假脱敏器；发送经可注入异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问
-     网络/Memoria/生产路径。
+   - **人工回落**：当总开关开启、工具是 `manage_whitelist`、且
+     `should_notify_rejected_approval(p, cfg)` 为真时，在 `handle_approval_respond` 里
+     批准后执行完（成功/失败）或驳回后，也向原调用方（`requester_id`）发结果通知。
+     网关审批判据拆成两个分开命名的小函数（避免有人拿通知判据去做恢复执行）：
+     - 恢复执行判据 `should_resume_gateway_approval(p)`：恢复为基线原样
+       `p.session_id.starts_with("gateway/")`；**不看 `execution_id`**——审批权威表
+       `approvals` / `ApprovalRecord` 没有 `execution_id`（也没有 `allowed_ns`）列，
+       重启后 `hydrate_from_record` 会把 `execution_id` 置回 `None`，只看它会让重启前
+       创建的网关待审批单批准后不再恢复执行（基线 session 前缀判据能命中 restart 单）。
+       批准恢复执行分支使用此判据。
+     - 驳回通知判据 `is_gateway_approval_notice(p)`：`session_id` 以 `gateway/` 开头，
+       或 `execution_id` 存在，二者满足其一即为真；`should_notify_rejected_approval`
+       用它并叠加快速通道总开关与 `is_whitelist_tool_name`。
+     - **既有缺口（本分支不修，另案处理）**：`execution_id` / `allowed_ns` 不落审批表；
+       调用方自定义 `session_id`（不以 `gateway/` 开头）的网关审批单重启后批准不会恢复
+       执行，且 `allowed_ns` 也会丢；重启 hydrate 后的网关单即使进入恢复执行也缺
+       `allowed_ns`。本轮只把恢复执行判据恢复基线，不改 `approvals` 表结构。
+   - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只来自
+     调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要 + undo 路径或
+     `approval_id`，**禁止加入工具返回文本**。失败结果（`NoticeOutcome::Failure`）结构上
+     不携带内部错误原文（无 reason 字段），只写通用文案「失败：执行未完成，详情见服务端
+     日志」加 approval_id/undo 路径；原始 `call_tool_routed` 错误改记服务端日志
+     `tracing::error!`（带 approval_id 与 execution_id），同步 500 响应里的错误保持原样。
+     驳回原因来自审批人手输，保留（截断 200 字符 + 脱敏）。标题与正文各自过注入的脱敏
+     函数：生产路径传 `crate::privacy::mask_text`（与发给模型前同一函数），单测传假脱敏器；
+     发送经可注入异步闭包，单测用假发送器，不调 `collab_send_raw`、不访问
+     网络/Memoria/生产路径。真实脱敏专门用例按 `privacy::disabled()` 分支断言：开关正常
+     时脱敏，被关闭时回退原文（ADR 已披露，不静默跳过）。
+   - 并发上限：通知后台任务走 `NoticeLimiter`（计数器 + limit，静态实例生产上限 16）；
+     `try_acquire` 失败时 `tracing::warn` 并丢弃本次通知（尽力而为），任务结束经 RAII
+     `Drop` 归还许可；单测使用独立 limiter 实例，不依赖全局静态计数。
    - 通知只对规则快速通道与人工回落路径生效；既有 judge 自动批准（其他模型）不触发。
 5. **文档**：本 ADR、`agent.toml.example` 的 `[gateway_approval]` 注释、`CHANGELOG.md`。
 
@@ -150,6 +178,9 @@ handle_tool_execute
 4. 不做实时推送/弹窗通知，不在通知里携带工具返回全文。
 5. 不改 judge 配置与既有 judge 自动批准路径的行为。
 6. 不改变人工审批流程本身（仅在其终态回发结果通知）。
+7. 不把通知构造与脱敏移进超时保护：同步文件 IO 不受 tokio 超时中断；在途上限（16）
+   已把任务堆积封顶，故本轮不动构造/脱敏的位置。
+8. 不修改 `approvals` 表结构补 `execution_id` / `allowed_ns`：该既有缺口另案处理。
 
 ## Rollback
 
