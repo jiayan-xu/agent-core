@@ -172,18 +172,24 @@ pub(crate) async fn handle_approval_history(
     }
 }
 
-/// 判定审批单是否属于网关执行链路（批准恢复执行与驳回结果通知共用同一判据）。
-/// 网关创建审批单时必带 execution_id；调用方可在请求体自定义 session_id，不靠前缀判断。
-pub(crate) fn is_gateway_approval(p: &agent_core::approval::PendingApproval) -> bool {
+/// 批准后是否恢复执行（网关审批单判据）。
+pub(crate) fn should_resume_gateway_approval(p: &agent_core::approval::PendingApproval) -> bool {
+    // R3 RED STUB：待改为基线 session 前缀判据
     p.execution_id.is_some()
 }
 
-/// 驳回后是否向原调用方回发结果通知：与批准分支同判据（网关审批）+ 总开关 + 白名单工具。
+/// 是否属于网关审批通知对象（驳回结果通知用；与恢复执行判据分开，避免误用）。
+pub(crate) fn is_gateway_approval_notice(p: &agent_core::approval::PendingApproval) -> bool {
+    // R3 RED STUB：待改为「会话前缀或 execution_id 存在」
+    p.execution_id.is_some()
+}
+
+/// 驳回后是否向原调用方回发结果通知：通知判据 + 总开关 + 白名单工具。
 pub(crate) fn should_notify_rejected_approval(
     p: &agent_core::approval::PendingApproval,
     cfg: &agent_core::gateway_approval::GatewayApprovalConfig,
 ) -> bool {
-    is_gateway_approval(p)
+    is_gateway_approval_notice(p)
         && cfg.whitelist_fastlane
         && agent_core::gateway_approval::is_whitelist_tool_name(&p.tool_name)
 }
@@ -315,7 +321,7 @@ pub(crate) async fn handle_approval_respond(
         //   必须在此处 spawn 恢复执行，否则批准后永远停在 AwaitingApproval）
         if approved {
             if let Some(p) = &pending {
-                if is_gateway_approval(p) {
+                if should_resume_gateway_approval(p) {
                     let exec_args = p.arguments.clone();
                     let allowed_ns = p.allowed_ns.clone().unwrap_or_default();
                     let tool_name_gw = p.tool_name.clone();
