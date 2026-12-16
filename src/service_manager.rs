@@ -2298,6 +2298,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 运行期硬上限：达到上限的日志文件被原地清空为 0，且子进程持有的追加
+    /// 句柄在清空后写入仍落在文件末尾（文件只含新写入的这一行）。
+    #[test]
+    fn enforce_svc_log_hard_cap_truncates_and_append_handle_keeps_writing() {
+        use std::io::Write;
+        let dir = unique_tmp_dir("hardcap");
+        let path = dir.join("svc_cap_2026-12-16.log");
+        // 模拟子进程 stdout/stderr：以追加模式打开并保持句柄
+        let mut writer = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open append handle");
+        let cap = 1024u64;
+        writer
+            .write_all(&vec![b'x'; cap as usize])
+            .expect("write to cap");
+        writer.flush().expect("flush to cap");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), cap);
+
+        assert!(
+            enforce_svc_log_hard_cap(&path, cap),
+            "文件大小达到上限应被清空并返回 true"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "原地清空后文件长度应为 0"
+        );
+
+        // 用之前已打开的追加句柄继续写：必须只含这一行
+        writer
+            .write_all(b"after-truncate\n")
+            .expect("write after truncate");
+        writer.flush().expect("flush after truncate");
+        let content = std::fs::read_to_string(&path).expect("read log");
+        assert_eq!(
+            content, "after-truncate\n",
+            "清空后经原追加句柄写入应只含新内容，实际: {content:?}"
+        );
+        assert!(
+            !enforce_svc_log_hard_cap(&path, cap),
+            "未达上限不得清空，应返回 false"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// tick 对探测健康的服务执行运行期硬上限：达到上限清空日志并复位
+    /// log_over_limit_warned（随后再次涨到软上限可重新告警）。
+    #[tokio::test]
+    async fn tick_enforces_log_hard_cap_and_resets_over_limit_flag() {
+        let dir = unique_tmp_dir("tickcap");
+        let log = dir.join("svc_cap_2026-12-16.log");
+        std::fs::write(&log, vec![b'x'; 64]).expect("write log");
+
+        let (port, _server) = spawn_fake_http_status(200, Duration::ZERO).await;
+        let mut c = cfg("tickcap", port);
+        c.restart = "on-failure".into();
+        let m = ServiceManager::new(vec![c]);
+        {
+            let mut rt = m.rt.lock().await;
+            let mut slot = Runtime::default();
+            slot.log_path = Some(log.clone());
+            slot.log_over_limit_warned = true; // 模拟已在软上限告警过
+            rt.insert("tickcap".into(), slot);
+        }
+
+        let actions = m.tick_with_log_cap(16).await;
+        assert!(
+            actions.is_empty(),
+            "healthy service should not be restarted: {actions:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(u64::MAX),
+            0,
+            "达到运行期硬上限的日志应被原地清空"
+        );
+        {
+            let rt = m.rt.lock().await;
+            assert!(
+                !rt.get("tickcap").unwrap().log_over_limit_warned,
+                "清空成功后应复位告警标志，以便再次到软上限时重新告警"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// tick 超限检查遇到日志文件已被删除：不 panic、不误标记告警。
     #[tokio::test]
     async fn tick_missing_log_file_is_silently_skipped() {
