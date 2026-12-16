@@ -1003,4 +1003,151 @@ mod tests {
         assert!(st[0].pid.is_none(), "不应拉起新进程");
         assert_eq!(st[0].fail_count, 0, "慢确认成功应清零失败计数");
     }
+
+    /// 平台无关的长存活假子进程（只睡觉、不监听端口）：用于验证宽限期是否树杀。
+    fn sleeper_cmd() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                "ping".to_string(),
+                vec!["-n".to_string(), "120".to_string(), "127.0.0.1".to_string()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            ("sleep".to_string(), vec!["120".to_string()])
+        }
+    }
+
+    /// 通过 TOML 构造 ServiceConfig（不依赖 `startup_grace_sec` 字段，字段未实现前也能编译并跑成红灯）。
+    fn cfg_sleeper_toml(key: &str, port: u16, grace: u64) -> ServiceConfig {
+        let (exe, args) = sleeper_cmd();
+        let args_toml = args
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(
+            "key = {key:?}\nname = {key:?}\nport = {port}\nhealth = \"\"\n\
+             exe = {exe:?}\nargs = [{args_toml}]\nstop_timeout_sec = 1\n\
+             restart = \"off\"\nprobe_timeout_sec = 1\nslow_confirm_sec = 1\n\
+             startup_grace_sec = {grace}\n"
+        );
+        toml::from_str(&text).expect("ServiceConfig toml")
+    }
+
+    /// `delay` 后在指定端口起一个假监听，让 `start()` 的 20s 就绪轮询提前成功返回；
+    /// 初始探测/慢确认发生在 delay 之前，仍看到端口关闭。
+    fn bind_port_after(
+        port: u16,
+        delay: Duration,
+    ) -> tokio::task::JoinHandle<tokio::net::TcpListener> {
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            loop {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    return l;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    /// 测试失败提前 panic 时兜底树杀已拉起的假子进程（避免残留 ping/sleep）。
+    struct KillOnDrop(Option<u32>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                crate::mcp_client::kill_pid(pid);
+            }
+        }
+    }
+
+    /// 配置形状：startup_grace_sec 默认 120（其他服务行为不变），可按服务覆盖。
+    #[test]
+    fn startup_grace_sec_defaults_to_120_and_is_configurable() {
+        let c: ServiceConfig =
+            toml::from_str("key = \"m\"\nport = 1\n").expect("minimal ServiceConfig toml");
+        let v = serde_json::to_value(&c).expect("serialize ServiceConfig");
+        assert_eq!(
+            v.get("startup_grace_sec").and_then(|x| x.as_u64()),
+            Some(120),
+            "startup_grace_sec must default to 120"
+        );
+
+        let c2: ServiceConfig = toml::from_str(
+            "key = \"m\"\nport = 1\nstartup_grace_sec = 300\n",
+        )
+        .expect("ServiceConfig toml with grace");
+        let v2 = serde_json::to_value(&c2).expect("serialize ServiceConfig");
+        assert_eq!(
+            v2.get("startup_grace_sec").and_then(|x| x.as_u64()),
+            Some(300),
+            "startup_grace_sec must honor explicit config"
+        );
+    }
+
+    /// 自定义宽限期内不得树杀：grace=30 时，刚拉起 1s 的未就绪子进程再次 start 应命中宽限期，
+    /// 返回消息带配置值（<30s）且句柄保留、进程仍存活。
+    #[tokio::test]
+    async fn startup_grace_keeps_slow_starting_child_within_configured_window() {
+        let port = closed_port();
+        let c = cfg_sleeper_toml("gracehold", port, 30);
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(600));
+        let first = m.start("gracehold").await.expect("首次启动应成功");
+        assert!(first.contains("已启动"), "unexpected first start: {first}");
+        let mut guard = KillOnDrop(m.status().await[0].pid);
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+
+        let second = m
+            .start("gracehold")
+            .await
+            .expect("宽限期内再次 start 应返回 Ok（不树杀）");
+        assert!(
+            second.contains("宽限期") && second.contains("<30s"),
+            "应命中自定义 30s 宽限期并带出配置值，实际: {second}"
+        );
+        let st = m.status().await;
+        assert!(st[0].managed_alive, "宽限期内子进程句柄应保留且存活");
+        let _ = m.stop("gracehold").await;
+        guard.0 = None;
+    }
+
+    /// 超过自定义宽限期（grace=1，默认 120 仍在宽限期内）才树杀旧进程并重启。
+    #[tokio::test]
+    async fn startup_grace_expiry_tree_kills_old_child_and_restarts() {
+        let port = closed_port();
+        let c = cfg_sleeper_toml("graceexp", port, 1);
+        let m = ServiceManager::new(vec![c]);
+
+        let binder = bind_port_after(port, Duration::from_millis(600));
+        let first = m.start("graceexp").await.expect("首次启动应成功");
+        assert!(first.contains("已启动"), "unexpected first start: {first}");
+        let listener = binder.await.expect("binder task");
+        drop(listener);
+        let old_pid = m.status().await[0].pid.expect("首次启动应登记 pid");
+        let mut guard = KillOnDrop(Some(old_pid));
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let binder2 = bind_port_after(port, Duration::from_millis(500));
+        let second = m
+            .start("graceexp")
+            .await
+            .expect("超过 1s 宽限期后应树杀旧进程并重启（默认 120 不会）");
+        assert!(
+            second.contains("已启动"),
+            "超过自定义宽限期应走到重启流程，实际: {second}"
+        );
+        let st = m.status().await;
+        let new_pid = st[0].pid.expect("重启后应登记新 pid");
+        guard.0 = Some(new_pid);
+        assert_ne!(new_pid, old_pid, "旧进程应被树杀，pid 应变化");
+        let listener2 = binder2.await.expect("binder2 task");
+        drop(listener2);
+        let _ = m.stop("graceexp").await;
+        guard.0 = None;
+    }
 }
