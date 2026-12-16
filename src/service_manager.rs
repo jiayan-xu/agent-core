@@ -78,9 +78,12 @@ fn default_startup_grace_sec() -> u64 {
     120
 }
 
-/// 被管服务日志单文件大小上限（字节）：拉起时发现当天文件已达上限则改用
-/// `.<n>.log`；进程存活期间无法截断，达到上限仅在 tick 告警一次（避免写满 C 盘）。
+/// 被管服务日志单文件软上限（字节）：拉起时发现当天文件已达上限则换用
+/// `.<n>.log` 分卷；运行期达到此大小仅在 tick 告警一次（不截断）。
 const SVC_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// 被管服务日志运行期硬上限（字节）：tick 发现运行中服务日志达到此大小即
+/// 原地清空（30 秒粒度，期间可能超出上限），确保长存活服务日志不会无限增长。
+const SVC_LOG_HARD_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// 被管服务日志按 mtime 保留天数。仓库内没有既有的 agentcore 日志清理策略，取 7 天。
 const SVC_LOG_RETENTION_DAYS: i64 = 7;
 
@@ -363,12 +366,34 @@ fn pick_svc_log_path(dir: &Path, log_key: &str, today: &str, max_bytes: u64) -> 
     }
 }
 
+/// 运行期日志硬上限：文件大小达到 `hard_cap` 时以写权限打开并 `set_len(0)`
+/// 原地清空，返回是否清空；未达上限或打开/截断失败返回 false。
+///
+/// 为什么可以原地清空：子进程拿到的 stdout/stderr 是追加模式打开的日志文件
+/// 句柄的复制，写入始终落在当前文件末尾；清空后后续写入仍落在文件末尾。
+fn enforce_svc_log_hard_cap(path: &Path, hard_cap: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < hard_cap {
+        return false;
+    }
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.set_len(0).is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// 给子进程的 stdout/stderr 接上日志文件句柄（追加写、文件句柄直连、不经 agent-core 中转）。
 ///
 /// 为什么不能用管道 + 排空线程：被管服务被刻意设计成 agent-core 重启不带走
 /// （见 `CREATE_BREAKAWAY_FROM_JOB` 注释）。agent-core 一退出管道读端即关闭，
 /// 子进程下次写 stdout/stderr 会失败（Rust `tracing_subscriber`/`println!` 等直接
 /// panic，退出码 120）。文件句柄由子进程直接持有，父进程退出不影响写入。
+///
+/// 日志生命周期：拉起时按 [`SVC_LOG_MAX_BYTES`]（16 MiB）分卷；运行期由
+/// [`ServiceManager::tick`] 检查，达到 [`SVC_LOG_HARD_CAP_BYTES`]（64 MiB）即
+/// 原地清空（30 秒粒度，期间可能超出上限）；保留 7 天，过期清理在下次拉起时执行。
 ///
 /// 按候选目录顺序找首个可打开的位置，并先清理该服务过期日志。全部失败时
 /// 回退 `Stdio::null()` 并打一条 WARN——日志问题绝不能阻塞服务启动。
@@ -1083,6 +1108,12 @@ impl ServiceManager {
     /// 保活一轮：对 `restart != "off"` 且探测失败的服务的按策略拉起。
     /// 返回本轮执行的动作（供日志/审计）。
     pub async fn tick(&self) -> Vec<String> {
+        self.tick_with_log_cap(SVC_LOG_HARD_CAP_BYTES).await
+    }
+
+    /// 同 [`tick`](Self::tick)，但运行期日志硬上限由调用方给定（单测可调小，
+    /// 不改变生产默认值）。
+    async fn tick_with_log_cap(&self, log_hard_cap: u64) -> Vec<String> {
         let mut actions = Vec::new();
         for c in &self.configs {
             if c.restart == "off" {
@@ -1093,23 +1124,40 @@ impl ServiceManager {
                 let mut rt = self.rt.lock().await;
                 if let Some(slot) = rt.get_mut(&c.key) {
                     slot.fail_count = 0;
-                    // 日志达到单文件上限且本进程生命周期内尚未告警：子进程直接持有
-                    // 文件句柄（agent-core 无读端），进程存活期间无法截断，只告警一次，
-                    // 等下次拉起按大小换用 `.n.log`。
-                    if !slot.log_over_limit_warned {
-                        let over = slot.log_path.as_ref().and_then(|p| {
-                            std::fs::metadata(p)
-                                .ok()
-                                .map(|m| (p.display().to_string(), m.len()))
-                        });
-                        if let Some((path_text, len)) = over {
-                            if len >= SVC_LOG_MAX_BYTES {
-                                slot.log_over_limit_warned = true;
+                    let log_path = slot.log_path.clone();
+                    if let Some(path) = log_path {
+                        // 运行期硬上限：达到即原地清空，并复位软上限告警标志，
+                        // 这样再次涨到软上限时还能重新告警。
+                        let over_hard = std::fs::metadata(&path)
+                            .map(|m| m.len() >= log_hard_cap)
+                            .unwrap_or(false);
+                        if over_hard {
+                            if enforce_svc_log_hard_cap(&path, log_hard_cap) {
+                                slot.log_over_limit_warned = false;
                                 tracing::warn!(
                                     target: "agent.services",
-                                    "服务 {} 日志 {} 已达单文件上限（{} 字节）；进程存活期间不截断，下次拉起将换用新文件",
-                                    c.name, path_text, len
+                                    "服务 {} 日志 {} 达到运行期硬上限（{} 字节），已原地清空；再次达到软上限会重新告警",
+                                    c.name, path.display(), log_hard_cap
                                 );
+                            } else {
+                                tracing::warn!(
+                                    target: "agent.services",
+                                    "服务 {} 日志 {} 达到运行期硬上限（{} 字节），原地清空失败（打开或截断失败）",
+                                    c.name, path.display(), log_hard_cap
+                                );
+                            }
+                        } else if !slot.log_over_limit_warned {
+                            // 软上限只告警一次（不截断）：运行期到硬上限才清空，
+                            // 下次拉起会换用 `.n.log` 新分卷。
+                            if let Ok(meta) = std::fs::metadata(&path) {
+                                if meta.len() >= SVC_LOG_MAX_BYTES {
+                                    slot.log_over_limit_warned = true;
+                                    tracing::warn!(
+                                        target: "agent.services",
+                                        "服务 {} 日志 {} 已达单文件软上限（{} 字节）；运行期达到硬上限（{} 字节）将由保活 tick 原地清空，下次拉起换用新文件",
+                                        c.name, path.display(), SVC_LOG_MAX_BYTES, log_hard_cap
+                                    );
+                                }
                             }
                         }
                     }
@@ -1634,8 +1682,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// tick 对运行中的服务查一次日志大小：达到上限标记告警（每进程生命周期一次），
-    /// 进程存活期间不截断日志文件。
+    /// tick 对运行中的服务查一次日志大小：达到软上限（16 MiB）标记告警（每进程
+    /// 生命周期一次）；未达运行期硬上限（64 MiB）时不截断日志文件。
     #[tokio::test]
     async fn tick_warns_once_when_running_service_log_reaches_limit() {
         let dir = unique_tmp_dir("tickwarn");
@@ -1667,7 +1715,7 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0),
             SVC_LOG_MAX_BYTES,
-            "进程存活期间不得截断日志文件"
+            "未达运行期硬上限（64 MiB）不得截断日志文件"
         );
 
         let _ = m.tick().await;

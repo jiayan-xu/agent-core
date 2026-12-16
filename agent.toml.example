@@ -129,9 +129,11 @@ log_origin = true
 # 不配即保持默认 120 行为不变。memoria 冷启动 85–120s，默认值刚好被保活轮次
 # 越过会触发树杀死循环（2026-12-16 事故），key = "mem" 建议显式配 300。
 # 被管服务的 stdout/stderr 由子进程直接追加写 `svc_<key>_YYYY-MM-DD.log`
-# （文件句柄直连，不经 agent-core 中转；当天文件达 16 MiB 上限时本次拉起换用
-# `.<n>.log`，保留 7 天按 mtime 清理；目录优先级同 AGENT_CORE_LOG_FILE > cwd > exe 同目录；
-# 日志文件打不开时回退丢弃，不阻塞服务启动）。
+# （文件句柄直连，不经 agent-core 中转）。日志生命周期：拉起时按 16 MiB 分卷
+# （当天文件已达 16 MiB 则换用 `.<n>.log`）；运行期保活 tick 每 30 秒检查，达到
+# 64 MiB 硬上限即原地清空（检查粒度内可能超出上限）；保留 7 天，过期清理在下次
+# 拉起时按 mtime 执行；目录优先级同 AGENT_CORE_LOG_FILE > cwd > exe 同目录；
+# 日志文件打不开时回退丢弃，不阻塞服务启动。
 # [[services]]
 # key = "mem"
 # name = "Memoria"
