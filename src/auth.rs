@@ -11,7 +11,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 
-use agent_core::mcp_client::McpClient;
+use agent_core::mcp_client::{McpCallError, McpClient};
 
 use crate::config::{env_memoria_admin_key, extract_register_badge, memoria_proxy_client};
 use crate::state::{AppState, NsCacheEntry};
@@ -23,6 +23,24 @@ pub(crate) fn unauthorized(message: &str) -> axum::response::Response {
         axum::Json(serde_json::json!({"error": "unauthorized", "message": message})),
     )
         .into_response()
+}
+
+/// 鉴权失败原因（2026-12-16）。现状 `Err(Response)` 藏住原因，中间件无法区分
+/// 「Memoria 不可达」与「Memoria 明确拒绝」——用最小枚举把原因透出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthFailure {
+    /// 无身份标识（x-agent-id 与 x-user-tag 均未提供）
+    NoIdentity,
+    /// Memoria 明确拒绝（空授予 / JSON-RPC 错误 / 身份不存在或已吊销）
+    Denied,
+    /// Memoria 不可达（传输失败 / 超时 / HTTP 5xx），身份未得到判定
+    Unavailable,
+}
+
+/// 内部鉴权错误：失败分类 + 对外 401 响应（文案保持原样，不暴露内部细节）。
+struct AuthError {
+    failure: AuthFailure,
+    response: axum::response::Response,
 }
 
 /// 身份认证：从 header 取 X-Agent-Id + X-Agent-Key，向 Memoria 反查调用者命名空间授权。
@@ -114,14 +132,16 @@ pub(crate) async fn authenticate(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
 ) -> Result<(String, Vec<String>, bool), axum::response::Response> {
-    authenticate_with(headers, st, xtag_require_key()).await
+    authenticate_with(headers, st, xtag_require_key())
+        .await
+        .map_err(|e| e.response)
 }
 
 async fn authenticate_with(
     headers: &axum::http::HeaderMap,
     st: &Arc<AppState>,
     require_key: bool,
-) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+) -> Result<(String, Vec<String>, bool), AuthError> {
     // 身份：优先 x-agent-id；否则回退 x-user-tag（默认仍须有效 x-agent-key，仅回滚开关置 0 时走旧自动开户）。
     let raw_agent_id = headers
         .get("x-agent-id")
@@ -151,7 +171,10 @@ async fn authenticate_with(
                 .auth_fail("", "缺少身份标识（x-agent-id / x-user-tag 均未提供）")
                 .await;
         }
-        return Err(unauthorized("请先通过 /api/register 注册身份"));
+        return Err(AuthError {
+            failure: AuthFailure::NoIdentity,
+            response: unauthorized("请先通过 /api/register 注册身份"),
+        });
     };
 
     let cfg_admin = st.config.lock().await.memoria_admin_key.clone();
@@ -185,9 +208,10 @@ async fn authenticate_with(
         }
     };
     if allowed_ns.is_empty() {
+        let mut ns_failure: Option<AuthFailure> = None;
         let mcp = McpClient::new(&server, &agent_id, &agent_key);
         match mcp
-            .call_json("get_allowed_ns", &serde_json::json!({}))
+            .call_json_typed("get_allowed_ns", &serde_json::json!({}))
             .await
         {
             Ok(v) => {
@@ -201,7 +225,10 @@ async fn authenticate_with(
                     })
                     .unwrap_or_default();
             }
-            Err(_) => {}
+            // 传输不可达与对端明确拒绝（JSON-RPC 错误/4xx/畸形响应）必须分开：
+            // 前者身份未得到判定（Unavailable），后者就是拒绝（Denied）。
+            Err(McpCallError::Transport(_)) => ns_failure = Some(AuthFailure::Unavailable),
+            Err(McpCallError::Rpc(_)) => ns_failure = Some(AuthFailure::Denied),
         }
         // 过渡开关回滚通道：仅当 XTAG_REQUIRE_KEY=0（require_key 为假）时，
         // 安装实例（x-user-tag）才允许用管理密钥自动开户；缺省（开关为真）时
@@ -251,6 +278,7 @@ async fn authenticate_with(
         // 任意同事身份（渗透测试实证）。现要求登录态身份必须携带有效 badge
         // （x-agent-key），失效时客户端按正常登录流程重新取 badge。
         if allowed_ns.is_empty() {
+            let failure = ns_failure.unwrap_or(AuthFailure::Denied);
             // P2-2：鉴权失败审计（身份校验未通过）
             if let Some(ref a) = *st.agent.lock().await {
                 a.audit_logger
@@ -258,7 +286,10 @@ async fn authenticate_with(
                     .await;
             }
             // 不向外部暴露内部错误细节（R6）
-            return Err(unauthorized("身份校验失败，请稍后重试"));
+            return Err(AuthError {
+                failure,
+                response: unauthorized("身份校验失败，请稍后重试"),
+            });
         }
         // P0：固废本部门工具包 ns  enrichment，保证 dashboard 技能可见。
         // P1-1b：缓存同时保留 Memoria 原始授予——enrich 仅为读/技能可见性，
@@ -287,6 +318,27 @@ pub(crate) struct AuthContext {
     pub(crate) from_usertag: bool,
 }
 
+/// 请求级鉴权入口（auth_middleware 唯一调用点；测试可直接调用）。
+///
+/// 目前等价于 authenticate_with：失败原因已分类透出，但本地引导通道尚未接线
+/// （行为与改动前一致）。`path`/`peer` 为引导通道判定的边界输入，保留签名。
+pub(crate) async fn authorize_request(
+    headers: &axum::http::HeaderMap,
+    st: &Arc<AppState>,
+    path: &str,
+    peer: Option<std::net::IpAddr>,
+) -> Result<(String, Vec<String>, bool), axum::response::Response> {
+    let _ = (path, peer);
+    match authenticate_with(headers, st, xtag_require_key()).await {
+        Ok(ok) => Ok(ok),
+        Err(e) => match e.failure {
+            AuthFailure::NoIdentity | AuthFailure::Denied | AuthFailure::Unavailable => {
+                Err(e.response)
+            }
+        },
+    }
+}
+
 /// 统一鉴权中间件。成功时把身份写入 extension；失败直接返回 401。
 /// 豁免路径：静态壳 / 健康检查 / 注册/登录 onboarding。
 pub(crate) async fn auth_middleware(
@@ -304,6 +356,12 @@ pub(crate) async fn auth_middleware(
     if exempt {
         return next.run(request).await;
     }
+    // 本地引导通道边界输入：请求路径 + 对端地址（主服务挂了 ConnectInfo）。
+    let path_for_auth = request.uri().path().to_string();
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
     // SECFIX 2026-11-21：EventSource 无法自定义 header，GET /api/chat/stream 允许
     // 通过 query 参数 agent_id / agent_key 携带身份（query 值保持原始编码，
     // authenticate 内部统一做 percent_decode）。
@@ -333,7 +391,7 @@ pub(crate) async fn auth_middleware(
             }
         }
     }
-    match authenticate(&headers, &st).await {
+    match authorize_request(&headers, &st, &path_for_auth, peer).await {
         Ok((agent_id, allowed_ns, from_usertag)) => {
             let mut req = request;
             req.extensions_mut().insert(AuthContext {
