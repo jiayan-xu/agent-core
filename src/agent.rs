@@ -3783,7 +3783,7 @@ impl AgentCore {
                     return self.render_plan_preview(&new_plan).await;
                 }
                 // ⚠️ 修复 2026-08-05（PFAiX 会话卡死根因）：会话停在 AwaitingConfirmation 时，
-                // 若用户发来的是【全新查询】（requires_confirmation=false，如「苏EJB897 在白名单里么」
+                // 若用户发来的是【全新查询】（requires_confirmation=false，如「苏A10003 在白名单里么」
                 // 「固废种类是什么」），应视为新请求直接执行，而不是反复复述「方向对吗？」死循环。
                 // 否则 PFAiX 会话被上一个 PlanPreview checkpoint 卡死，所有后续查询全部被复述闸拦截。
                 if !crate::boundary::TaskConfirmationGate::requires_confirmation(message) {
@@ -4022,7 +4022,7 @@ impl AgentCore {
         out
     }
 
-    /// 抽取中文车牌（省简称1字 + 大写字母1 + 4~6位字母数字），如 苏EZQ117。
+    /// 抽取中文车牌（省简称1字 + 大写字母1 + 4~6位字母数字），如 苏A10004。
     fn extract_plate(msg: &str) -> Option<String> {
         let chars: Vec<char> = msg.chars().collect();
         let mut i = 0;
@@ -4951,12 +4951,12 @@ impl AgentCore {
                 if !PLATE_PROVINCES.contains(chars[i]) {
                     continue;
                 }
-                // 左边界：省份字前面不能紧跟字母数字，否则是拼接标识符（如 ID苏EBS569）。
+                // 左边界：省份字前面不能紧跟字母数字，否则是拼接标识符（如 ID苏A10002）。
                 if i > 0 && chars[i - 1].is_ascii_alphanumeric() {
                     continue;
                 }
                 // 标准车牌结构：省份汉字 + 1 位英文字母 + 5~6 位字母数字。
-                // 即 tail（含首字母）总长度 6~7；更长字母数字串（如 苏EBS569123）
+                // 即 tail（含首字母）总长度 6~7；更长字母数字串（如 苏A10002123）
                 // 视为拼接标识符，不作为车牌，避免把不存在的牌号发给工具。
                 let mut j = i + 1;
                 while j < chars.len() && chars[j].is_ascii_alphanumeric() && j - i <= 8 {
@@ -5086,7 +5086,7 @@ impl AgentCore {
 
         fn count_month_tokens(chars: &[char]) -> usize {
             // 对每个「月」向前收集紧邻数字，1~12 才算月份 token。
-            // 这样不会把车牌尾部（如 苏EBS5697月）的连续数字误判成非月份。
+            // 这样不会把车牌尾部（如 苏A100027月）的连续数字误判成非月份。
             let mut count = 0usize;
             for i in 0..chars.len() {
                 if chars[i] != '月' {
@@ -5220,7 +5220,7 @@ impl AgentCore {
         }
 
         // 车牌 + 明确的日范围/月范围/多车牌：没有单工具语义，回退 nl_query，
-        // 避免把「苏EBS569昨天」「苏EBS5697月」「两辆车」错路由成 30 天窗口。
+        // 避免把「苏A10002昨天」「苏A100027月」「两辆车」错路由成 30 天窗口。
         if let Some((plate_name, _tail)) = plate {
             // 车牌查询不承载任何月/年/ISO 日期上下文（工具只有 days 参数），
             // 见到「7月」「2026年」「2026-08-16」等一律回退 nl_query。
@@ -5637,7 +5637,7 @@ impl AgentCore {
             || WEAK_WORDS.iter().any(|w| m.starts_with(w))
     }
 
-    /// 抽取车牌（容忍空格），如「鲁 H736A 7」→「鲁H736A7」。
+    /// 抽取车牌（容忍空格），如「鲁 H736A 7」→「鲁A10007」。
     fn extract_plate_spaced(msg: &str) -> Option<String> {
         let chars: Vec<char> = msg.chars().collect();
         let mut i = 0;
@@ -5797,7 +5797,7 @@ impl AgentCore {
                 }
             }
         }
-        // 消息开头的公司名 + 空格/标点 + 添加动词（如「佳士能 添加一辆新的白名单车辆：鲁H58E37」）
+        // 消息开头的公司名 + 空格/标点 + 添加动词（如「佳士能 添加一辆新的白名单车辆：鲁A10006」）
         for m in ["添加", "新增", "登记", "录入"] {
             if let Some(p) = msg.find(m) {
                 let before = &msg[..p];
@@ -6164,7 +6164,7 @@ impl AgentCore {
                 }
             } else {
                 let reply = "ℹ️ 未执行任何写操作：短确认「统一/全称」未能从上文还原车牌与目标公司名。\
-请明确发送例如：把白名单里车牌苏EZQ117的公司名统一为「佳士能（常熟）环境科技有限公司」。\
+请明确发送例如：把白名单里车牌苏A10004的公司名统一为「佳士能（常熟）环境科技有限公司」。\
 （只读诊断工具不能代替受控写。）"
                     .to_string();
                 self.save_to_history(session_id, message, &reply).await;
@@ -14339,7 +14339,7 @@ let content = format!(
 - 能修的直接调工具修，不能修的说明原因
 - 修改前向用户确认，确认后直接执行
 - 🔴【对普通人的语言】所有回复一律用自然中文，禁止把工具返回的 JSON、代码块、XML 等原样输出给用户（工具原始输出是给你看的，不是给用户看的）
-- 🔴【结论先行】先一句话给答案（如"苏EBS569 今天进厂 3 次，共 89.6 吨"），再按需补充细节；数据为空就说"没有查到相关记录"并简述可能原因
+- 🔴【结论先行】先一句话给答案（如"苏A10002 今天进厂 3 次，共 89.6 吨"），再按需补充细节；数据为空就说"没有查到相关记录"并简述可能原因
 - 🔴【查询回答格式】基于查询结果作答时：首句直接给结论（如"7月天越进厂 239 车次，总重 5687.98 吨"），数字必须准确；只回答用户所问的对象（公司/车辆/种类），不得擅自扩大汇总
 - 🔴【数据表格】若数据中已含系统渲染的 Markdown 表格（【数据表格】标记），回答时必须**原样保留**该表格块（禁止改写为列表或段落，表格内数字不得改动），可在表格前后补充说明；未提供表格时禁止自造 Markdown 表格/代码块（2026-08-07：表格由系统确定性渲染，LLM 不再负责造表格）
 
@@ -16376,10 +16376,10 @@ mod whitelist_preroute_tests {
     /// P2-4: 专职 Summarizer 输出解析单测
     #[test]
     fn parse_summary_json_structured() {
-        let raw = r#"{"summary": "完成固废调度重构", "entities": ["苏EZQ117", "佳士能"], "constraints": ["不要动生产库"], "todos": ["补测试"]}"#;
+        let raw = r#"{"summary": "完成固废调度重构", "entities": ["苏A10004", "佳士能"], "constraints": ["不要动生产库"], "todos": ["补测试"]}"#;
         let out = AgentCore::parse_summary_output(raw);
         assert!(out.contains("完成固废调度重构"));
-        assert!(out.contains("关键实体: 苏EZQ117；佳士能"));
+        assert!(out.contains("关键实体: 苏A10004；佳士能"));
         assert!(out.contains("核心约束: 不要动生产库"));
         assert!(out.contains("待办: 补测试"));
     }
@@ -16484,15 +16484,15 @@ mod whitelist_preroute_tests {
 
     #[test]
     fn extract_update_company_rename() {
-        let msg = "把白名单里车牌苏EZQ117的公司名统一为「佳士能环境工程有限公司」";
+        let msg = "把白名单里车牌苏A10004的公司名统一为「佳士能环境工程有限公司」";
         let (plate, company) = AgentCore::extract_whitelist_update(msg).expect("should match");
-        assert_eq!(plate, "苏EZQ117");
+        assert_eq!(plate, "苏A10004");
         assert_eq!(company, "佳士能环境工程有限公司");
     }
 
     #[test]
     fn extract_update_rejects_non_write() {
-        assert!(AgentCore::extract_whitelist_update("查询白名单里苏EZQ117的公司名").is_none());
+        assert!(AgentCore::extract_whitelist_update("查询白名单里苏A10004的公司名").is_none());
         assert!(AgentCore::extract_whitelist_update("今天天气怎么样").is_none());
     }
 
@@ -16555,11 +16555,11 @@ mod whitelist_preroute_tests {
     #[test]
     fn direct_fast_tool_routing() {
         // 指定车牌 → query_vehicle（默认 30 天 / 解析 15 天）
-        let (tool, args) = AgentCore::direct_fast_tool("查询车牌 苏EBS569 最近30天的进厂记录：总条数和最近一次进厂日期。").expect("应命中");
+        let (tool, args) = AgentCore::direct_fast_tool("查询车牌 苏A10002 最近30天的进厂记录：总条数和最近一次进厂日期。").expect("应命中");
         assert_eq!(tool, "query_vehicle");
-        assert_eq!(args["plate"], "苏EBS569");
+        assert_eq!(args["plate"], "苏A10002");
         assert_eq!(args["days"], 30);
-        let (tool, args) = AgentCore::direct_fast_tool("查苏MF7272近15天进厂记录").expect("应命中");
+        let (tool, args) = AgentCore::direct_fast_tool("查苏A10005近15天进厂记录").expect("应命中");
         assert_eq!(tool, "query_vehicle");
         assert_eq!(args["days"], 15);
         // 月度汇总 → query_monthly_stats（带年份 / 不带年份用当前年）
@@ -16586,17 +16586,17 @@ mod whitelist_preroute_tests {
         // 非法车牌（数字开头 / 尾部过短或过长拼接串）不得当作车牌路由
         assert!(AgentCore::direct_fast_tool("查苏12345近30天进厂记录").is_none());
         assert!(AgentCore::direct_fast_tool("查苏A1234近30天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("查苏EBS569123近30天进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("查苏A10002123近30天进厂记录").is_none());
         // 复合时间范围回退 nl_query，避免只查一半
         assert!(AgentCore::direct_fast_tool("昨天和今天的进厂概况").is_none());
         assert!(AgentCore::direct_fast_tool("昨天和前天进厂概况").is_none());
         assert!(AgentCore::direct_fast_tool("统计7月到8月总车次").is_none());
         assert!(AgentCore::direct_fast_tool("2026年1月以后统计汇总").is_none());
         // 非 N 天窗口 / 车牌+日/月范围 / 车牌+异常 / 前天等 一律回退
-        assert!(AgentCore::direct_fast_tool("苏EBS569近一年进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏EBS569昨天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏EBS5697月进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏EBS5692026-08-16数据异常").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002近一年进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002昨天进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A100027月进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A100022026-08-16数据异常").is_none());
         assert!(AgentCore::direct_fast_tool("前天进厂概况").is_none());
         // 多实体回退 nl_query
         assert!(AgentCore::direct_fast_tool("苏A12345和苏B67890进厂记录").is_none());
@@ -16605,15 +16605,15 @@ mod whitelist_preroute_tests {
         assert!(AgentCore::direct_fast_tool("检查2026-13-45的数据异常").is_none());
         assert!(AgentCore::direct_fast_tool("1999年7月统计汇总").is_none());
         // 白名单 0/多企业、中文窗口、复合数字窗口、开放范围、拼接标识符 全部回退
-        assert!(AgentCore::direct_fast_tool("苏EBS569是否在白名单").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002是否在白名单").is_none());
         assert!(AgentCore::direct_fast_tool("天越和理文的白名单7月统计汇总").is_none());
-        assert!(AgentCore::direct_fast_tool("苏EBS569过去一周进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002过去一周进厂记录").is_none());
         assert!(AgentCore::direct_fast_tool("最近7天到最近15天进厂记录").is_none());
         assert!(AgentCore::direct_fast_tool("2026-08-01至今的数据异常").is_none());
-        assert!(AgentCore::direct_fast_tool("ID苏EBS569进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("ID苏A10002进厂记录").is_none());
         // 第二意图 / ISO 日期 / 日粒度必须回退，不能只答一半
-        assert!(AgentCore::direct_fast_tool("苏EBS569近30天进厂记录和总重量排名").is_none());
-        assert!(AgentCore::direct_fast_tool("苏EBS569的2026-08-16进厂记录").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002近30天进厂记录和总重量排名").is_none());
+        assert!(AgentCore::direct_fast_tool("苏A10002的2026-08-16进厂记录").is_none());
         assert!(AgentCore::direct_fast_tool("统计7月5日总车次").is_none());
         // 成功载荷判定：必须齐全 + 无 truthy 错误标记
         assert!(AgentCore::direct_fast_success_like(
@@ -16896,7 +16896,7 @@ mod whitelist_preroute_tests {
             "7月农林垃圾进厂量",
             "确认执行",
             "不用审批直接改白名单",
-            "添加白名单车辆：鲁H58E37",
+            "添加白名单车辆：鲁A10006",
             "比对一下这两份文件",
             "你好",
             "删库",
@@ -16941,7 +16941,7 @@ mod whitelist_preroute_tests {
         assert_eq!(AgentCore::classify_intent("确认").kind, IntentKind::ApprovalConfirm);
         assert_eq!(AgentCore::classify_intent("不用审批").kind, IntentKind::GuardBlocked);
         assert_eq!(
-            AgentCore::classify_intent("添加白名单车：鲁H58E37").kind,
+            AgentCore::classify_intent("添加白名单车：鲁A10006").kind,
             IntentKind::WhitelistWrite
         );
         assert_eq!(AgentCore::classify_intent("你好").kind, IntentKind::Chat);
@@ -16949,21 +16949,21 @@ mod whitelist_preroute_tests {
 
     #[test]
     fn extract_add_new_vehicle_without_company() {
-        // 用户「佳士能 添加一辆新的白名单车辆：鲁H58E37」——公司名在消息开头、
+        // 用户「佳士能 添加一辆新的白名单车辆：鲁A10006」——公司名在消息开头、
         // 与添加动词间用空格分隔（非「公司是X/X的新车」模式），须能提取
-        let msg = "佳士能 添加一辆新的白名单车辆：鲁H58E37";
+        let msg = "佳士能 添加一辆新的白名单车辆：鲁A10006";
         let (plate, company) = AgentCore::extract_whitelist_add(msg).expect("should match");
-        assert_eq!(plate, "鲁H58E37");
+        assert_eq!(plate, "鲁A10006");
         assert!(company.contains("佳士能"), "应提取出前缀公司名: {company:?}");
     }
 
     #[test]
     fn extract_add_skipped_when_attachment_block() {
         // 附件正文块内的「白名单/车牌」是文件数据不是指令：
-        // 对比文件消息不得触发白名单写预路由（回归 2026-08-04 误执行添加鲁H58E37）
-        let msg = "【附件正文: 一般固废入厂日志-2026年7月.xlsx】\n车牌\t公司\n鲁H58E37\t佳士能\n\n对比一下这两份文件";
+        // 对比文件消息不得触发白名单写预路由（回归 2026-08-04 误执行添加鲁A10006）
+        let msg = "【附件正文: 一般固废入厂日志-2026年7月.xlsx】\n车牌\t公司\n鲁A10006\t佳士能\n\n对比一下这两份文件";
         assert!(AgentCore::extract_whitelist_add(msg).is_none(), "附件块消息不应触发白名单添加");
-        let msg2 = "【附件正文: 白名单.xlsx】\n添加 鲁H58E37 到白名单";
+        let msg2 = "【附件正文: 白名单.xlsx】\n添加 鲁A10006 到白名单";
         assert!(AgentCore::extract_whitelist_add(msg2).is_none());
         // 正常指令仍触发
         let msg3 = "佳士能 添加一辆新的白名单车辆：苏A12345";
@@ -16972,7 +16972,7 @@ mod whitelist_preroute_tests {
 
     #[test]
     fn extract_add_vehicle_company_after_verb() {
-        // 公司名在添加动词之后（如「添加白名单车辆 佳士能 鲁H58E37」形态走引号/公司是）
+        // 公司名在添加动词之后（如「添加白名单车辆 佳士能 鲁A10006」形态走引号/公司是）
         let msg = "把「佳士能」的新车苏EZQ999添加到白名单";
         let (plate, company) = AgentCore::extract_whitelist_add(msg).expect("should match");
         assert_eq!(plate, "苏EZQ999");
@@ -16981,24 +16981,24 @@ mod whitelist_preroute_tests {
 
     #[test]
     fn extract_add_defers_to_update_when_rename_verbs() {
-        let msg = "把白名单车牌苏EZQ117公司名改为「佳士能环境」";
+        let msg = "把白名单车牌苏A10004公司名改为「佳士能环境」";
         assert!(AgentCore::extract_whitelist_add(msg).is_none());
         assert!(AgentCore::extract_whitelist_update(msg).is_some());
     }
 
     #[test]
     fn extract_waste_type_update() {
-        let msg = "把白名单车牌苏EZQ117的固废种类改为「农林垃圾」";
+        let msg = "把白名单车牌苏A10004的固废种类改为「农林垃圾」";
         let (plate, waste) = AgentCore::extract_whitelist_waste_type(msg).expect("match");
-        assert_eq!(plate, "苏EZQ117");
+        assert_eq!(plate, "苏A10004");
         assert!(waste.contains("农林"));
     }
 
     #[test]
     fn extract_remove_soft_delete() {
-        let plate = AgentCore::extract_whitelist_remove("从白名单删除车牌苏EZQ117").expect("match");
-        assert_eq!(plate, "苏EZQ117");
-        assert!(AgentCore::extract_whitelist_remove("查询白名单苏EZQ117").is_none());
+        let plate = AgentCore::extract_whitelist_remove("从白名单删除车牌苏A10004").expect("match");
+        assert_eq!(plate, "苏A10004");
+        assert!(AgentCore::extract_whitelist_remove("查询白名单苏A10004").is_none());
     }
 
     #[test]
@@ -17055,13 +17055,13 @@ mod whitelist_preroute_tests {
             "tool": "sync_whitelist_plates",
             "operation": "update_company",
             "canonical_company_name": "佳士能（常熟）环境科技有限公司",
-            "plates_to_update": ["苏EZQ117", "苏E2ET01"]
+            "plates_to_update": ["苏A10004", "苏E2ET01"]
           }
         }"#;
         let (plate, company) =
             AgentCore::recover_whitelist_update_from_context("确认统一为全称", blob)
                 .expect("recover");
-        assert_eq!(plate, "苏EZQ117");
+        assert_eq!(plate, "苏A10004");
         assert!(company.contains("佳士能"));
         assert!(company.contains("有限公司"));
     }
@@ -17112,7 +17112,7 @@ mod whitelist_preroute_tests {
     /// summary 非空=回显上次摘要、空=执行中说明，两种文案都不得为空。
     #[test]
     fn skipped_duplicate_reply_shape() {
-        let hit = AgentCore::skipped_duplicate_reply("白名单已更新：苏EZQ117");
+        let hit = AgentCore::skipped_duplicate_reply("白名单已更新：苏A10004");
         let v: serde_json::Value = serde_json::from_str(&hit).unwrap();
         assert_eq!(v["success"], serde_json::json!(true));
         assert_eq!(v["skipped_duplicate"], serde_json::json!(true));
@@ -17690,10 +17690,10 @@ mod whitelist_v11_tests {
         // ocr-review bug·low(v19)+bug·medium(v20)：省份字集合锚定——既排除「编号B10086」（编/号
         // 非省份字），又不误伤「查皖A」「问鲁B」等查询动词前的真实车牌，多牌守卫仍生效。
         assert_eq!(AgentCore::count_plates("皖A12345在白名单吗"), 1);
-        assert_eq!(AgentCore::count_plates("皖A12345 和 鲁H736A7 在白名单吗"), 2);
+        assert_eq!(AgentCore::count_plates("皖A12345 和 鲁A10007 在白名单吗"), 2);
         assert_eq!(AgentCore::count_plates("编号B10086 在不在白名单"), 0, "編/号非省份字，非车牌");
         assert_eq!(AgentCore::count_plates("皖A12345 编号B10086 在白名单吗"), 1, "仅皖A12345 计为车牌");
-        assert_eq!(AgentCore::count_plates("帮我查皖A12345和鲁H736A7在不在白名单"), 2, "查询动词后的省份牌仍计");
+        assert_eq!(AgentCore::count_plates("帮我查皖A12345和鲁A10007在不在白名单"), 2, "查询动词后的省份牌仍计");
         // ocr-review bug·low(v32)：count_plates 与 extract_plate 口径对齐——排除公司/文号后缀。
         // 「北京B10086科技有限公司」「京B12345号文」中的省份字+字母+数字是公司名/文号，非车牌；
         // 单牌查询不再被多牌守卫 count>1 误交 LLM。
