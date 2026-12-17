@@ -602,6 +602,18 @@ fn record_auto_write_result(
     }
 }
 
+/// 红灯最小桩（修复提交按工具级失败载荷分类通知）。
+fn auto_write_notice_outcome(
+    _text: &str,
+    approval_id: String,
+    _execution_id: Option<String>,
+) -> NoticeOutcome {
+    NoticeOutcome::Success {
+        approval_id,
+        undo_path: None,
+    }
+}
+
 /// 自动批准执行路径：权威表记录（AutoApproved + before_state + judge 元数据）
 /// → 注入 confirmed=true 执行 → 审计 → 200（带 undo 路径）。
 #[allow(clippy::too_many_arguments)]
@@ -1779,6 +1791,64 @@ mod tests {
         assert!(
             !super::auto_write_result_indicates_failure("纯文本成功回执"),
             "非 JSON 文本不判失败"
+        );
+    }
+
+    /// A-1（r16 v4）：工具级失败载荷的通知按 Failure 发出（带执行号、不带撤销路径），
+    /// 成功载荷与非 JSON 文本仍按 Success 发出（带撤销路径）。
+    #[test]
+    fn auto_write_notice_outcome_classifies_tool_failure_payload() {
+        let fail = super::auto_write_notice_outcome(
+            r#"{"isError":true,"message":"工具级失败"}"#,
+            "auto_notice_fail1".to_string(),
+            Some("ex_notice_fail1".to_string()),
+        );
+        assert_eq!(
+            fail,
+            super::NoticeOutcome::Failure {
+                approval_id: "auto_notice_fail1".to_string(),
+                execution_id: Some("ex_notice_fail1".to_string()),
+            },
+            "isError=true 载荷应发 Failure 且带执行号，不带撤销路径"
+        );
+        let fail_success_false = super::auto_write_notice_outcome(
+            r#"{"success":false,"error":"失败"}"#,
+            "auto_notice_fail2".to_string(),
+            Some("ex_notice_fail2".to_string()),
+        );
+        assert_eq!(
+            fail_success_false,
+            super::NoticeOutcome::Failure {
+                approval_id: "auto_notice_fail2".to_string(),
+                execution_id: Some("ex_notice_fail2".to_string()),
+            },
+            "success=false 载荷应发 Failure 且带执行号，不带撤销路径"
+        );
+        let ok = super::auto_write_notice_outcome(
+            r#"{"success":true,"total":1}"#,
+            "auto_notice_ok".to_string(),
+            Some("ex_notice_ok".to_string()),
+        );
+        assert_eq!(
+            ok,
+            super::NoticeOutcome::Success {
+                approval_id: "auto_notice_ok".to_string(),
+                undo_path: Some("/api/tool/auto-writes/auto_notice_ok/undo".to_string()),
+            },
+            "成功载荷应发 Success 并带撤销路径"
+        );
+        let plain = super::auto_write_notice_outcome(
+            "纯文本成功回执",
+            "auto_notice_plain".to_string(),
+            None,
+        );
+        assert_eq!(
+            plain,
+            super::NoticeOutcome::Success {
+                approval_id: "auto_notice_plain".to_string(),
+                undo_path: Some("/api/tool/auto-writes/auto_notice_plain/undo".to_string()),
+            },
+            "非 JSON 文本应发 Success 并带撤销路径"
         );
     }
 
