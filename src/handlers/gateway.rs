@@ -1170,6 +1170,14 @@ fn read_auto_approval(
         .and_then(|s| s.get_auto_approval(approval_id))
 }
 
+/// 红灯最小桩：逆操作成功但 mark_undone 失败后的返回分类（修复提交实现）。
+pub(crate) fn classify_undo_mark_failure(
+    _rec_after: Option<serde_json::Value>,
+    _err: &str,
+) -> (StatusCode, &'static str, &'static str) {
+    (StatusCode::INTERNAL_SERVER_ERROR, "undo-mark-failed", "stub")
+}
+
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
 pub(crate) async fn handle_auto_write_undo(
     State(st): State<Arc<crate::state::AppState>>,
@@ -1746,6 +1754,41 @@ mod tests {
             row.get("response").map_or(true, |v| v.is_null()),
             "失败分支不得写 response_json: {}",
             row
+        );
+    }
+
+    /// A-2（r16 v3）：mark_undone 失败后按重读记录分三类：并发已标记 409、记录不存在 404、其余 500。
+    #[test]
+    fn classify_undo_mark_failure_three_branches() {
+        let undone = serde_json::json!({"approval_id": "auto_x", "undone_by": "undo-ref:auto_x"});
+        assert_eq!(
+            super::classify_undo_mark_failure(Some(undone), "already-undone-or-missing"),
+            (
+                axum::http::StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过"
+            ),
+            "重读发现 undone_by 有值应返回 409 already-undone"
+        );
+        assert_eq!(
+            super::classify_undo_mark_failure(None, "already-undone-or-missing"),
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                "not-found",
+                "自动批准记录不存在"
+            ),
+            "重读发现记录不存在应返回 404 not-found"
+        );
+        let still = serde_json::json!({"approval_id": "auto_y", "undone_by": null});
+        let (status, code, _) =
+            super::classify_undo_mark_failure(Some(still), "approval store lock unavailable");
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "其余情况才是 500 undo-mark-failed"
         );
     }
 
