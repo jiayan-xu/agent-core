@@ -272,10 +272,49 @@ pub fn refuse_ungrounded_ops_reply(message: &str) -> String {    if is_engineer_
     )
 }
 
+/// 红灯最小桩：进程级注入运维取证附加关键词（修复提交实现）。
+pub fn init_investigate_keywords(_keywords: &[String]) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::composer::{ExecutionPlan, StepPlan};
+
+    #[test]
+    fn ops_intent_injected_keywords_hit_and_miss() {
+        init_investigate_keywords(&[
+            "合成运维关键词".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+        ]);
+        assert!(
+            is_ops_investigate_intent("查一下合成运维关键词这台设备的记录"),
+            "注入的运维关键词应命中"
+        );
+        assert!(
+            !is_ops_investigate_intent("查一下合成未配置词的记录"),
+            "未注入的词不命中"
+        );
+    }
+
+    #[test]
+    fn ops_intent_no_longer_treats_synthetic_company_as_generic_keyword() {
+        assert!(
+            !is_ops_investigate_intent("查一下示例公司乙今天进场情况"),
+            "第一轮换入的合成企业名不应留在通用关键词表"
+        );
+    }
+
+    #[test]
+    fn composer_ops_rules_use_generic_company_wording() {
+        let rules = composer_ops_rules();
+        assert!(
+            !rules.contains("示例公司乙"),
+            "composer 提示词不应写具体企业名: {}",
+            rules
+        );
+        assert!(rules.contains("联单"), "{}", rules);
+    }
 
     #[test]
     fn enrich_adds_org_and_dept() {
