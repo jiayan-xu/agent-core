@@ -757,6 +757,20 @@ mod tests {
         );
     }
 
+    /// A-3（r16 v3）：set_auto_response 受影响行数不等于 1 时必须报错（对齐 mark_auto_executed）。
+    #[test]
+    fn set_auto_response_rejects_missing_row() {
+        let store = ApprovalStore::open_memory().unwrap();
+        let err = store
+            .set_auto_response("missing_auto_row", r#"{"ok":true}"#)
+            .expect_err("无匹配行时 set_auto_response 应返回错误");
+        assert!(
+            err.contains("set_auto_response"),
+            "错误应带函数名: {}",
+            err
+        );
+    }
+
     /// mark_undone 仍然原子：第一次成功，重复标记第二次报错。
     #[test]
     fn mark_undone_stays_atomic() {
