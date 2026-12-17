@@ -1170,31 +1170,32 @@ fn read_auto_approval(
         .and_then(|s| s.get_auto_approval(approval_id))
 }
 
-/// 逆操作成功但 mark_undone 失败后的返回分类（纯函数）：重读记录发现 `undone_by`
-/// 已有值 → 并发请求已先完成（409 already-undone）；记录不存在 → 404 not-found；
-/// 其余（存储/锁错误等）→ 500 undo-mark-failed。`err` 保留给调用方日志/审计。
+/// 撤销标记失败后重读自动批准记录的三态：读到记录 / 记录确实不存在 / 读不到
+/// （存储不可用、锁错误、SQL 错误）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ApprovalReread {
+    Found(serde_json::Value),
+    Missing,
+    Unavailable(String),
+}
+
+/// 红灯最小桩（修复提交实现三态产出）。
+pub(crate) fn read_auto_approval_reread(
+    _store: Option<&std::sync::Arc<std::sync::Mutex<agent_core::approval_store::ApprovalStore>>>,
+    _approval_id: &str,
+) -> ApprovalReread {
+    ApprovalReread::Missing
+}
+
+/// 红灯最小桩（修复提交实现三态分类）。
 pub(crate) fn classify_undo_mark_failure(
-    rec_after: Option<serde_json::Value>,
-    err: &str,
+    _rec_after: ApprovalReread,
 ) -> (StatusCode, &'static str, &'static str) {
-    let _ = err;
-    match rec_after {
-        Some(rec) if rec.get("undone_by").and_then(|x| x.as_str()).is_some() => (
-            StatusCode::CONFLICT,
-            "already-undone",
-            "该操作已被撤销过",
-        ),
-        None => (
-            StatusCode::NOT_FOUND,
-            "not-found",
-            "自动批准记录不存在",
-        ),
-        Some(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "undo-mark-failed",
-            "逆操作已执行成功但标记撤销失败（需人工对账）",
-        ),
-    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "undo-mark-failed",
+        "stub",
+    )
 }
 
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
@@ -1280,8 +1281,9 @@ pub(crate) async fn handle_auto_write_undo(
                 None => Err("approval store unavailable".to_string()),
             };
             if let Err(e) = mark_result {
-                let rec_after = read_auto_approval(&agent, &approval_id);
-                let (status, code, msg) = classify_undo_mark_failure(rec_after, &e);
+                let rec_after =
+                    read_auto_approval_reread(agent.approval_manager.sqlite_store(), &approval_id);
+                let (status, code, msg) = classify_undo_mark_failure(rec_after);
                 let undo_result_summary: String = text.chars().take(300).collect();
                 tracing::error!(
                     approval_id = %approval_id,
@@ -1784,12 +1786,13 @@ mod tests {
         );
     }
 
-    /// A-2（r16 v3）：mark_undone 失败后按重读记录分三类：并发已标记 409、记录不存在 404、其余 500。
+    /// A-2（r16 v3/v4）：mark_undone 失败后按重读三态分类：并发已标记 409、
+    /// 记录确实不存在 404、其余（读到未撤销或读不到）一律 500 undo-mark-failed。
     #[test]
     fn classify_undo_mark_failure_three_branches() {
         let undone = serde_json::json!({"approval_id": "auto_x", "undone_by": "undo-ref:auto_x"});
         assert_eq!(
-            super::classify_undo_mark_failure(Some(undone), "already-undone-or-missing"),
+            super::classify_undo_mark_failure(super::ApprovalReread::Found(undone)),
             (
                 axum::http::StatusCode::CONFLICT,
                 "already-undone",
@@ -1798,24 +1801,81 @@ mod tests {
             "重读发现 undone_by 有值应返回 409 already-undone"
         );
         assert_eq!(
-            super::classify_undo_mark_failure(None, "already-undone-or-missing"),
+            super::classify_undo_mark_failure(super::ApprovalReread::Missing),
             (
                 axum::http::StatusCode::NOT_FOUND,
                 "not-found",
                 "自动批准记录不存在"
             ),
-            "重读发现记录不存在应返回 404 not-found"
+            "重读确认记录不存在应返回 404 not-found"
         );
         let still = serde_json::json!({"approval_id": "auto_y", "undone_by": null});
         let (status, code, _) =
-            super::classify_undo_mark_failure(Some(still), "approval store lock unavailable");
+            super::classify_undo_mark_failure(super::ApprovalReread::Found(still));
         assert_eq!(
             (status, code),
             (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 "undo-mark-failed"
             ),
-            "其余情况才是 500 undo-mark-failed"
+            "读到记录但 undone_by 为空应返回 500 undo-mark-failed"
+        );
+        let (status, code, _) = super::classify_undo_mark_failure(
+            super::ApprovalReread::Unavailable("approval store lock unavailable".to_string()),
+        );
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "重读本身失败（存储/锁/SQL 不可用）必须返回 500 undo-mark-failed，不得判 404"
+        );
+    }
+
+    /// A-2（r16 v4）：三态重读 helper 在拿不到存储时产出 Unavailable（不是 Missing），
+    /// 存储可用时区分 Found 与 Missing。
+    #[test]
+    fn read_auto_approval_reread_distinguishes_unavailable_from_missing() {
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(None, "auto_absent"),
+                super::ApprovalReread::Unavailable(_)
+            ),
+            "拿不到存储必须产出 Unavailable，不得产出 Missing"
+        );
+
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            agent_core::approval_store::ApprovalStore::open_memory().unwrap(),
+        ));
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .insert_auto_approval(
+                    "auto_reread_found",
+                    "gateway/u_test01",
+                    "示例同事",
+                    "manage_whitelist",
+                    r#"{"action":"add","plate":"苏B12345"}"#,
+                    "规则快速通道",
+                    "{}",
+                    Some(r#"{"before":true}"#),
+                )
+                .unwrap();
+        }
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(Some(&store), "auto_reread_found"),
+                super::ApprovalReread::Found(_)
+            ),
+            "存储可用且记录存在应产出 Found"
+        );
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(Some(&store), "auto_reread_absent"),
+                super::ApprovalReread::Missing
+            ),
+            "存储可用且记录不存在应产出 Missing"
         );
     }
 
