@@ -831,8 +831,8 @@ pub fn resolve_memory_ns(
         return Ok(NsDecision { ns, origin });
     }
     // legacy 安装身份的「已 provisioning」例外（v1.2 P2-⑥ 补，2026-11-08）：
-    // 注册表 namespace 首项被显式指定为 ≠ agent/<tag> 默认推导（如本机
-    // u_k4mk3fwmln0p → agent/xujiayan、徐凯 → agent/xukai）即视为已入册，
+    // 注册表 namespace 首项被显式指定为 ≠ agent/<tag> 默认推导（如某台已入册安装
+    // u_demo_install01 → agent/xujiayan、徐凯 → agent/xukai）即视为已入册，
     // 走授权首项——同事 PFAiX 免改客户端即落个人 canonical；未 provisioning
     // 的随机安装维持隔离（D4 不变，防安装级 NS 膨胀）。authenticate 已拒归档行。
     if c.from_usertag && cfg.identity_mapping == NsMapping::Alias {
@@ -970,7 +970,7 @@ mod ns_resolver_tests {
     #[test]
     fn provisioned_legacy_usertag_uses_registry_canonical() {
         // 已 provisioning 的 legacy 安装（注册表首项 ≠ agent/<tag>）：走 canonical
-        let mut c = caller("u_k4mk3fwmln0p", &["agent/xujiayan"]);
+        let mut c = caller("u_demo_install01", &["agent/xujiayan"]);
         c.from_usertag = true;
         let d = resolve_memory_ns(&cfg(), Some(&c), None, None).unwrap();
         assert_eq!((d.ns.as_str(), d.origin), ("agent/xujiayan", NsOrigin::IdentityCanonical));
