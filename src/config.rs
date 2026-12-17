@@ -755,6 +755,17 @@ fn init_domain_and_org(cfg: &Config) {
     dept_ops::init_domain_mode(dept_ops::DomainMode::from_str(&cfg.domain_mode));
     dept_ops::init_org_ns(&cfg.org_company);
     let _ = ORG_COMPANY.set(cfg.org_company.clone());
+    // B3：`[direct_fast_tool].companies` 为空时一次性告警：白名单公司维度回退 nl_query，
+    // 直答公司门禁 fail-closed（extract_final_answer 直接返回 None）。
+    if cfg.direct_fast_tool.companies.is_empty() {
+        static EMPTY_COMPANIES_WARNED: OnceLock<()> = OnceLock::new();
+        if EMPTY_COMPANIES_WARNED.set(()).is_ok() {
+            tracing::warn!(
+                target: "agent.config",
+                "agent.toml 未配置 [direct_fast_tool].companies（为空）：白名单公司维度回退 nl_query，extract_final_answer 对公司类问法 fail-closed 关闭直答；请在 agent.toml 配置企业简称名单"
+            );
+        }
+    }
 }
 
 /// expand_env 的 ${ENV} 展开单测（覆盖 P2 的对称性修复与三类 ${X} 占位场景）。
