@@ -602,6 +602,25 @@ mod tests {
             "旧库迁移后应存在 allowed_ns_json 列: {:?}",
             cols
         );
+        assert!(
+            cols.iter().any(|c| c == "executed_at"),
+            "旧库迁移后应存在 executed_at 列: {:?}",
+            cols
+        );
+        // 迁移后插入一行旧数据（仅旧列有值）：get 读回两新列还原为 None
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO approvals (approval_id, session_id, agent_id, tool_name, status, created_at)
+                 VALUES ('legacy_old_1', 'legacy', 'old_agent', 'manage_whitelist', 'Pending', 1.0)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ApprovalStore::open(&p).expect("旧库再次 open");
+        let old_row = store.get("legacy_old_1").expect("旧行应可读回");
+        assert!(old_row.execution_id.is_none(), "旧行 execution_id 应为 None");
+        assert!(old_row.allowed_ns.is_none(), "旧行 allowed_ns 应为 None");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -633,6 +652,76 @@ mod tests {
             after.get("executed_at").and_then(|v| v.as_f64()).is_some(),
             "执行成功后 get_auto_approval 应返回 executed_at: {}",
             after
+        );
+    }
+
+    /// A1：executed 布尔 = executed_at 非空 或 response_json 非空且非空串（兼容升级前旧记录）。
+    #[test]
+    fn auto_approval_executed_flag_uses_response_when_executed_at_missing() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_resp_only",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        let before = store.get_auto_approval("auto_resp_only").unwrap();
+        assert_eq!(
+            before.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "未执行未写 response 时 executed 应为 false: {}",
+            before
+        );
+        store
+            .set_auto_response("auto_resp_only", r#"{"ok":true}"#)
+            .unwrap();
+        let got = store.get_auto_approval("auto_resp_only").unwrap();
+        assert_eq!(
+            got.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "只写 response_json 的旧记录 executed 应为 true: {}",
+            got
+        );
+        assert!(
+            got.get("executed_at").map_or(true, |v| v.is_null()),
+            "旧记录 executed_at 仍为 null: {}",
+            got
+        );
+        let listed = store.list_auto_approvals(10);
+        let row = listed
+            .iter()
+            .find(|r| r.get("approval_id").and_then(|v| v.as_str()) == Some("auto_resp_only"))
+            .expect("list_auto_approvals 应包含该记录");
+        assert_eq!(
+            row.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "列表项应返回 executed 布尔: {}",
+            row
+        );
+        assert!(
+            row.get("executed_at").is_some(),
+            "列表项应返回 executed_at 键（可为 null）: {}",
+            row
+        );
+    }
+
+    /// A4：mark_auto_executed 受影响行数不等于 1 时必须报错。
+    #[test]
+    fn mark_auto_executed_rejects_missing_row() {
+        let store = ApprovalStore::open_memory().unwrap();
+        let err = store
+            .mark_auto_executed("missing_auto_row")
+            .expect_err("无匹配行时 mark_auto_executed 应返回错误");
+        assert!(
+            err.contains("mark_auto_executed"),
+            "错误应带函数名: {}",
+            err
         );
     }
 

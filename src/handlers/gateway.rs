@@ -1501,6 +1501,47 @@ mod tests {
         );
     }
 
+    /// A1：旧记录只写过 response_json（无 executed_at）也要能通过撤销前置校验。
+    #[test]
+    fn undo_precondition_accepts_legacy_response_only_record() {
+        let store = agent_core::approval_store::ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_legacy_resp_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        store
+            .set_auto_response("auto_legacy_resp_1", r#"{"ok":true}"#)
+            .unwrap();
+        let rec = store
+            .get_auto_approval("auto_legacy_resp_1")
+            .expect("应取到记录");
+        assert_eq!(
+            rec.get("executed_at"),
+            Some(&serde_json::Value::Null),
+            "旧记录无 executed_at: {}",
+            rec
+        );
+        assert_eq!(
+            rec.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "旧记录 response 非空应视为执行成功过: {}",
+            rec
+        );
+        assert_eq!(
+            super::check_auto_write_undo(&rec, false),
+            Ok(()),
+            "旧记录只写 response 也应放行撤销"
+        );
+    }
+
     fn pending_for_test(
         session_id: &str,
         execution_id: Option<&str>,
