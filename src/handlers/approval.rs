@@ -172,13 +172,12 @@ pub(crate) async fn handle_approval_history(
     }
 }
 
-/// 批准后是否恢复执行：恢复基线判据——`session_id` 以 `gateway/` 开头。
-/// 不看 `execution_id`：该字段不落审批权威表（`ApprovalRecord` 无此列），重启后
-/// `hydrate_from_record` 会把它置回 `None`，只看它会让重启后的网关单不再恢复执行。
+/// 批准后是否恢复执行：`execution_id` 存在（网关链路创建且已落审批权威表，
+/// 重启 hydrate 后仍还原）或 `session_id` 以 `gateway/` 开头（兼容补列前创建的旧单）。
 pub(crate) fn should_resume_gateway_approval(
     p: &agent_core::approval::PendingApproval,
 ) -> bool {
-    p.session_id.starts_with("gateway/")
+    p.execution_id.is_some() || p.session_id.starts_with("gateway/")
 }
 
 /// 是否属于网关审批通知对象（驳回结果通知判据，与恢复执行判据分开命名防止误用）：
