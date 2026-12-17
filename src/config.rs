@@ -98,10 +98,21 @@ pub(crate) struct Config {
     /// 确定性业务工具快速通道（落 [direct_fast_tool]，缺省空表：公司维度不命中）
     #[serde(default)]
     pub(crate) direct_fast_tool: agent_core::agent::DirectFastToolConfig,
+    /// 部门运维意图（落 [dept_ops]，缺省空表：investigate_keywords 为空）
+    #[serde(default)]
+    pub(crate) dept_ops: DeptOpsConfig,
     /// P2 服务编排（落 `[[services]]` 表）。缺省空表 = 不接管任何服务，零行为变化。
     /// 该表放在 agent.toml 里（已 gitignore），可写本机绝对路径与端口。
     #[serde(default)]
     pub(crate) services: Vec<agent_core::service_manager::ServiceConfig>,
+}
+
+/// 部门运维意图配置（`[dept_ops]`，缺省空表：只用内置通用关键词）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub(crate) struct DeptOpsConfig {
+    /// 运维取证门禁附加关键词（通常填企业/供应商简称；trim 丢空后匹配）
+    #[serde(default)]
+    pub(crate) investigate_keywords: Vec<String>,
 }
 
 /// 工具分类手动收紧配置（[boundary]）。
@@ -738,6 +749,7 @@ pub(crate) fn load_or_create_config() -> Config {
         boundary: None,
         gateway_approval: None,
         direct_fast_tool: Default::default(),
+        dept_ops: Default::default(),
         services: Vec::new(),
     };
     init_domain_and_org(&cfg);
@@ -754,6 +766,7 @@ pub(crate) fn save_config(cfg: &Config) {
 fn init_domain_and_org(cfg: &Config) {
     dept_ops::init_domain_mode(dept_ops::DomainMode::from_str(&cfg.domain_mode));
     dept_ops::init_org_ns(&cfg.org_company);
+    dept_ops::init_investigate_keywords(&cfg.dept_ops.investigate_keywords);
     let _ = ORG_COMPANY.set(cfg.org_company.clone());
     // B3：`[direct_fast_tool].companies` 为空时一次性告警：白名单公司维度回退 nl_query，
     // 直答公司门禁 fail-closed（extract_final_answer 直接返回 None）。
