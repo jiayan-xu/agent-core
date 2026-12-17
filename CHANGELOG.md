@@ -1,5 +1,12 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-17
+
+- 审批单持久化执行号与命名空间：`approvals` 表新增 `execution_id` / `allowed_ns_json`（幂等 ALTER），`ApprovalRecord` 与 `pending_to_record` / `hydrate_from_record` 同步读写，批准恢复执行判据改为 `execution_id` 存在或 `gateway/` 前缀，聊天入口 `/api/chat`（含 `/api/chat/stream`）拒绝 `gateway/` 前缀并返回 400 `reserved-session-prefix`。
+- 撤销接口改为先校验 `executed_at`（未执行 409 `not-executed`）、在途（409 `undo-in-progress`）与已撤销（409 `already-undone`），先执行逆操作、成功才 `mark_undone` 并返回 200，失败记 `UndoFailed` 审计并返回 502 `undo-failed`，在途集合用进程内 `Mutex<HashSet<String>>` 加 RAII 守卫，自动执行成功时写 `executed_at`。
+- `agent.toml.example` 修复 `[namespace]` 的 `write_deny_ns` 与 `identity_mapping` 两行（拆成合法 TOML 数组与字符串），tomllib 解析通过。
+- 企业简称名单外置到配置 `[direct_fast_tool].companies`（缺省空表时公司维度不命中、回退 nl_query，并用于直答多公司门禁），模板与源码注释/提示词/测试里的真实简称全部替换为合成值，`direct_fast_tool_routing` 车牌改用 苏B 合成样例，新增名单为空不命中用例，HEAD 全树对原 13 个简称零命中。
+
 ## 2026-12-16
 
 ### 托盘本地引导鉴权（Memoria 不可达时服务编排可用）
