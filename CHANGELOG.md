@@ -1,5 +1,17 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-17
+
+- 二轮审查修正（r16 v3）：
+  - 公司名单归一后判空：`normalized_companies` 做 trim、丢空、去重（`matched_company_names`、`extract_final_answer` 与启动告警共用）；`extract_final_answer` 先归一后判空，空则 fail-closed 返回 None，仅含空白项的名单不再绕过 `comp_hits` 多公司与排除公司门禁；`config.rs` 启动一次性告警按 `companies_unconfigured`（归一后为空）触发。
+  - 工具级失败不记为已执行：`execute_auto_approved` 的 `Ok(text)` 先过 `auto_write_result_indicates_failure`（JSON 对象 `isError == true` 或 `success == false` 为失败，其他含非 JSON 文本为非失败）；失败只打 `warn`（approval_id、tool、错误码或消息前 200 字符，不记整段正文），不写 `response_json` 与 `executed_at`，记录保持无 response 的 `AutoApproved`、`executed=false`；非失败走既有回填/标记路径。工具级失败时通知按失败发出、不带撤销路径；HTTP 仍为 200 `status=executed`，网关执行状态仍为 `Executed`，工具失败原文在 `result` 字段。工具报失败但可能已产生部分副作用时，记录保持未执行、撤销接口返回 409 `not-executed`，需凭 approval_id 按记录里的 `before_state` 人工对账。
+  - `mark_undone` 失败后重读记录三分类：`undone_by` 已有值（并发请求已先完成）→ 409 `already-undone`；记录不存在 → 404 `not-found`；其余 → 500 `undo-mark-failed`。重读本身失败（存储、锁、SQL）时返回 500 `undo-mark-failed`，不返回 404。`UndoFailed` 审计 detail 与 `error` 日志补逆操作结果摘要（截 300 字符）与重读状态/原因。
+  - `set_auto_response` 校验受影响行数为 1（与 `mark_auto_executed` 对齐），无匹配行返回错误。
+- 审批单持久化执行号与命名空间：`approvals` 表新增 `execution_id` / `allowed_ns_json`（幂等 ALTER），`ApprovalRecord` 与 `pending_to_record` / `hydrate_from_record` 同步读写，批准恢复执行判据改为 `execution_id` 存在或 `gateway/` 前缀，聊天入口 `/api/chat`（含 `/api/chat/stream`）拒绝 `gateway/` 前缀并返回 400 `reserved-session-prefix`。
+- 撤销接口（r16 v2）：`get_auto_approval` / `list_auto_approvals` 返回 `executed` 布尔与 `executed_at`，`executed = executed_at IS NOT NULL OR response_json 非空串`（旧记录以非空 `response_json` 作执行成功兼容证据；升级前该判据只到 JSON-RPC 成功，可能含工具级失败文本）；`check_auto_write_undo` 改用 `executed` 判据（未执行 409 `not-executed`）、已撤销 409 `already-undone`、在途 409 `undo-in-progress`，拿到在途守卫后重读记录再校验（修先读后拿守卫竞态）。逆操作成功后 `mark_undone` 失败或存储/锁不可用原为 500 `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，detail 写明逆操作已执行但标记失败，需人工对账；r16 v3 起按重读记录分类为 409 `already-undone` / 404 `not-found` / 500 `undo-mark-failed`，detail 补逆操作结果摘要，见上条），成功才记 `UndoExecuted` 并返回 200；逆操作失败仍记 `UndoFailed` 并返回 502 `undo-failed`。`mark_auto_executed` 与 `set_auto_response` 要求受影响行数=1；`execute_auto_approved` 的 `insert_auto_approval` / `set_auto_response` / `mark_auto_executed` 失败日志提升到 `error`。在途集合为进程内 `Mutex<HashSet<String>>` + RAII 守卫；进程重启落在「逆操作成功」与「标记撤销」之间仍可能重复撤销（已知边界，见 ADR-018）。
+- `agent.toml.example` 修复 `[namespace]` 的 `write_deny_ns` 与 `identity_mapping` 两行（拆成合法 TOML 数组与字符串），tomllib 解析通过；新增 `[dept_ops] investigate_keywords` 注释说明（示例值为合成词）。
+- 企业简称名单外置到配置 `[direct_fast_tool].companies`：名单统一 trim、丢空、去重、按长度降序最长匹配（已被更长命中项包含的更短项不计），`direct_fast_tool` 与 `extract_final_answer` 共用；归一后为空时 `direct_fast_tool` 回退 `nl_query`，`extract_final_answer` fail-closed 直接返回 None，启动时一次性 `tracing::warn!` 提示配置。`dept_ops` 运维取证附加关键词从 `[dept_ops] investigate_keywords` 进程级注入（`is_ops_investigate_intent` 匹配内置通用关键词 + 配置词），`composer_ops_rules` 改为通用措辞不再写具体企业名。模板与源码注释/提示词/测试夹具里的 13 个简称换为合成值，本轮再清理 `plugins/agentcore-mcp/mcp_server.py` 注释、`plugins/agentcore-mcp/tests/test_mask_audit.py` 语料、`src/llm.rs` 与 `src/privacy.rs` 测试夹具本轮 4 个文件共 11 行残余真实供应商/企业名（残留扫描限定本轮 4 个文件 11 行，`lines=0`；不代表全仓零残留），`direct_fast_tool_routing` 车牌改用 苏B 合成样例。
+
 ## 2026-12-16
 
 ### 托盘本地引导鉴权（Memoria 不可达时服务编排可用）

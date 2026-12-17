@@ -1593,6 +1593,9 @@ pub(crate) async fn build_agent(
     local_resources: SharedResourceSnapshot,
     metrics: Arc<MetricsRegistry>,
 ) -> Result<AgentCore, String> {
+    // 单元 C：进程级注入 `[dept_ops] investigate_keywords`（build_agent 直接收 Config
+    // 的调用路径也生效；重复调用为 OnceLock 幂等）。
+    agent_core::dept_ops::init_investigate_keywords(&config.dept_ops.investigate_keywords);
     // K3：身份 badge 与 admin 钥匙分钥（badge_token UNIQUE）
     let admin_key = if !config.memoria_admin_key.is_empty() {
         config.memoria_admin_key.clone()
@@ -1728,6 +1731,7 @@ pub(crate) async fn build_agent(
         meta_evolution: config.meta_evolution.clone().unwrap_or_default(),
         safety: safety_cfg,
         gateway_approval: config.gateway_approval.clone().unwrap_or_default(),
+        direct_fast_tool: config.direct_fast_tool.clone(),
         features: config.features.clone(),
         lats: config.lats.clone(),
         multiagent: config.multiagent.clone(),

@@ -172,13 +172,12 @@ pub(crate) async fn handle_approval_history(
     }
 }
 
-/// 批准后是否恢复执行：恢复基线判据——`session_id` 以 `gateway/` 开头。
-/// 不看 `execution_id`：该字段不落审批权威表（`ApprovalRecord` 无此列），重启后
-/// `hydrate_from_record` 会把它置回 `None`，只看它会让重启后的网关单不再恢复执行。
+/// 批准后是否恢复执行：`execution_id` 存在（网关链路创建且已落审批权威表，
+/// 重启 hydrate 后仍还原）或 `session_id` 以 `gateway/` 开头（兼容补列前创建的旧单）。
 pub(crate) fn should_resume_gateway_approval(
     p: &agent_core::approval::PendingApproval,
 ) -> bool {
-    p.session_id.starts_with("gateway/")
+    p.execution_id.is_some() || p.session_id.starts_with("gateway/")
 }
 
 /// 是否属于网关审批通知对象（驳回结果通知判据，与恢复执行判据分开命名防止误用）：
@@ -860,3 +859,45 @@ window.addEventListener('DOMContentLoaded', function() {
 </script>
 </body>
 </html>"##;
+
+#[cfg(test)]
+mod tests {
+    fn pending_with(
+        session_id: &str,
+        execution_id: Option<&str>,
+    ) -> agent_core::approval::PendingApproval {
+        agent_core::approval::PendingApproval {
+            approval_id: "apr_exec_1".to_string(),
+            tool_name: "manage_whitelist".to_string(),
+            arguments: serde_json::json!({"action": "add", "plate": "苏B12345"}),
+            description: "合成测试".to_string(),
+            approver_id: "dashboard-admin".to_string(),
+            requester_id: "示例同事".to_string(),
+            status: agent_core::approval::ApprovalStatus::Pending,
+            created_at: 0.0,
+            operation_hash: "hash_exec_1".to_string(),
+            session_id: session_id.to_string(),
+            allowed_ns: Some(vec!["agent/示例同事".to_string()]),
+            execution_id: execution_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn should_resume_gateway_approval_true_for_custom_session_with_execution_id() {
+        let custom = pending_with("partner/custom-session", Some("ex_custom_1"));
+        assert!(
+            super::should_resume_gateway_approval(&custom),
+            "带 execution_id 的自定义会话审批单批准后应恢复执行"
+        );
+        let legacy = pending_with("gateway/u_test01", None);
+        assert!(
+            super::should_resume_gateway_approval(&legacy),
+            "gateway/ 前缀会话单（无 execution_id）仍按前缀恢复执行"
+        );
+        let plain = pending_with("chat/session", None);
+        assert!(
+            !super::should_resume_gateway_approval(&plain),
+            "既无 execution_id 又无 gateway/ 前缀的普通审批单不恢复执行"
+        );
+    }
+}

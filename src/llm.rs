@@ -2494,7 +2494,7 @@ mod dsml_tests {
             "<｜DSML｜invoke name=\"sync_whitelist_plates\">",
             "<｜DSML｜parameter name=\"action\" string=\"true\">update_company</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"plate\" string=\"true\">苏A10004</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"company_name\" string=\"true\">[scrub-short-2]环境工程有限公司</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"company_name\" string=\"true\">示例公司壬环境工程有限公司</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"confirmed\" string=\"false\">true</｜DSML｜parameter>",
             "</｜DSML｜invoke>",
             "</｜DSML｜tool_calls>",
@@ -2509,7 +2509,7 @@ mod dsml_tests {
         assert_eq!(calls[0].name, "sync_whitelist_plates");
         assert_eq!(calls[0].arguments["action"], "update_company");
         assert_eq!(calls[0].arguments["plate"], "苏A10004");
-        assert_eq!(calls[0].arguments["company_name"], "[scrub-short-2]环境工程有限公司");
+        assert_eq!(calls[0].arguments["company_name"], "示例公司壬环境工程有限公司");
         assert_eq!(calls[0].arguments["confirmed"], true);
         assert!(!clean.contains("DSML"));
         assert!(clean.contains("先查一下再改"));
@@ -2691,14 +2691,14 @@ mod sanitize_messages_tests {
         //（原「已知边界：role=tool 原样上送」向量就此收口）
         let msgs = vec![Message {
             role: "tool".into(),
-            content: Some("今日进场：苏E12345 [scrub-hist-5]科技有限公司 2车".into()),
+            content: Some("今日进场：苏E12345 合成示例环保科技有限公司 2车".into()),
             tool_calls: None,
             tool_call_id: None,
         }];
         let out = sanitize_messages(&msgs);
         assert!(matches!(out, Cow::Owned(_)), "tool 消息含 PII 应走 Owned");
         let c = out[0].content.as_ref().unwrap();
-        assert!(!c.contains("苏E12345") && !c.contains("天悦"), "PII 未掩码: {}", c);
+        assert!(!c.contains("苏E12345") && !c.contains("示例环保"), "PII 未掩码: {}", c);
         assert!(c.contains("「车牌") && c.contains("「公司"), "缺占位符: {}", c);
     }
 

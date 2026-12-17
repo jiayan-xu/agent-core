@@ -98,6 +98,29 @@ pub fn enrich_allowed_ns(allowed: &mut Vec<String>) {
     }
 }
 
+/// 运维取证附加关键词（agent.toml `[dept_ops] investigate_keywords`，进程级全局注入；
+/// 未注入时为空表，仅匹配内置通用关键词）。
+static INVESTIGATE_KEYWORDS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// 启动时（配置加载 / build_agent）调用一次，注入 `[dept_ops] investigate_keywords`
+/// （trim、丢空）；与 `domain_mode()` 同为进程级全局。
+pub fn init_investigate_keywords(keywords: &[String]) {
+    let _ = INVESTIGATE_KEYWORDS.set(
+        keywords
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect(),
+    );
+}
+
+fn investigate_keywords() -> &'static [String] {
+    INVESTIGATE_KEYWORDS
+        .get()
+        .map(|v| v.as_slice())
+        .unwrap_or(&[])
+}
+
 /// 是否为「必须先取证」的固废现场/整理类意图
 pub fn is_ops_investigate_intent(message: &str) -> bool {
     if !domain_mode().is_solid_waste() {
@@ -112,7 +135,6 @@ pub fn is_ops_investigate_intent(message: &str) -> bool {
         "放错",
         "归类",
         "目录",
-        "[scrub-short-8]",
         "organize",
         "manifest",
         "archive",
@@ -120,6 +142,9 @@ pub fn is_ops_investigate_intent(message: &str) -> bool {
         "自动整理",
     ];
     KEYS.iter().any(|k| message.contains(k))
+        || investigate_keywords()
+            .iter()
+            .any(|k| !k.is_empty() && message.contains(k.as_str()))
 }
 
 /// 是否为「本部门工程师改码」意图
@@ -240,7 +265,7 @@ pub fn composer_ops_rules() -> &'static str {
         return "";
     }
     r#"
-- 【固废运维强制】用户提到联单/整理/文件夹/归档/放入/[scrub-short-8]时：
+- 【固废运维强制】用户提到联单/整理/文件夹/归档/放入，或提到已配置的运维关键词（企业/供应商名称等）时：
   - 禁止整单只用 auto_route / cross_agent_query / a2a_*
   - 必须优先使用 dashboard 固废技能：organize_folders、check_media_files、query_entrance、query_today、archive_ops、ocr_manifest、download_nvr_videos 等（以可用工具列表为准）
   - 第一步必须是取证（查目录或查进厂），不能先「路由到某个 Agent」
@@ -278,6 +303,42 @@ mod tests {
     use crate::composer::{ExecutionPlan, StepPlan};
 
     #[test]
+    fn ops_intent_injected_keywords_hit_and_miss() {
+        init_investigate_keywords(&[
+            "合成运维关键词".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+        ]);
+        assert!(
+            is_ops_investigate_intent("查一下合成运维关键词这台设备的记录"),
+            "注入的运维关键词应命中"
+        );
+        assert!(
+            !is_ops_investigate_intent("查一下合成未配置词的记录"),
+            "未注入的词不命中"
+        );
+    }
+
+    #[test]
+    fn ops_intent_no_longer_treats_synthetic_company_as_generic_keyword() {
+        assert!(
+            !is_ops_investigate_intent("查一下示例公司乙今天进场情况"),
+            "第一轮换入的合成企业名不应留在通用关键词表"
+        );
+    }
+
+    #[test]
+    fn composer_ops_rules_use_generic_company_wording() {
+        let rules = composer_ops_rules();
+        assert!(
+            !rules.contains("示例公司乙"),
+            "composer 提示词不应写具体企业名: {}",
+            rules
+        );
+        assert!(rules.contains("联单"), "{}", rules);
+    }
+
+    #[test]
     fn enrich_adds_org_and_dept() {
         let mut ns = vec!["agent/user".to_string()];
         enrich_allowed_ns(&mut ns);
@@ -294,7 +355,7 @@ mod tests {
 
     #[test]
     fn ops_intent_and_theater() {
-        assert!(is_ops_investigate_intent("7月26日[scrub-short-8]联单整理放错文件夹"));
+        assert!(is_ops_investigate_intent("7月26日示例公司乙联单整理放错文件夹"));
         assert!(!is_ops_investigate_intent("今天进厂多少车"));
         let plan = ExecutionPlan {
             steps: vec![

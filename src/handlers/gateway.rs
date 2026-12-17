@@ -523,6 +523,107 @@ async fn capture_before_state(
     }))
 }
 
+/// 工具返回文本是否表示工具级失败：JSON-RPC 顶层 Ok 只说明调用成功，
+/// 工具业务结果里的 `isError == true` 或 `success == false` 视为失败；
+/// 非 JSON 文本与其他形状一律按非失败处理（保持既有路径）。
+fn auto_write_result_indicates_failure(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.get("isError").and_then(|x| x.as_bool()) == Some(true)
+        || obj.get("success").and_then(|x| x.as_bool()) == Some(false)
+}
+
+/// 失败载荷的日志摘要：只取错误码/消息字段的前 200 字符，不落整段正文。
+fn auto_write_failure_detail(text: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return String::new();
+    };
+    let pick = |key: &str| -> Option<String> {
+        let field = v.get(key)?;
+        match field {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            serde_json::Value::Object(o) => o
+                .get("code")
+                .and_then(|x| x.as_str())
+                .or_else(|| o.get("message").and_then(|x| x.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            _ => None,
+        }
+    };
+    ["code", "error", "message"]
+        .iter()
+        .find_map(|k| pick(k))
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// 回填自动批准工具结果：成功载荷写 response_json 并标 executed_at；
+/// 工具级失败载荷只告警、不写两列（记录保持无 response 的 AutoApproved，executed=false）。
+fn record_auto_write_result(
+    store: &agent_core::approval_store::ApprovalStore,
+    approval_id: &str,
+    tool: &str,
+    text: &str,
+) {
+    if auto_write_result_indicates_failure(text) {
+        let detail = auto_write_failure_detail(text);
+        tracing::warn!(
+            approval_id = %approval_id,
+            tool = %tool,
+            detail = %detail,
+            "自动批准工具返回失败载荷，未写 response_json/executed_at（保持未执行）"
+        );
+        return;
+    }
+    if let Err(e) = store.set_auto_response(
+        approval_id,
+        &text.chars().take(4000).collect::<String>(),
+    ) {
+        tracing::error!(
+            approval_id = %approval_id,
+            error = %e,
+            "自动批准记录写 response 失败"
+        );
+    }
+    // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
+    if let Err(e) = store.mark_auto_executed(approval_id) {
+        tracing::error!(
+            approval_id = %approval_id,
+            error = %e,
+            "自动批准记录写 executed_at 失败"
+        );
+    }
+}
+
+/// 自动批准调用返回后的通知类别（纯函数）：工具级失败载荷按 Failure 发且不带撤销路径
+/// （撤销接口对未执行记录返回 409 not-executed，不能误导调用方去点撤销），
+/// 其余（成功载荷与非 JSON 文本）按 Success 发并附撤销路径。
+fn auto_write_notice_outcome(
+    text: &str,
+    approval_id: String,
+    execution_id: Option<String>,
+) -> NoticeOutcome {
+    if auto_write_result_indicates_failure(text) {
+        NoticeOutcome::Failure {
+            approval_id,
+            execution_id,
+        }
+    } else {
+        let undo_path = Some(format!("/api/tool/auto-writes/{}/undo", approval_id));
+        NoticeOutcome::Success {
+            approval_id,
+            undo_path,
+        }
+    }
+}
+
 /// 自动批准执行路径：权威表记录（AutoApproved + before_state + judge 元数据）
 /// → 注入 confirmed=true 执行 → 审计 → 200（带 undo 路径）。
 #[allow(clippy::too_many_arguments)]
@@ -555,17 +656,30 @@ async fn execute_auto_approved(
     })
     .to_string();
     if let Some(store) = agent.approval_manager.sqlite_store() {
-        if let Ok(g) = store.lock() {
-            let _ = g.insert_auto_approval(
-                &approval_id,
-                &session_id,
-                &caller,
-                &tool,
-                &serde_json::to_string(&arguments).unwrap_or_default(),
-                &verdict.reason,
-                &judge_meta,
-                before_json.as_deref(),
-            );
+        match store.lock() {
+            Ok(g) => {
+                if let Err(e) = g.insert_auto_approval(
+                    &approval_id,
+                    &session_id,
+                    &caller,
+                    &tool,
+                    &serde_json::to_string(&arguments).unwrap_or_default(),
+                    &verdict.reason,
+                    &judge_meta,
+                    before_json.as_deref(),
+                ) {
+                    tracing::error!(
+                        approval_id = %approval_id,
+                        error = %e,
+                        "自动批准记录写入审批权威表失败"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                approval_id = %approval_id,
+                error = %e,
+                "审批权威表锁不可用，自动批准记录未写入"
+            ),
         }
     }
     agent
@@ -611,11 +725,13 @@ async fn execute_auto_approved(
     match &result {
         Ok(text) => {
             if let Some(store) = agent.approval_manager.sqlite_store() {
-                if let Ok(g) = store.lock() {
-                    let _ = g.set_auto_response(
-                        &approval_id,
-                        &text.chars().take(4000).collect::<String>(),
-                    );
+                match store.lock() {
+                    Ok(g) => record_auto_write_result(&g, &approval_id, &tool, text),
+                    Err(e) => tracing::error!(
+                        approval_id = %approval_id,
+                        error = %e,
+                        "审批权威表锁不可用，自动批准执行结果未回填"
+                    ),
                 }
             }
             agent_core::gateway::update_status(
@@ -630,13 +746,11 @@ async fn execute_auto_approved(
                     agent.config.gateway_approval.clone(),
                     caller.clone(),
                     arguments.clone(),
-                    NoticeOutcome::Success {
-                        approval_id: approval_id.clone(),
-                        undo_path: Some(format!(
-                            "/api/tool/auto-writes/{}/undo",
-                            approval_id
-                        )),
-                    },
+                    auto_write_notice_outcome(
+                        text,
+                        approval_id.clone(),
+                        Some(execution_id.clone()),
+                    ),
                 );
             }
             (
@@ -999,6 +1113,145 @@ pub(crate) async fn handle_auto_writes_list(
     Json(serde_json::json!({"count": rows.len(), "items": rows})).into_response()
 }
 
+/// 撤销在途集合（进程内，按 approval_id 互斥）。RAII 守卫 Drop 时移除，
+/// 任何返回/异常路径都会释放，不会把记录永久卡在 undo-in-progress。
+static UNDO_IN_FLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn undo_in_flight_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    UNDO_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct UndoInFlightGuard {
+    approval_id: String,
+}
+
+impl UndoInFlightGuard {
+    fn try_acquire(approval_id: &str) -> Option<Self> {
+        let mut set = undo_in_flight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.insert(approval_id.to_string()) {
+            Some(Self {
+                approval_id: approval_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for UndoInFlightGuard {
+    fn drop(&mut self) {
+        let mut set = undo_in_flight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.approval_id);
+    }
+}
+
+/// 撤销前置校验（纯函数）：放行或返回 (状态码, 错误码, 文案)。
+/// executed != true → 409 not-executed（`executed` 由存储层按 executed_at 或非空
+/// response_json 计算，兼容升级前旧记录）；已撤销 → 409 already-undone；
+/// 在途 → 409 undo-in-progress。
+pub(crate) fn check_auto_write_undo(
+    rec: &serde_json::Value,
+    in_flight: bool,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    if rec.get("undone_by").and_then(|x| x.as_str()).is_some() {
+        return Err((StatusCode::CONFLICT, "already-undone", "该操作已被撤销过"));
+    }
+    if in_flight {
+        return Err((
+            StatusCode::CONFLICT,
+            "undo-in-progress",
+            "该操作正在撤销中，请稍后重试",
+        ));
+    }
+    if rec.get("executed").and_then(|x| x.as_bool()) != Some(true) {
+        return Err((
+            StatusCode::CONFLICT,
+            "not-executed",
+            "该操作尚未执行成功，无法撤销",
+        ));
+    }
+    Ok(())
+}
+
+fn read_auto_approval(
+    agent: &agent_core::agent::AgentCore,
+    approval_id: &str,
+) -> Option<serde_json::Value> {
+    match read_auto_approval_reread(agent.approval_manager.sqlite_store(), approval_id) {
+        ApprovalReread::Found(rec) => Some(rec),
+        ApprovalReread::Missing | ApprovalReread::Unavailable(_) => None,
+    }
+}
+
+/// 撤销标记失败后重读自动批准记录的三态：读到记录 / 记录确实不存在 / 读不到
+/// （存储不可用、锁错误、SQL 错误）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ApprovalReread {
+    Found(serde_json::Value),
+    Missing,
+    Unavailable(String),
+}
+
+/// 产出三态重读结果：拿不到存储、锁不可用（如中毒）或 SQL 出错一律归 Unavailable，
+/// 只有存储可用且确实查无记录才归 Missing。
+pub(crate) fn read_auto_approval_reread(
+    store: Option<&std::sync::Arc<std::sync::Mutex<agent_core::approval_store::ApprovalStore>>>,
+    approval_id: &str,
+) -> ApprovalReread {
+    let Some(store) = store else {
+        return ApprovalReread::Unavailable("approval store unavailable".to_string());
+    };
+    let guard = match store.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            return ApprovalReread::Unavailable(format!(
+                "approval store lock unavailable: {}",
+                e
+            ))
+        }
+    };
+    match guard.try_get_auto_approval(approval_id) {
+        Ok(Some(rec)) => ApprovalReread::Found(rec),
+        Ok(None) => ApprovalReread::Missing,
+        Err(e) => ApprovalReread::Unavailable(e),
+    }
+}
+
+/// 逆操作成功但 mark_undone 失败后的返回分类（纯函数）：重读发现 `undone_by`
+/// 已有值 → 并发请求已先完成（409 already-undone）；记录确实不存在 → 404 not-found；
+/// 其余（读到但未撤销，或重读本身失败：存储/锁/SQL 不可用）→ 500 undo-mark-failed。
+pub(crate) fn classify_undo_mark_failure(
+    rec_after: ApprovalReread,
+) -> (StatusCode, &'static str, &'static str) {
+    match rec_after {
+        ApprovalReread::Found(rec)
+            if rec.get("undone_by").and_then(|x| x.as_str()).is_some() =>
+        {
+            (
+                StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过",
+            )
+        }
+        ApprovalReread::Missing => (
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "自动批准记录不存在",
+        ),
+        ApprovalReread::Found(_) | ApprovalReread::Unavailable(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "undo-mark-failed",
+            "逆操作已执行成功但标记撤销失败（需人工对账）",
+        ),
+    }
+}
+
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
 pub(crate) async fn handle_auto_write_undo(
     State(st): State<Arc<crate::state::AppState>>,
@@ -1012,11 +1265,7 @@ pub(crate) async fn handle_auto_write_undo(
             None => return err_json(StatusCode::SERVICE_UNAVAILABLE, "agent-not-ready", "agent 未就绪"),
         }
     };
-    let rec = agent
-        .approval_manager
-        .sqlite_store()
-        .and_then(|s| s.lock().ok())
-        .and_then(|s| s.get_auto_approval(&approval_id));
+    let rec = read_auto_approval(&agent, &approval_id);
     let Some(rec) = rec else {
         return err_json(StatusCode::NOT_FOUND, "not-found", "自动批准记录不存在");
     };
@@ -1028,9 +1277,28 @@ pub(crate) async fn handle_auto_write_undo(
             return err_json(StatusCode::FORBIDDEN, "not-owner", "只能撤销自己的自动批准记录");
         }
     }
-    if rec.get("undone_by").and_then(|x| x.as_str()).is_some() {
-        return err_json(StatusCode::CONFLICT, "already-undone", "该操作已被撤销过");
+    // 在途登记 + 拿到守卫后重新读取记录再做前置校验（修先读后拿守卫的竞态）；
+    // 未执行 / 已撤销 / 在途一律 409。
+    // 守卫为本函数内局部变量：成功、失败、提前返回都经 Drop 移除在途标记。
+    let flight_guard = UndoInFlightGuard::try_acquire(&approval_id);
+    let rec = match read_auto_approval(&agent, &approval_id) {
+        Some(r) => r,
+        None => {
+            return err_json(StatusCode::NOT_FOUND, "not-found", "自动批准记录不存在")
+        }
+    };
+    if !is_admin {
+        let owner = rec.get("agent_id").and_then(|a| a.as_str()).unwrap_or("");
+        if owner != auth.agent_id {
+            return err_json(StatusCode::FORBIDDEN, "not-owner", "只能撤销自己的自动批准记录");
+        }
     }
+    if let Err((status, code, msg)) =
+        check_auto_write_undo(&rec, flight_guard.is_none())
+    {
+        return err_json(status, code, msg);
+    }
+    let _flight_guard = flight_guard;
     let tool = rec.get("tool_name").and_then(|x| x.as_str()).unwrap_or("");
     let args = rec.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
     let before = rec.get("before_state");
@@ -1042,40 +1310,114 @@ pub(crate) async fn handle_auto_write_undo(
             "该工具/操作暂不支持自动撤销（无改前快照或无逆操作）",
         );
     };
-    // 标记撤销（原子：重复点击第二次会 409）
-    if let Some(store) = agent.approval_manager.sqlite_store() {
-        if let Ok(g) = store.lock() {
-            if let Err(e) = g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)) {
-                return err_json(StatusCode::CONFLICT, "already-undone", &e);
-            }
-        }
-    }
-    // 撤销是人工发起的纠正：直接执行（undo 参数已带 confirmed），全程审计
+    // 撤销是人工发起的纠正：直接执行（undo 参数已带 confirmed），全程审计。
+    // 先执行逆操作，成功后才 mark_undone；失败记 UndoFailed 审计并返回 502，
+    // 记录保持可撤销（可修正后重试）。
     let result = agent
         .call_tool_routed(tool, "default", &undo_args, &auth.allowed_ns.clone(), "", None)
         .await;
-    agent
-        .audit_logger
-        .record_event(agent_core::audit::AuditEvent {
-            ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            trace_id: agent_core::audit::new_trace_id(),
-            agent_id: auth.agent_id.clone(),
-            session_id: None,
-            event_type: agent_core::audit::AuditEventType::UndoExecuted,
-            detail: format!(
-                "[undo] auto={} tool={} args={}",
-                approval_id,
-                tool,
-                serde_json::to_string(&undo_args).unwrap_or_default().chars().take(300).collect::<String>()
-            ),
-        })
-        .await;
+    let undo_args_summary: String = serde_json::to_string(&undo_args)
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect();
     match result {
-        Ok(text) => Json(serde_json::json!({
-            "ok": true, "undone": approval_id, "undo_args": undo_args, "result": text
-        }))
-        .into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-failed", &e),
+        Ok(text) => {
+            // 逆操作已执行成功；必须成功标记撤销才算完成。失败后重读记录三态分类：
+            // 并发已标记 → 409 already-undone；记录确实不存在 → 404 not-found；
+            // 其余（读到未撤销或重读本身失败：存储/锁/SQL 不可用）→ 500 undo-mark-failed。
+            // 均打 error 日志并记 UndoFailed 审计（带逆操作结果摘要与重读状态/原因，
+            // 便于人工对账）；不得返回 200。
+            let mark_result: Result<(), String> = match agent.approval_manager.sqlite_store() {
+                Some(store) => match store.lock() {
+                    Ok(g) => g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)),
+                    Err(e) => Err(format!("approval store lock unavailable: {}", e)),
+                },
+                None => Err("approval store unavailable".to_string()),
+            };
+            if let Err(e) = mark_result {
+                let rec_after =
+                    read_auto_approval_reread(agent.approval_manager.sqlite_store(), &approval_id);
+                let (reread_kind, reread_reason) = match &rec_after {
+                    ApprovalReread::Found(_) => ("found", String::new()),
+                    ApprovalReread::Missing => ("missing", String::new()),
+                    ApprovalReread::Unavailable(reason) => ("unavailable", reason.clone()),
+                };
+                let (status, code, msg) = classify_undo_mark_failure(rec_after);
+                let undo_result_summary: String = text.chars().take(300).collect();
+                tracing::error!(
+                    approval_id = %approval_id,
+                    tool = %tool,
+                    undo_result = %undo_result_summary,
+                    status = status.as_u16(),
+                    code = code,
+                    reread = reread_kind,
+                    reread_reason = %reread_reason,
+                    error = %e,
+                    "逆操作已执行成功但标记撤销失败（需人工对账）"
+                );
+                agent
+                    .audit_logger
+                    .record_event(agent_core::audit::AuditEvent {
+                        ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        trace_id: agent_core::audit::new_trace_id(),
+                        agent_id: auth.agent_id.clone(),
+                        session_id: None,
+                        event_type: agent_core::audit::AuditEventType::UndoFailed,
+                        detail: format!(
+                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） result={} err={} code={} reread={} reread_reason={}",
+                            approval_id,
+                            tool,
+                            undo_args_summary,
+                            undo_result_summary,
+                            e.chars().take(300).collect::<String>(),
+                            code,
+                            reread_kind,
+                            reread_reason.chars().take(300).collect::<String>()
+                        ),
+                    })
+                    .await;
+                return err_json(status, code, msg);
+            }
+            agent
+                .audit_logger
+                .record_event(agent_core::audit::AuditEvent {
+                    ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    trace_id: agent_core::audit::new_trace_id(),
+                    agent_id: auth.agent_id.clone(),
+                    session_id: None,
+                    event_type: agent_core::audit::AuditEventType::UndoExecuted,
+                    detail: format!(
+                        "[undo] auto={} tool={} args={}",
+                        approval_id, tool, undo_args_summary
+                    ),
+                })
+                .await;
+            Json(serde_json::json!({
+                "ok": true, "undone": approval_id, "undo_args": undo_args, "result": text
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            agent
+                .audit_logger
+                .record_event(agent_core::audit::AuditEvent {
+                    ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    trace_id: agent_core::audit::new_trace_id(),
+                    agent_id: auth.agent_id.clone(),
+                    session_id: None,
+                    event_type: agent_core::audit::AuditEventType::UndoFailed,
+                    detail: format!(
+                        "[undo-failed] auto={} tool={} args={} err={}",
+                        approval_id,
+                        tool,
+                        undo_args_summary,
+                        e.chars().take(300).collect::<String>()
+                    ),
+                })
+                .await;
+            err_json(StatusCode::BAD_GATEWAY, "undo-failed", &e)
+        }
     }
 }
 
@@ -1347,6 +1689,318 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_precondition_pure_function_branches() {
+        let ok_rec = serde_json::json!({
+            "approval_id": "auto_ok",
+            "undone_by": null,
+            "executed_at": 1700000000.0,
+            "executed": true
+        });
+        assert_eq!(super::check_auto_write_undo(&ok_rec, false), Ok(()));
+
+        let not_exec = serde_json::json!({
+            "approval_id": "auto_noexec",
+            "undone_by": null,
+            "executed_at": null,
+            "executed": false
+        });
+        assert_eq!(
+            super::check_auto_write_undo(&not_exec, false),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "not-executed",
+                "该操作尚未执行成功，无法撤销"
+            ))
+        );
+
+        let undone = serde_json::json!({
+            "approval_id": "auto_done",
+            "undone_by": "undo-ref:auto_done",
+            "executed_at": 1700000000.0,
+            "executed": true
+        });
+        assert_eq!(
+            super::check_auto_write_undo(&undone, false),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过"
+            ))
+        );
+
+        assert_eq!(
+            super::check_auto_write_undo(&ok_rec, true),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "undo-in-progress",
+                "该操作正在撤销中，请稍后重试"
+            ))
+        );
+    }
+
+    /// A1：旧记录只写过 response_json（无 executed_at）也要能通过撤销前置校验。
+    #[test]
+    fn undo_precondition_accepts_legacy_response_only_record() {
+        let store = agent_core::approval_store::ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_legacy_resp_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        store
+            .set_auto_response("auto_legacy_resp_1", r#"{"ok":true}"#)
+            .unwrap();
+        let rec = store
+            .get_auto_approval("auto_legacy_resp_1")
+            .expect("应取到记录");
+        assert_eq!(
+            rec.get("executed_at"),
+            Some(&serde_json::Value::Null),
+            "旧记录无 executed_at: {}",
+            rec
+        );
+        assert_eq!(
+            rec.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "旧记录 response 非空应视为执行成功过: {}",
+            rec
+        );
+        assert_eq!(
+            super::check_auto_write_undo(&rec, false),
+            Ok(()),
+            "旧记录只写 response 也应放行撤销"
+        );
+    }
+
+    /// A-1（r16 v3）：JSON-RPC Ok 的文本载荷里 isError 真 / success 假视为工具级失败；
+    /// success 真与非 JSON 文本不算失败。
+    #[test]
+    fn auto_write_result_indicates_failure_classifies_payloads() {
+        assert!(
+            super::auto_write_result_indicates_failure(r#"{"isError":true,"message":"失败"}"#),
+            "isError=true 应判工具级失败"
+        );
+        assert!(
+            super::auto_write_result_indicates_failure(r#"{"success":false,"error":"失败"}"#),
+            "success=false 应判工具级失败"
+        );
+        assert!(
+            !super::auto_write_result_indicates_failure(r#"{"success":true,"total":1}"#),
+            "success=true 不应判失败"
+        );
+        assert!(
+            !super::auto_write_result_indicates_failure("纯文本成功回执"),
+            "非 JSON 文本不判失败"
+        );
+    }
+
+    /// A-1（r16 v4）：工具级失败载荷的通知按 Failure 发出（带执行号、不带撤销路径），
+    /// 成功载荷与非 JSON 文本仍按 Success 发出（带撤销路径）。
+    #[test]
+    fn auto_write_notice_outcome_classifies_tool_failure_payload() {
+        let fail = super::auto_write_notice_outcome(
+            r#"{"isError":true,"message":"工具级失败"}"#,
+            "auto_notice_fail1".to_string(),
+            Some("ex_notice_fail1".to_string()),
+        );
+        assert_eq!(
+            fail,
+            super::NoticeOutcome::Failure {
+                approval_id: "auto_notice_fail1".to_string(),
+                execution_id: Some("ex_notice_fail1".to_string()),
+            },
+            "isError=true 载荷应发 Failure 且带执行号，不带撤销路径"
+        );
+        let fail_success_false = super::auto_write_notice_outcome(
+            r#"{"success":false,"error":"失败"}"#,
+            "auto_notice_fail2".to_string(),
+            Some("ex_notice_fail2".to_string()),
+        );
+        assert_eq!(
+            fail_success_false,
+            super::NoticeOutcome::Failure {
+                approval_id: "auto_notice_fail2".to_string(),
+                execution_id: Some("ex_notice_fail2".to_string()),
+            },
+            "success=false 载荷应发 Failure 且带执行号，不带撤销路径"
+        );
+        let ok = super::auto_write_notice_outcome(
+            r#"{"success":true,"total":1}"#,
+            "auto_notice_ok".to_string(),
+            Some("ex_notice_ok".to_string()),
+        );
+        assert_eq!(
+            ok,
+            super::NoticeOutcome::Success {
+                approval_id: "auto_notice_ok".to_string(),
+                undo_path: Some("/api/tool/auto-writes/auto_notice_ok/undo".to_string()),
+            },
+            "成功载荷应发 Success 并带撤销路径"
+        );
+        let plain = super::auto_write_notice_outcome(
+            "纯文本成功回执",
+            "auto_notice_plain".to_string(),
+            None,
+        );
+        assert_eq!(
+            plain,
+            super::NoticeOutcome::Success {
+                approval_id: "auto_notice_plain".to_string(),
+                undo_path: Some("/api/tool/auto-writes/auto_notice_plain/undo".to_string()),
+            },
+            "非 JSON 文本应发 Success 并带撤销路径"
+        );
+    }
+
+    /// A-1（r16 v3）：工具级失败载荷只告警不落库，记录保持 executed=false（不可撤销）。
+    #[test]
+    fn auto_write_result_failure_payload_leaves_executed_false() {
+        let store = agent_core::approval_store::ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_tool_fail_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        super::record_auto_write_result(
+            &store,
+            "auto_tool_fail_1",
+            "manage_whitelist",
+            r#"{"isError":true,"message":"工具级失败"}"#,
+        );
+        let rec = store
+            .get_auto_approval("auto_tool_fail_1")
+            .expect("应取到记录");
+        assert_eq!(
+            rec.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "只走失败分支时 executed 必须仍为 false: {}",
+            rec
+        );
+        assert!(
+            rec.get("executed_at").map_or(true, |v| v.is_null()),
+            "失败分支不得写 executed_at: {}",
+            rec
+        );
+        let listed = store.list_auto_approvals(10);
+        let row = listed
+            .iter()
+            .find(|r| r.get("approval_id").and_then(|v| v.as_str()) == Some("auto_tool_fail_1"))
+            .expect("列表应包含记录");
+        assert!(
+            row.get("response").map_or(true, |v| v.is_null()),
+            "失败分支不得写 response_json: {}",
+            row
+        );
+    }
+
+    /// A-2（r16 v3/v4）：mark_undone 失败后按重读三态分类：并发已标记 409、
+    /// 记录确实不存在 404、其余（读到未撤销或读不到）一律 500 undo-mark-failed。
+    #[test]
+    fn classify_undo_mark_failure_three_branches() {
+        let undone = serde_json::json!({"approval_id": "auto_x", "undone_by": "undo-ref:auto_x"});
+        assert_eq!(
+            super::classify_undo_mark_failure(super::ApprovalReread::Found(undone)),
+            (
+                axum::http::StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过"
+            ),
+            "重读发现 undone_by 有值应返回 409 already-undone"
+        );
+        assert_eq!(
+            super::classify_undo_mark_failure(super::ApprovalReread::Missing),
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                "not-found",
+                "自动批准记录不存在"
+            ),
+            "重读确认记录不存在应返回 404 not-found"
+        );
+        let still = serde_json::json!({"approval_id": "auto_y", "undone_by": null});
+        let (status, code, _) =
+            super::classify_undo_mark_failure(super::ApprovalReread::Found(still));
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "读到记录但 undone_by 为空应返回 500 undo-mark-failed"
+        );
+        let (status, code, _) = super::classify_undo_mark_failure(
+            super::ApprovalReread::Unavailable("approval store lock unavailable".to_string()),
+        );
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "重读本身失败（存储/锁/SQL 不可用）必须返回 500 undo-mark-failed，不得判 404"
+        );
+    }
+
+    /// A-2（r16 v4）：三态重读 helper 在拿不到存储时产出 Unavailable（不是 Missing），
+    /// 存储可用时区分 Found 与 Missing。
+    #[test]
+    fn read_auto_approval_reread_distinguishes_unavailable_from_missing() {
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(None, "auto_absent"),
+                super::ApprovalReread::Unavailable(_)
+            ),
+            "拿不到存储必须产出 Unavailable，不得产出 Missing"
+        );
+
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            agent_core::approval_store::ApprovalStore::open_memory().unwrap(),
+        ));
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .insert_auto_approval(
+                    "auto_reread_found",
+                    "gateway/u_test01",
+                    "示例同事",
+                    "manage_whitelist",
+                    r#"{"action":"add","plate":"苏B12345"}"#,
+                    "规则快速通道",
+                    "{}",
+                    Some(r#"{"before":true}"#),
+                )
+                .unwrap();
+        }
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(Some(&store), "auto_reread_found"),
+                super::ApprovalReread::Found(_)
+            ),
+            "存储可用且记录存在应产出 Found"
+        );
+        assert!(
+            matches!(
+                super::read_auto_approval_reread(Some(&store), "auto_reread_absent"),
+                super::ApprovalReread::Missing
+            ),
+            "存储可用且记录不存在应产出 Missing"
+        );
+    }
+
     fn pending_for_test(
         session_id: &str,
         execution_id: Option<&str>,
@@ -1370,11 +2024,11 @@ mod tests {
     #[test]
     fn rejected_gateway_approval_custom_session_id_notifies() {
         let cfg = notice_on_cfg();
-        // 自定义 session_id + execution_id：恢复执行判据为假（与基线一致），驳回会通知
+        // 自定义 session_id + execution_id：带执行号即恢复执行，驳回会通知
         let mut p = pending_for_test("partner/custom-session", Some("ex_custom_1"));
         assert!(
-            !crate::handlers::approval::should_resume_gateway_approval(&p),
-            "恢复执行判据看 session_id 前缀（基线），不看 execution_id"
+            crate::handlers::approval::should_resume_gateway_approval(&p),
+            "带 execution_id 的网关审批单批准后应恢复执行"
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
         assert!(
@@ -1382,7 +2036,7 @@ mod tests {
             "自定义 session_id 的网关审批单被驳回后也应触发通知"
         );
 
-        // session_id 以 gateway/ 开头且 execution_id=None（hydrate 后形态）：恢复执行与通知都为真
+        // session_id 以 gateway/ 开头且 execution_id=None（补列前旧单形态）：前缀回退仍恢复执行，通知为真
         p.session_id = "gateway/u_test01".to_string();
         p.execution_id = None;
         assert!(crate::handlers::approval::should_resume_gateway_approval(&p));
@@ -1439,8 +2093,8 @@ mod tests {
         assert!(!crate::handlers::approval::should_notify_approval_result(&non_gateway, &cfg));
     }
 
-    /// 真实 SQLite 审批权威表往返：网关单经 hydrate_from_record 后 execution_id 置回 None，
-    /// session_id=gateway/... 保留；恢复执行判据（基线）与驳回通知判据都为真。
+    /// 真实 SQLite 审批权威表往返：网关单的 execution_id 与 allowed_ns 落库并在
+    /// hydrate_from_record 原样还原；恢复执行判据与驳回通知判据都为真。
     #[tokio::test]
     async fn hydrated_gateway_approval_keeps_resume_and_rejected_notice() {
         let stamp = std::time::SystemTime::now()
@@ -1488,15 +2142,20 @@ mod tests {
                 .await
                 .expect("hydrated pending after reopen")
         };
-        assert!(
-            hydrated.execution_id.is_none(),
-            "execution_id 未落库，hydrate_from_record 应置回 None"
+        assert_eq!(
+            hydrated.execution_id.as_deref(),
+            Some("ex_gateway_before_restart"),
+            "execution_id 已落库并在 hydrate 还原"
         );
         assert_eq!(hydrated.session_id, "gateway/u_test01", "session_id 已落库并保留");
-        assert!(hydrated.allowed_ns.is_none(), "allowed_ns 未落库（既有缺口）");
+        assert_eq!(
+            hydrated.allowed_ns,
+            Some(vec!["agent/u_test01".to_string()]),
+            "allowed_ns 已落库并在 hydrate 还原"
+        );
         assert!(
             crate::handlers::approval::should_resume_gateway_approval(&hydrated),
-            "重启后批准仍应进入恢复执行（基线 session 前缀）"
+            "重启后批准仍应进入恢复执行"
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&hydrated));
         let mut cfg = notice_on_cfg();

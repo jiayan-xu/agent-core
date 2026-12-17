@@ -56,6 +56,10 @@ pub struct ApprovalRecord {
     pub consumed_at: Option<f64>,
     pub decision_reason: Option<String>,
     pub response_json: Option<String>,
+    /// 网关审批链路：关联执行记录 id（落审批权威表，重启 hydrate 后恢复执行/回写终态用）
+    pub execution_id: Option<String>,
+    /// 网关审批链路：调用方授权域（落审批权威表，执行期命名空间门控用）
+    pub allowed_ns: Option<Vec<String>>,
 }
 
 /// 审批 SQLite 存储（与 CheckpointStore 共用 db 路径）
@@ -105,7 +109,15 @@ impl ApprovalStore {
         // 2026-09-03 分级审批：自动批准记录携带 judge 理由 / 改前状态 / 撤销链。
         // ALTER ADD COLUMN 幂等：已存在则忽略错误。
         // ocr R7：区分「已存在列」（预期，忽略）和真实迁移失败（传播）
-        for col in ["risk_reason TEXT", "before_state_json TEXT", "judge_meta TEXT", "undone_by TEXT"] {
+        for col in [
+            "risk_reason TEXT",
+            "before_state_json TEXT",
+            "judge_meta TEXT",
+            "undone_by TEXT",
+            "execution_id TEXT",
+            "allowed_ns_json TEXT",
+            "executed_at REAL",
+        ] {
             if let Err(e) = self.conn.execute(&format!("ALTER TABLE approvals ADD COLUMN {}", col), []) {
                 let msg = e.to_string();
                 if !msg.contains("duplicate column name") {
@@ -135,13 +147,18 @@ impl ApprovalStore {
     }
 
     pub fn upsert(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        let allowed_ns_json = rec
+            .allowed_ns
+            .as_ref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()));
         self.conn
             .execute(
                 "INSERT INTO approvals (
                     approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                  ON CONFLICT(approval_id) DO UPDATE SET
                     session_id=excluded.session_id,
                     agent_id=excluded.agent_id,
@@ -156,7 +173,9 @@ impl ApprovalStore {
                     decided_at=excluded.decided_at,
                     consumed_at=excluded.consumed_at,
                     decision_reason=excluded.decision_reason,
-                    response_json=excluded.response_json",
+                    response_json=excluded.response_json,
+                    execution_id=excluded.execution_id,
+                    allowed_ns_json=excluded.allowed_ns_json",
                 params![
                     rec.approval_id,
                     rec.session_id,
@@ -173,6 +192,8 @@ impl ApprovalStore {
                     rec.consumed_at,
                     rec.decision_reason,
                     rec.response_json,
+                    rec.execution_id,
+                    allowed_ns_json,
                 ],
             )
             .map_err(|e| format!("upsert approval: {}", e))?;
@@ -185,7 +206,8 @@ impl ApprovalStore {
             .prepare(
                 "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                         description, operation_hash, approver_id, requester_id, status,
-                        created_at, decided_at, consumed_at, decision_reason, response_json
+                        created_at, decided_at, consumed_at, decision_reason, response_json,
+                        execution_id, allowed_ns_json
                  FROM approvals WHERE approval_id=?1",
             )
             .ok()?;
@@ -211,6 +233,10 @@ impl ApprovalStore {
             consumed_at: row.get(12)?,
             decision_reason: row.get(13)?,
             response_json: row.get(14)?,
+            execution_id: row.get(15)?,
+            allowed_ns: row
+                .get::<_, Option<String>>(16)?
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
         })
     }
 
@@ -220,7 +246,8 @@ impl ApprovalStore {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
              FROM approvals WHERE status NOT IN ('Consumed', 'AutoApproved')",
         ) else {
             return out;
@@ -283,15 +310,44 @@ impl ApprovalStore {
             .map_err(|e| format!("insert_auto_approval: {}", e))
     }
 
-    /// 回填执行结果（AutoApproved 的 response_json）
+    /// 回填执行结果（AutoApproved 的 response_json）；受影响行数必须为 1。
     pub fn set_auto_response(&self, approval_id: &str, response: &str) -> Result<(), String> {
-        self.conn
+        let n = self
+            .conn
             .execute(
                 "UPDATE approvals SET response_json = ? WHERE approval_id = ?",
                 params![response, approval_id],
             )
-            .map(|_| ())
-            .map_err(|e| format!("set_auto_response: {}", e))
+            .map_err(|e| format!("set_auto_response: {}", e))?;
+        if n != 1 {
+            return Err(format!(
+                "set_auto_response: expected 1 affected row, got {}",
+                n
+            ));
+        }
+        Ok(())
+    }
+
+    /// 标记自动批准记录已执行成功（写 executed_at，撤销前置校验用）
+    pub fn mark_auto_executed(&self, approval_id: &str) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let n = self
+            .conn
+            .execute(
+                "UPDATE approvals SET executed_at = ? WHERE approval_id = ? AND status = 'AutoApproved'",
+                params![now, approval_id],
+            )
+            .map_err(|e| format!("mark_auto_executed: {}", e))?;
+        if n != 1 {
+            return Err(format!(
+                "mark_auto_executed: expected 1 affected row, got {}",
+                n
+            ));
+        }
+        Ok(())
     }
 
     /// 标记已被撤销（记录撤销单 id，防重复撤销）
@@ -309,17 +365,22 @@ impl ApprovalStore {
         Ok(())
     }
 
-    /// 近期自动批准列表（倒序）
+    /// 近期自动批准列表（倒序）。`executed` = executed_at 非空 或 response_json 非空串
+    /// （升级前旧记录只在工具成功时写 response_json，以它作为「执行成功过」的兼容证据）。
     pub fn list_auto_approvals(&self, limit: usize) -> Vec<serde_json::Value> {
         let mut stmt = match self.conn.prepare(
             "SELECT approval_id, agent_id, tool_name, arguments_json, status, created_at,
-                    risk_reason, before_state_json, judge_meta, response_json, undone_by
+                    risk_reason, before_state_json, judge_meta, response_json, undone_by, executed_at
              FROM approvals WHERE status = 'AutoApproved' ORDER BY created_at DESC LIMIT ?",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let response = r.get::<_, Option<String>>(9).unwrap_or(None);
+            let executed_at = r.get::<_, Option<f64>>(11).unwrap_or(None);
+            let executed = executed_at.is_some()
+                || response.as_deref().is_some_and(|s| !s.is_empty());
             Ok(serde_json::json!({
                 "approval_id": r.get::<_, String>(0).unwrap_or_default(),
                 "agent_id": r.get::<_, String>(1).unwrap_or_default(),
@@ -329,8 +390,10 @@ impl ApprovalStore {
                 "risk_reason": r.get::<_, String>(6).unwrap_or_default(),
                 "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "judge_meta": r.get::<_, String>(8).unwrap_or_default(),
-                "response": r.get::<_, Option<String>>(9).unwrap_or(None),
+                "response": response,
                 "undone_by": r.get::<_, Option<String>>(10).unwrap_or(None),
+                "executed_at": executed_at,
+                "executed": executed,
             }))
         });
         match rows {
@@ -339,24 +402,47 @@ impl ApprovalStore {
         }
     }
 
-    /// 取单条自动批准（撤销端点用）
+    /// 取单条自动批准（撤销端点用）。`executed` = executed_at 非空 或 response_json 非空串
+    /// （旧记录只在工具成功时写 response_json，升级后仍判为「执行成功过」可撤销）。
     pub fn get_auto_approval(&self, approval_id: &str) -> Option<serde_json::Value> {
-        let mut stmt = self.conn.prepare(
-            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by
+        self.try_get_auto_approval(approval_id).ok().flatten()
+    }
+
+    /// 同 `get_auto_approval`，但区分「记录确实不存在（Ok(None)）」与
+    /// 「SQL prepare/query 失败（Err）」，供撤销标记失败后的三态重读分类使用。
+    pub fn try_get_auto_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at, response_json
              FROM approvals WHERE approval_id = ? AND status = 'AutoApproved'",
-        )
-        .ok()?;
-        stmt.query_row(params![approval_id], |r| {
-            Ok(serde_json::json!({
-                "approval_id": r.get::<_, String>(0).unwrap_or_default(),
-                "agent_id": r.get::<_, String>(1).unwrap_or_default(),
-                "tool_name": r.get::<_, String>(2).unwrap_or_default(),
-                "arguments": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
-                "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
-                "undone_by": r.get::<_, Option<String>>(5).unwrap_or(None),
-            }))
-        })
-        .ok()
+            )
+            .map_err(|e| format!("get_auto_approval: {}", e))?;
+        let mut rows = stmt
+            .query(params![approval_id])
+            .map_err(|e| format!("get_auto_approval: {}", e))?;
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(format!("get_auto_approval: {}", e)),
+        };
+        let executed_at = row.get::<_, Option<f64>>(6).unwrap_or(None);
+        let response = row.get::<_, Option<String>>(7).unwrap_or(None);
+        let executed =
+            executed_at.is_some() || response.as_deref().is_some_and(|s| !s.is_empty());
+        Ok(Some(serde_json::json!({
+            "approval_id": row.get::<_, String>(0).unwrap_or_default(),
+            "agent_id": row.get::<_, String>(1).unwrap_or_default(),
+            "tool_name": row.get::<_, String>(2).unwrap_or_default(),
+            "arguments": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
+            "before_state": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
+            "undone_by": row.get::<_, Option<String>>(5).unwrap_or(None),
+            "executed_at": executed_at,
+            "executed": executed,
+        })))
     }
 
     /// 每人当日 AutoApproved 计数（quota）
@@ -383,7 +469,8 @@ impl ApprovalStore {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
              FROM approvals ORDER BY created_at DESC LIMIT ?",
         ) else {
             return out;
@@ -443,6 +530,8 @@ mod tests {
             consumed_at: None,
             decision_reason: None,
             response_json: None,
+            execution_id: None,
+            allowed_ns: None,
         };
         store.upsert(&rec).unwrap();
         let got = store.get("apr_1").unwrap();
@@ -489,10 +578,244 @@ mod tests {
             consumed_at: None,
             decision_reason: None,
             response_json: None,
+            execution_id: None,
+            allowed_ns: None,
         })
         .unwrap();
         assert!(cp.load("s1").is_some());
         assert!(ap.get("apr_x").is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 旧库迁移：不含 execution_id / allowed_ns_json 两列的旧表，open 后应补齐两列；
+    /// 再次 open 幂等不报错。
+    #[test]
+    fn legacy_db_migration_adds_execution_and_allowed_ns_columns() {
+        let path = std::env::temp_dir().join(format!(
+            "appr_legacy_migrate_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE approvals (
+                    approval_id     TEXT PRIMARY KEY,
+                    session_id      TEXT NOT NULL DEFAULT 'legacy',
+                    agent_id        TEXT NOT NULL DEFAULT '',
+                    tool_name       TEXT NOT NULL,
+                    arguments_json  TEXT NOT NULL DEFAULT '{}',
+                    description     TEXT NOT NULL DEFAULT '',
+                    operation_hash  TEXT NOT NULL DEFAULT '',
+                    approver_id     TEXT NOT NULL DEFAULT '',
+                    requester_id    TEXT NOT NULL DEFAULT '',
+                    status          TEXT NOT NULL,
+                    created_at      REAL NOT NULL,
+                    decided_at      REAL,
+                    consumed_at     REAL,
+                    decision_reason TEXT,
+                    response_json   TEXT
+                );",
+            )
+            .unwrap();
+        }
+        let p = path.to_string_lossy().to_string();
+        {
+            let _first = ApprovalStore::open(&p).expect("旧库首次 open 应完成迁移");
+            let _second = ApprovalStore::open(&p).expect("再次 open 应幂等不报错");
+        }
+        let conn = Connection::open(&path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(approvals)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "execution_id"),
+            "旧库迁移后应存在 execution_id 列: {:?}",
+            cols
+        );
+        assert!(
+            cols.iter().any(|c| c == "allowed_ns_json"),
+            "旧库迁移后应存在 allowed_ns_json 列: {:?}",
+            cols
+        );
+        assert!(
+            cols.iter().any(|c| c == "executed_at"),
+            "旧库迁移后应存在 executed_at 列: {:?}",
+            cols
+        );
+        // 迁移后插入一行旧数据（仅旧列有值）：get 读回两新列还原为 None
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO approvals (approval_id, session_id, agent_id, tool_name, status, created_at)
+                 VALUES ('legacy_old_1', 'legacy', 'old_agent', 'manage_whitelist', 'Pending', 1.0)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ApprovalStore::open(&p).expect("旧库再次 open");
+        let old_row = store.get("legacy_old_1").expect("旧行应可读回");
+        assert!(old_row.execution_id.is_none(), "旧行 execution_id 应为 None");
+        assert!(old_row.allowed_ns.is_none(), "旧行 allowed_ns 应为 None");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 执行成功标记：get_auto_approval 返回 executed_at；未执行时为 null。
+    #[test]
+    fn auto_approval_executed_at_roundtrip() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_exec_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        let before = store.get_auto_approval("auto_exec_1").unwrap();
+        assert!(
+            before.get("executed_at").map_or(true, |v| v.is_null()),
+            "未执行时应无 executed_at: {}",
+            before
+        );
+        assert_eq!(
+            before.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "未执行时 executed 应为 false: {}",
+            before
+        );
+        store.mark_auto_executed("auto_exec_1").unwrap();
+        let after = store.get_auto_approval("auto_exec_1").unwrap();
+        assert!(
+            after.get("executed_at").and_then(|v| v.as_f64()).is_some(),
+            "执行成功后 get_auto_approval 应返回 executed_at: {}",
+            after
+        );
+        assert_eq!(
+            after.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "执行成功后 executed 应为 true: {}",
+            after
+        );
+    }
+
+    /// A1：executed 布尔 = executed_at 非空 或 response_json 非空且非空串（兼容升级前旧记录）。
+    #[test]
+    fn auto_approval_executed_flag_uses_response_when_executed_at_missing() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_resp_only",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        let before = store.get_auto_approval("auto_resp_only").unwrap();
+        assert_eq!(
+            before.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "未执行未写 response 时 executed 应为 false: {}",
+            before
+        );
+        store
+            .set_auto_response("auto_resp_only", r#"{"ok":true}"#)
+            .unwrap();
+        let got = store.get_auto_approval("auto_resp_only").unwrap();
+        assert_eq!(
+            got.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "只写 response_json 的旧记录 executed 应为 true: {}",
+            got
+        );
+        assert!(
+            got.get("executed_at").map_or(true, |v| v.is_null()),
+            "旧记录 executed_at 仍为 null: {}",
+            got
+        );
+        let listed = store.list_auto_approvals(10);
+        let row = listed
+            .iter()
+            .find(|r| r.get("approval_id").and_then(|v| v.as_str()) == Some("auto_resp_only"))
+            .expect("list_auto_approvals 应包含该记录");
+        assert_eq!(
+            row.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "列表项应返回 executed 布尔: {}",
+            row
+        );
+        assert!(
+            row.get("executed_at").is_some(),
+            "列表项应返回 executed_at 键（可为 null）: {}",
+            row
+        );
+    }
+
+    /// A4：mark_auto_executed 受影响行数不等于 1 时必须报错。
+    #[test]
+    fn mark_auto_executed_rejects_missing_row() {
+        let store = ApprovalStore::open_memory().unwrap();
+        let err = store
+            .mark_auto_executed("missing_auto_row")
+            .expect_err("无匹配行时 mark_auto_executed 应返回错误");
+        assert!(
+            err.contains("mark_auto_executed"),
+            "错误应带函数名: {}",
+            err
+        );
+    }
+
+    /// A-3（r16 v3）：set_auto_response 受影响行数不等于 1 时必须报错（对齐 mark_auto_executed）。
+    #[test]
+    fn set_auto_response_rejects_missing_row() {
+        let store = ApprovalStore::open_memory().unwrap();
+        let err = store
+            .set_auto_response("missing_auto_row", r#"{"ok":true}"#)
+            .expect_err("无匹配行时 set_auto_response 应返回错误");
+        assert!(
+            err.contains("set_auto_response"),
+            "错误应带函数名: {}",
+            err
+        );
+    }
+
+    /// mark_undone 仍然原子：第一次成功，重复标记第二次报错。
+    #[test]
+    fn mark_undone_stays_atomic() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_undo_atomic",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        store
+            .mark_undone("auto_undo_atomic", "undo-ref:auto_undo_atomic")
+            .unwrap();
+        let err = store
+            .mark_undone("auto_undo_atomic", "undo-ref:auto_undo_atomic")
+            .expect_err("重复标记应报错");
+        assert_eq!(err, "already-undone-or-missing");
     }
 }

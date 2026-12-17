@@ -60,15 +60,15 @@ class Audit:
         return self.fail
 
 
-# ── L4 语料（真实格式 + 平台真实供应商名单；具体号码/证件号为构造值） ──
+# ── L4 语料（真实格式 + 供应商名单合成值；具体号码/证件号为构造值） ──
 PLATES_HIT = ["苏E12345", "苏ED1234", "苏E123456", "苏E·1A2B3", "苏E·12345",
               "苏A.D1234", "沪C•2B345", "皖P・D6789"]
 PLATES_MISS_OK = ["苏E··12345", "苏E123"]            # 双分隔/超短：本就不该命中
-ORGS_SUFFIX = ["[scrub-hist-2]", "[scrub-hist-1]",
+ORGS_SUFFIX = ["合成示例甲环保科技有限公司", "合成示例乙环境科技有限公司",
                "示例环保服务有限公司", "示例环境科技有限公司",
-               "[scrub-hist-3]", "[scrub-hist-10]"]
-ORGS_DICT = ["江苏示例生态科技", "示例生态科技", "[scrub-hist-5]", "[scrub-hist-9]", "[scrub-hist-11]",
-             "[scrub-hist-6]", "[scrub-hist-13]", "[scrub-hist-7]", "[scrub-hist-8]", "[scrub-hist-14]", "[scrub-hist-15]"]
+               "某（示例）有限公司", "示例集团"]
+ORGS_DICT = ["江苏示例生态科技", "示例生态科技", "合成示例环保", "示例环保", "示例环境",
+             "合成示例甲", "示例甲", "示例水务", "合成环境", "示例投", "示例达"]
 PHONES_HIT = ["13900000001", "+8613900000001", "8613900000001"]
 PHONES_MISS_OK = ["1234567890123", "1381234567"]     # 13 位长串/10 位短串：不误伤
 IDS_HIT = ["320102199001010010", "32010219900101007X", "32010219900101007x"]
@@ -146,8 +146,8 @@ def main():
                 else (lambda t, _m=mod: _m.mask_text(t))
             leaks = _leak_check(fn, ORGS_SUFFIX + ORGS_DICT, "ORG")
             a.check("T2", "%s 公司命中（后缀正则+简称字典）" % name, not leaks, leaks)
-            # 字典整名优先：完整后缀名不得被拆成两段（「[scrub-hist-5]」+「科技…」）
-            out = fn("[scrub-hist-5]科技有限公司进场")
+            # 字典整名优先：完整后缀名不得被拆成两段（「合成示例环保」+「科技…」）
+            out = fn("合成示例环保科技有限公司进场")
             a.check("T2", "%s 后缀整名不被字典截断" % name,
                     out.count("「公司") == 1, out)
 
@@ -190,7 +190,7 @@ def main():
         # T6 开关双态（演示态直通）
         open(stash + ".audit_bak", "w").close() if stash else open(MARKER, "w").close()
         try:
-            passthrough = proxy.mask_text("苏E12345 [scrub-hist-6]", proxy_map)
+            passthrough = proxy.mask_text("苏E12345 合成示例甲", proxy_map)
             a.check("T6", "开关关（标记文件在）=直通", "苏E12345" in passthrough, passthrough)
         finally:
             os.remove(stash + ".audit_bak" if stash else MARKER)

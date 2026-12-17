@@ -774,7 +774,7 @@ mod tests {
             let dict = dir.join("org_dict.json");
             let _ = std::fs::write(
                 &dict,
-                "[\"江苏示例生态科技\",\"示例生态科技\",\"[scrub-hist-5]\",\"[scrub-hist-9]\",\"[scrub-hist-11]\",\"[scrub-hist-6]\"]",
+                "[\"江苏示例生态科技\",\"示例生态科技\",\"合成示例环保\",\"示例环保\",\"示例环境\",\"合成示例甲\"]",
             );
             std::env::set_var("AGENTCORE_ORG_DICT", &dict);
         });
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn org_suffix_and_roundtrip() {
-        let out = mask("[scrub-hist-2]进场");
+        let out = mask("合成示例甲环保科技有限公司进场");
         assert!(out.contains("「公司"), "got {}", out);
         // roundtrip：mask 后 unmask 应还原原文
         let src = "苏E·1A2B3 江苏示例生态科技 +8613900000001 32010219900101007X 示例环保服务有限公司 吨位23.5";

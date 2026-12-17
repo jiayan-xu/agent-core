@@ -262,8 +262,8 @@ impl ApprovalManager {
                     description: rec.description.clone(),
                     approver_id: rec.approver_id.clone(),
                     requester_id: rec.requester_id.clone(),
-                    allowed_ns: None,
-                    execution_id: None,
+                    allowed_ns: rec.allowed_ns.clone(),
+                    execution_id: rec.execution_id.clone(),
                     status: ApprovalStatus::Pending,
                     created_at: rec.created_at,
                     operation_hash: rec.operation_hash.clone(),
@@ -304,6 +304,8 @@ impl ApprovalManager {
             consumed_at: None,
             decision_reason: response.and_then(|r| r.reason.clone()),
             response_json: response.and_then(|r| serde_json::to_string(r).ok()),
+            execution_id: p.execution_id.clone(),
+            allowed_ns: p.allowed_ns.clone(),
         }
     }
 
@@ -1253,5 +1255,64 @@ mod tests {
         assert_eq!(am.list_approved_ready_for_session("sess/A").await.len(), 1);
         assert_eq!(am.list_approved_ready_for_session("sess/B").await.len(), 0);
         assert_eq!(am.list_approved_ready().await.len(), 1);
+    }
+
+    /// 真实临时 SQLite 往返：带 execution_id 与 allowed_ns 的 Pending 单，
+    /// 关闭并重新打开后 hydrate 还原的两个字段与写入值相等。
+    #[tokio::test]
+    async fn pending_approval_preserves_execution_id_and_allowed_ns_across_reopen() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "appr_exec_roundtrip_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("checkpoints.db").to_string_lossy().to_string();
+        let allowed = vec![
+            "agent/示例同事".to_string(),
+            "dept/示例部".to_string(),
+        ];
+        let approval_id = {
+            let store = ApprovalStore::open(&p).unwrap();
+            let am = ApprovalManager::new_with_sqlite(Some(store), None);
+            let id = am
+                .create_request_for_session(
+                    "manage_whitelist",
+                    &serde_json::json!({"action": "add", "plate": "苏B12345"}),
+                    "合成测试单",
+                    "dashboard-admin",
+                    "示例同事",
+                    "partner/custom-session",
+                    Some(allowed.clone()),
+                    Some("ex_roundtrip_1".to_string()),
+                )
+                .await;
+            let before = am.get_pending(&id).await.expect("pending before reopen");
+            assert_eq!(before.execution_id.as_deref(), Some("ex_roundtrip_1"));
+            assert_eq!(before.allowed_ns, Some(allowed.clone()));
+            id
+        };
+        let hydrated = {
+            let store2 = ApprovalStore::open(&p).unwrap();
+            let am2 = ApprovalManager::new_with_sqlite(Some(store2), None);
+            am2.get_pending(&approval_id)
+                .await
+                .expect("hydrated pending after reopen")
+        };
+        assert_eq!(
+            hydrated.execution_id.as_deref(),
+            Some("ex_roundtrip_1"),
+            "execution_id 应持久化并在 hydrate 还原"
+        );
+        assert_eq!(
+            hydrated.allowed_ns,
+            Some(allowed),
+            "allowed_ns 应持久化并在 hydrate 还原"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

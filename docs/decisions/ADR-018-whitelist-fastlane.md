@@ -90,29 +90,46 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
      `spawn_whitelist_result_notice` 入口的 `fastlane_notify_enabled()` 再控制
      `fastlane_notify` 子开关。
      网关审批判据拆成两个分开命名的小函数（避免有人拿通知判据去做恢复执行）：
-     - 恢复执行判据 `should_resume_gateway_approval(p)`：恢复为基线原样
-       `p.session_id.starts_with("gateway/")`；**不看 `execution_id`**——审批权威表
-       `approvals` / `ApprovalRecord` 没有 `execution_id`（也没有 `allowed_ns`）列，
-       重启后 `hydrate_from_record` 会把 `execution_id` 置回 `None`，只看它会让重启前
-       创建的网关待审批单批准后不再恢复执行（基线 session 前缀判据能命中 restart 单）。
-       批准恢复执行分支使用此判据。
+     - 恢复执行判据 `should_resume_gateway_approval(p)`：`p.execution_id.is_some() ||
+       p.session_id.starts_with("gateway/")`。`execution_id` 与 `allowed_ns` 已落审批
+       权威表（`approvals` 新增 `execution_id` / `allowed_ns_json` 列，重启 hydrate
+       还原），带执行号的网关单（含调用方自定义会话号）批准后都恢复执行；`gateway/`
+       前缀作为补列前旧单的回退判据保留。批准恢复执行分支使用此判据。
      - 通知判据 `is_gateway_approval_notice(p)`：`session_id` 以 `gateway/` 开头，
        或 `execution_id` 存在，二者满足其一即为真（批准与驳回通知均经
        `should_notify_approval_result` 间接使用）。
-     - **既有缺口（本分支不修，另案处理）**。处置路径。给 `approvals` 表补
-       `execution_id` 与 `allowed_ns` 两列，并把恢复执行判据改成看 `execution_id`，
-       可解决第 1 到 3 条。第 4 条与审批表无关，要单独修撤销接口。迁移时注意，
-       补列之前已经存在的待审单执行号为空，要为它们保留前缀回退或先行清理，
-       否则升级重启后旧单批准不会执行。
-       1. 调用方自定义会话号（不以 `gateway/` 开头）的网关审批单，批准后不会恢复执行；
-          基线就是这样，与是否重启无关（重启 hydrate 后仍不恢复）。
-       2. 重启后从审批权威表恢复出来的网关单缺 `allowed_ns` 与 `execution_id`；即使进了
-          恢复执行分支，也会在工具源声明了命名空间时被拒（`allowed_ns` 丢失），执行记录
-          也拿不到终态（`execution_id=None` 无法 `update_status`）。
-       3. 重启后自定义会话号（无 `gateway/` 前缀且 hydrate 后 `execution_id=None`）的单子
-          被驳回时，通知谓词为假，驳回通知发不出。
-       4. 撤销接口不校验操作是否执行过（不检查 `response_json`/执行状态），且先
-          `mark_undone` 标记已撤销后执行反向操作；本分支不修。
+     - 2026-12-17 修复（`feat/approval-execution-trail`）：
+       1. 调用方自定义会话号且带 `execution_id` 的网关审批单批准后恢复执行
+          （此前只看 `gateway/` 前缀，自定义会话号永不恢复）。
+       2. 重启 hydrate 还原 `allowed_ns` 与 `execution_id`，执行期命名空间门控与
+          执行记录终态回写不再丢失。
+       3. 重启后自定义会话号的网关单驳回通知谓词为真。
+       4. 撤销接口：`get_auto_approval` / `list_auto_approvals` 返回 `executed`
+          布尔与 `executed_at`（`executed = executed_at IS NOT NULL OR response_json
+          非空串`；`executed_at` 列沿用上一轮迁移，非本轮新增。升级前旧记录以非空
+          `response_json` 判为执行成功过，但升级前判据只到 JSON-RPC 成功，可能含
+          工具级失败文本；r16 v3 起 `execute_auto_approved` 的 `Ok(text)` 先判
+          `auto_write_result_indicates_failure`：JSON `isError == true` 或
+          `success == false` 视为工具级失败，只打 `warn`（approval_id、tool、错误码
+          或消息前 200 字符，不记整段正文），不写 `response_json` 与 `executed_at`，
+          记录保持无 response 的 `AutoApproved`、`executed=false`）；工具级失败时通知
+          按失败发出、不带撤销路径；HTTP 仍为 200 `status=executed`，网关执行状态仍为
+          `Executed`，工具失败原文在 `result` 字段。工具报失败但可能已产生部分副作用时，
+          记录保持未执行、撤销接口返回 409 `not-executed`，需凭 approval_id 按记录里的
+          `before_state` 人工对账。
+          前置校验用 `executed`（未执行返回 409 `not-executed`）、在途（409
+          `undo-in-progress`）与已撤销（409 `already-undone`），拿到在途守卫后重读
+          记录再校验；先执行逆操作，成功且 `mark_undone` 成功才记 `UndoExecuted`
+          并返回 200；`mark_undone` 失败后重读记录按 `classify_undo_mark_failure`
+          分类：`undone_by` 已有值（并发请求已先完成）返回 409 `already-undone`，
+          记录不存在返回 404 `not-found`，其余（含存储/锁不可用）返回 500
+          `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，detail 写明逆操作
+          已执行但标记失败并补逆操作结果摘要截 300 字符与重读状态/原因，需人工对账）；
+          重读本身失败（存储、锁、SQL）时返回 500 `undo-mark-failed`，不返回 404；
+          逆操作失败
+          记 `UndoFailed` 审计并返回 502 `undo-failed`，记录保持可撤销。
+       5. 弱标记封口：聊天入口 `/api/chat`（与 `/api/chat/stream`）拒绝以 `gateway/`
+          开头的 `session_id`，返回 400 + 错误码 `reserved-session-prefix`。
    - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只来自
      调用方请求的原始参数（动作、车牌，通常为占位符形态）+ 结果摘要 + 参考信息，
      **禁止加入工具返回文本**。失败结果（`NoticeOutcome::Failure { approval_id, execution_id }`）
@@ -194,12 +211,12 @@ handle_tool_execute
      或关闭标记开启，脱敏会被显式停用（与现有出站脱敏同语义）。失败日志走同一个
      脱敏入口，全局脱敏关闭时日志里是错误原文的前 500 字符。
   4. 收件箱为拉取式，非实时触达；失败仅 warn，可观测需查日志/审计。
-  5. 会话号前缀是弱标记。聊天入口 `/api/chat` 的会话号由客户端自选，可以取到
-     `gateway/` 前缀。两条路径要分开看。通知路径还要求总开关开启、mode 为 llm_auto、
-     白名单工具，并且 agent-core 自身的身份被 `fastlane_callers` 命中，通配条目也算
-     命中。名单里不要有任何条目匹配到 agent-core 自身的身份。恢复执行路径只看前缀，
-     不看名单，这是基线既有行为，本分支没有改。根治是两个判据都改看持久化的
-     `execution_id`。
+  5. 会话号前缀是弱标记。2026-12-17 起聊天入口（`/api/chat` 与 `/api/chat/stream`）
+     拒绝 `gateway/` 前缀的会话号（400 `reserved-session-prefix`）；恢复执行判据已改为
+     看持久化的 `execution_id`，`gateway/` 前缀只作为补列前旧单的回退判据保留。
+     通知路径仍要求总开关开启、mode 为 llm_auto、白名单工具，并且 agent-core 自身的
+     身份被 `fastlane_callers` 命中，通配条目也算命中。名单里不要有任何条目匹配到
+     agent-core 自身的身份。
 
 ## Non-Goals
 
@@ -211,16 +228,49 @@ handle_tool_execute
 6. 不改变人工审批流程本身（仅在其终态回发结果通知）。
 7. 不把通知构造与脱敏移进超时保护：同步文件 IO 不受 tokio 超时中断；在途上限（16）
    已把任务堆积封顶，故本轮不动构造/脱敏的位置。
-8. 不修改 `approvals` 表结构补 `execution_id` / `allowed_ns`：该既有缺口另案处理。
-9. 不修改撤销接口“不校验操作是否执行过、先标记后执行”的既有行为：另案处理。
+8. ~~不修改 `approvals` 表结构补 `execution_id` / `allowed_ns`~~：2026-12-17 分支
+   `feat/approval-execution-trail` 已补列并落库（另案处理完成）。
+9. ~~不修改撤销接口“不校验操作是否执行过、先标记后执行”的既有行为~~：2026-12-17
+   分支已改为校验 `executed`（`executed_at` 或非空 `response_json`）/ 在途 / 已撤销，
+   先执行后标记，`mark_undone` 失败返回 500 `undo-mark-failed`（另案处理完成）。
 
 ## Rollback
 
 - 配置回滚：`[gateway_approval].whitelist_fastlane = false`（或删除新增键）立即回到
   原 judge / 人工流程；`fastlane_notify = false` 单独静音通知。
-- 代码回滚：回退本分支即可；未修改数据库 schema、审批表结构或历史存储格式，
-  `execute_auto_approved` 的 `approvals` 记录与 `auto-writes` 撤销接口保持通用。
+- 代码回滚：回退本分支即可；2026-12-17 分支为 `approvals` 表新增 `execution_id` /
+  `allowed_ns_json` / `executed_at` 三列（幂等 ALTER，旧库自动补列），回退代码后多出的
+  列不影响旧代码运行；`execute_auto_approved` 的 `approvals` 记录与 `auto-writes`
+  撤销接口保持通用。
 - 回退前置：相关规则函数单测、网关接线源码断言与通知用例全绿。
+- 升级注意（2026-12-17 v2）：`executed_at` 为可空新增列；`executed` 判据兼容
+  `executed_at` 为空但 `response_json` 非空的旧记录（升级前已执行成功的自动批准仍可撤销）。
+  补列前已存在的网关待审批单（`PendingApproval`）缺少 `allowed_ns`（hydrate 后为 `None`），
+  批准后若走恢复执行可能被命名空间门控拒绝；升级前应清空或重新提交这些旧待审网关单。
+- 升级注意（2026-12-17 v3，二轮审查修正）：**必须**配置 `[dept_ops] investigate_keywords`——
+  `dept_ops` 内置通用关键词已不含任何供应商/企业名，未配置时只提该供应商名（不含
+  联单/整理/归档等通用词）的请求不再被识别为运维取证意图（`is_ops_investigate_intent`
+  为假，相关性门禁不生效）。该注入与 `domain_mode` 一样是进程级 set-once（`OnceLock`），
+  `agent.toml` 热重载不覆盖，修改配置需重启进程才生效（`build_agent` 的重复注入在首次
+  之后为 no-op）。工具级失败不再记为已执行：`execute_auto_approved` 的 `Ok(text)` 若
+  JSON 为 `isError == true` 或 `success == false`，只告警、不写 `response_json` /
+  `executed_at`，记录保持 `AutoApproved` 且 `executed=false`（撤销前置校验 409
+  `not-executed`）；工具级失败时通知按失败发出、不带撤销路径；HTTP 仍为 200
+  `status=executed`，网关执行状态仍为 `Executed`，工具失败原文在 `result` 字段。
+  工具报失败但可能已产生部分副作用时，记录保持未执行、撤销接口返回 409
+  `not-executed`，需凭 approval_id 按记录里的 `before_state` 人工对账。旧记录仍以
+  非空 `response_json` 判定执行成功过，但升级前判据只到
+  JSON-RPC 成功，可能含工具级失败文本。标记撤销失败按重读记录返回三种码：`undone_by`
+  已有值（并发请求已先完成）→ 409 `already-undone`；记录不存在 → 404 `not-found`；
+  其余 → 500 `undo-mark-failed`（`UndoFailed` 审计 detail 与 error 日志补逆操作结果摘要，
+  截 300 字符与重读状态/原因）；重读本身失败（存储、锁、SQL）时返回 500
+  `undo-mark-failed`，不返回 404；500 后记录仍可撤销，直接重试会再次执行逆操作，
+  应先按审计对账。
+  `[direct_fast_tool].companies` 仅含空白项时归一后为空，按未配置处理（直答 fail-closed、
+  启动告警触发）；`set_auto_response` 校验受影响行数为 1。
+- 已知边界（2026-12-17 v2）：在途守卫是进程内 `Mutex<HashSet<String>>`；进程重启
+  落在「逆操作成功」与「标记撤销」之间的窄窗口仍可能重复撤销（多数逆操作幂等，但
+  `add` / `remove` 类逆操作重跑可能造成重复副作用或报错）。
 
 ## References
 
