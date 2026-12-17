@@ -106,14 +106,22 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
        3. 重启后自定义会话号的网关单驳回通知谓词为真。
        4. 撤销接口：`get_auto_approval` / `list_auto_approvals` 返回 `executed`
           布尔与 `executed_at`（`executed = executed_at IS NOT NULL OR response_json
-          非空串`，升级前旧记录只在工具成功时写 `response_json`，仍判为执行成功过，
-          新增 `executed_at` 列）；前置校验用 `executed`（未执行返回 409
-          `not-executed`）、在途（409 `undo-in-progress`）与已撤销（409
-          `already-undone`），拿到在途守卫后重读记录再校验；先执行逆操作，成功且
-          `mark_undone` 成功才记 `UndoExecuted` 并返回 200；`mark_undone` 失败或
-          存储/锁不可用返回 500 `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，
-          detail 写明逆操作已执行但标记失败，需人工对账）；逆操作失败记 `UndoFailed`
-          审计并返回 502 `undo-failed`，记录保持可撤销。
+          非空串`；`executed_at` 列沿用上一轮迁移，非本轮新增。升级前旧记录以非空
+          `response_json` 判为执行成功过，但升级前判据只到 JSON-RPC 成功，可能含
+          工具级失败文本；r16 v3 起 `execute_auto_approved` 的 `Ok(text)` 先判
+          `auto_write_result_indicates_failure`：JSON `isError == true` 或
+          `success == false` 视为工具级失败，只打 `warn`（approval_id、tool、错误码
+          或消息前 200 字符，不记整段正文），不写 `response_json` 与 `executed_at`，
+          记录保持无 response 的 `AutoApproved`、`executed=false`）；
+          前置校验用 `executed`（未执行返回 409 `not-executed`）、在途（409
+          `undo-in-progress`）与已撤销（409 `already-undone`），拿到在途守卫后重读
+          记录再校验；先执行逆操作，成功且 `mark_undone` 成功才记 `UndoExecuted`
+          并返回 200；`mark_undone` 失败后重读记录按 `classify_undo_mark_failure`
+          分类：`undone_by` 已有值（并发请求已先完成）返回 409 `already-undone`，
+          记录不存在返回 404 `not-found`，其余（含存储/锁不可用）返回 500
+          `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，detail 写明逆操作
+          已执行但标记失败并补逆操作结果摘要截 300 字符，需人工对账）；逆操作失败
+          记 `UndoFailed` 审计并返回 502 `undo-failed`，记录保持可撤销。
        5. 弱标记封口：聊天入口 `/api/chat`（与 `/api/chat/stream`）拒绝以 `gateway/`
           开头的 `session_id`，返回 400 + 错误码 `reserved-session-prefix`。
    - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只来自
@@ -233,6 +241,21 @@ handle_tool_execute
   `executed_at` 为空但 `response_json` 非空的旧记录（升级前已执行成功的自动批准仍可撤销）。
   补列前已存在的网关待审批单（`PendingApproval`）缺少 `allowed_ns`（hydrate 后为 `None`），
   批准后若走恢复执行可能被命名空间门控拒绝；升级前应清空或重新提交这些旧待审网关单。
+- 升级注意（2026-12-17 v3，二轮审查修正）：**必须**配置 `[dept_ops] investigate_keywords`——
+  `dept_ops` 内置通用关键词已不含任何供应商/企业名，未配置时只提该供应商名（不含
+  联单/整理/归档等通用词）的请求不再被识别为运维取证意图（`is_ops_investigate_intent`
+  为假，相关性门禁不生效）。该注入与 `domain_mode` 一样是进程级 set-once（`OnceLock`），
+  `agent.toml` 热重载不覆盖，修改配置需重启进程才生效（`build_agent` 的重复注入在首次
+  之后为 no-op）。工具级失败不再记为已执行：`execute_auto_approved` 的 `Ok(text)` 若
+  JSON 为 `isError == true` 或 `success == false`，只告警、不写 `response_json` /
+  `executed_at`，记录保持 `AutoApproved` 且 `executed=false`（撤销前置校验 409
+  `not-executed`）；旧记录仍以非空 `response_json` 判定执行成功过，但升级前判据只到
+  JSON-RPC 成功，可能含工具级失败文本。标记撤销失败按重读记录返回三种码：`undone_by`
+  已有值（并发请求已先完成）→ 409 `already-undone`；记录不存在 → 404 `not-found`；
+  其余 → 500 `undo-mark-failed`（`UndoFailed` 审计 detail 与 error 日志补逆操作结果摘要，
+  截 300 字符）；500 后记录仍可撤销，直接重试会再次执行逆操作，应先按审计对账。
+  `[direct_fast_tool].companies` 仅含空白项时归一后为空，按未配置处理（直答 fail-closed、
+  启动告警触发）；`set_auto_response` 校验受影响行数为 1。
 - 已知边界（2026-12-17 v2）：在途守卫是进程内 `Mutex<HashSet<String>>`；进程重启
   落在「逆操作成功」与「标记撤销」之间的窄窗口仍可能重复撤销（多数逆操作幂等，但
   `add` / `remove` 类逆操作重跑可能造成重复副作用或报错）。
