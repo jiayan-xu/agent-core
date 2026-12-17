@@ -16696,6 +16696,75 @@ mod whitelist_preroute_tests {
         );
     }
 
+    /// B1：companies 为空时直答必须 fail-closed（不能绕过多公司/排除公司门禁）。
+    #[test]
+    fn extract_final_answer_empty_companies_fail_closed() {
+        let tmpl = r#"{"success":true,"answer":"2026年7月，示例公司甲进厂 239 车次，总重 5687.98 吨。"}"#;
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月示例公司甲进厂多少车", &[]).is_none(),
+            "companies 为空时 extract_final_answer 必须返回 None"
+        );
+        let companies = vec!["示例公司甲".to_string()];
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月示例公司甲进厂多少车", &companies).is_some(),
+            "配置了名单时仍可正常直答"
+        );
+    }
+
+    /// B2：名单 trim/去重/最长匹配，短名与包含它的全名同时配置时单公司只算一次命中。
+    #[test]
+    fn direct_fast_tool_company_list_normalization_and_longest_match() {
+        let companies: Vec<String> = vec![
+            "  示例公司甲  ".to_string(),
+            "示例公司甲".to_string(),
+            "示例公司甲有限公司".to_string(),
+            "".to_string(),
+            "   ".to_string(),
+        ];
+        let (tool, args) = AgentCore::direct_fast_tool(
+            "列出示例公司甲有限公司的白名单车辆：总数量，以及前5辆车牌和固废种类。",
+            &companies,
+        )
+        .expect("重叠名单只应算一次最长命中并路由 query_whitelist");
+        assert_eq!(tool, "query_whitelist");
+        assert_eq!(args["company"], "示例公司甲有限公司");
+        let (tool, args) = AgentCore::direct_fast_tool(
+            "列出示例公司甲公司的白名单车辆：总数量",
+            &companies,
+        )
+        .expect("带空白与重复条目 trim/去重后应命中短名");
+        assert_eq!(tool, "query_whitelist");
+        assert_eq!(args["company"], "示例公司甲");
+    }
+
+    /// B2：extract_final_answer 共享同一名单归一与最长匹配逻辑。
+    #[test]
+    fn extract_final_answer_company_list_normalization_and_longest_match() {
+        let companies: Vec<String> = vec![
+            " 示例公司甲 ".to_string(),
+            "示例公司甲".to_string(),
+            "示例公司甲有限公司".to_string(),
+            "示例公司丙".to_string(),
+        ];
+        let tmpl = r#"{"success":true,"answer":"2026年7月，示例公司甲进厂 239 车次，总重 5687.98 吨。"}"#;
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月示例公司甲有限公司进厂多少车", &companies)
+                .is_some(),
+            "全名命中时不应把包含的短名再计一次导致误判多公司"
+        );
+        let spaced = vec![" 示例公司甲 ".to_string()];
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月去除示例公司甲后进厂多少车", &spaced)
+                .is_none(),
+            "带空白名单项 trim 后命中应触发排除公司门禁"
+        );
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月去除示例公司丙后进厂多少车", &companies)
+                .is_none(),
+            "排除问法仍拦截"
+        );
+    }
+
     #[test]
     fn render_rows_table_gating() {
         // rows≥2 → Markdown 表格（列头 + 分隔 + 数据行）
