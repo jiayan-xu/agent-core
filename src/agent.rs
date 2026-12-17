@@ -16739,6 +16739,17 @@ mod whitelist_preroute_tests {
         );
     }
 
+    /// B-1（r16 v3）：名单只含空白项时归一后为空，必须与空名单同等 fail-closed。
+    #[test]
+    fn extract_final_answer_whitespace_only_companies_fail_closed() {
+        let tmpl = r#"{"success":true,"answer":"2026年7月，示例公司甲进厂 239 车次，总重 5687.98 吨。"}"#;
+        let blank: Vec<String> = vec!["".to_string(), "   ".to_string(), "\t".to_string()];
+        assert!(
+            AgentCore::extract_final_answer(tmpl, "7月示例公司甲进厂多少车", &blank).is_none(),
+            "名单仅含空白项时归一为空，extract_final_answer 必须返回 None"
+        );
+    }
+
     /// B2：名单 trim/去重/最长匹配，短名与包含它的全名同时配置时单公司只算一次命中。
     #[test]
     fn direct_fast_tool_company_list_normalization_and_longest_match() {
