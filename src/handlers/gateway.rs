@@ -555,17 +555,30 @@ async fn execute_auto_approved(
     })
     .to_string();
     if let Some(store) = agent.approval_manager.sqlite_store() {
-        if let Ok(g) = store.lock() {
-            let _ = g.insert_auto_approval(
-                &approval_id,
-                &session_id,
-                &caller,
-                &tool,
-                &serde_json::to_string(&arguments).unwrap_or_default(),
-                &verdict.reason,
-                &judge_meta,
-                before_json.as_deref(),
-            );
+        match store.lock() {
+            Ok(g) => {
+                if let Err(e) = g.insert_auto_approval(
+                    &approval_id,
+                    &session_id,
+                    &caller,
+                    &tool,
+                    &serde_json::to_string(&arguments).unwrap_or_default(),
+                    &verdict.reason,
+                    &judge_meta,
+                    before_json.as_deref(),
+                ) {
+                    tracing::error!(
+                        approval_id = %approval_id,
+                        error = %e,
+                        "自动批准记录写入审批权威表失败"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                approval_id = %approval_id,
+                error = %e,
+                "审批权威表锁不可用，自动批准记录未写入"
+            ),
         }
     }
     agent
@@ -611,19 +624,32 @@ async fn execute_auto_approved(
     match &result {
         Ok(text) => {
             if let Some(store) = agent.approval_manager.sqlite_store() {
-                if let Ok(g) = store.lock() {
-                    let _ = g.set_auto_response(
-                        &approval_id,
-                        &text.chars().take(4000).collect::<String>(),
-                    );
-                    // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
-                    if let Err(e) = g.mark_auto_executed(&approval_id) {
-                        tracing::warn!(
-                            approval_id = %approval_id,
-                            error = %e,
-                            "自动批准记录写 executed_at 失败"
-                        );
+                match store.lock() {
+                    Ok(g) => {
+                        if let Err(e) = g.set_auto_response(
+                            &approval_id,
+                            &text.chars().take(4000).collect::<String>(),
+                        ) {
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                error = %e,
+                                "自动批准记录写 response 失败"
+                            );
+                        }
+                        // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
+                        if let Err(e) = g.mark_auto_executed(&approval_id) {
+                            tracing::error!(
+                                approval_id = %approval_id,
+                                error = %e,
+                                "自动批准记录写 executed_at 失败"
+                            );
+                        }
                     }
+                    Err(e) => tracing::error!(
+                        approval_id = %approval_id,
+                        error = %e,
+                        "审批权威表锁不可用，自动批准执行结果未回填"
+                    ),
                 }
             }
             agent_core::gateway::update_status(
@@ -1046,7 +1072,8 @@ impl Drop for UndoInFlightGuard {
 }
 
 /// 撤销前置校验（纯函数）：放行或返回 (状态码, 错误码, 文案)。
-/// executed_at 为空 → 409 not-executed；已撤销 → 409 already-undone；
+/// executed != true → 409 not-executed（`executed` 由存储层按 executed_at 或非空
+/// response_json 计算，兼容升级前旧记录）；已撤销 → 409 already-undone；
 /// 在途 → 409 undo-in-progress。
 pub(crate) fn check_auto_write_undo(
     rec: &serde_json::Value,
@@ -1062,7 +1089,7 @@ pub(crate) fn check_auto_write_undo(
             "该操作正在撤销中，请稍后重试",
         ));
     }
-    if rec.get("executed_at").and_then(|x| x.as_f64()).is_none() {
+    if rec.get("executed").and_then(|x| x.as_bool()) != Some(true) {
         return Err((
             StatusCode::CONFLICT,
             "not-executed",
@@ -1070,6 +1097,17 @@ pub(crate) fn check_auto_write_undo(
         ));
     }
     Ok(())
+}
+
+fn read_auto_approval(
+    agent: &agent_core::agent::AgentCore,
+    approval_id: &str,
+) -> Option<serde_json::Value> {
+    agent
+        .approval_manager
+        .sqlite_store()
+        .and_then(|s| s.lock().ok())
+        .and_then(|s| s.get_auto_approval(approval_id))
 }
 
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
@@ -1085,11 +1123,7 @@ pub(crate) async fn handle_auto_write_undo(
             None => return err_json(StatusCode::SERVICE_UNAVAILABLE, "agent-not-ready", "agent 未就绪"),
         }
     };
-    let rec = agent
-        .approval_manager
-        .sqlite_store()
-        .and_then(|s| s.lock().ok())
-        .and_then(|s| s.get_auto_approval(&approval_id));
+    let rec = read_auto_approval(&agent, &approval_id);
     let Some(rec) = rec else {
         return err_json(StatusCode::NOT_FOUND, "not-found", "自动批准记录不存在");
     };
@@ -1101,9 +1135,22 @@ pub(crate) async fn handle_auto_write_undo(
             return err_json(StatusCode::FORBIDDEN, "not-owner", "只能撤销自己的自动批准记录");
         }
     }
-    // 在途登记 + 前置校验纯函数（未执行 / 已撤销 / 在途一律 409）。
+    // 在途登记 + 拿到守卫后重新读取记录再做前置校验（修先读后拿守卫的竞态）；
+    // 未执行 / 已撤销 / 在途一律 409。
     // 守卫为本函数内局部变量：成功、失败、提前返回都经 Drop 移除在途标记。
     let flight_guard = UndoInFlightGuard::try_acquire(&approval_id);
+    let rec = match read_auto_approval(&agent, &approval_id) {
+        Some(r) => r,
+        None => {
+            return err_json(StatusCode::NOT_FOUND, "not-found", "自动批准记录不存在")
+        }
+    };
+    if !is_admin {
+        let owner = rec.get("agent_id").and_then(|a| a.as_str()).unwrap_or("");
+        if owner != auth.agent_id {
+            return err_json(StatusCode::FORBIDDEN, "not-owner", "只能撤销自己的自动批准记录");
+        }
+    }
     if let Err((status, code, msg)) =
         check_auto_write_undo(&rec, flight_guard.is_none())
     {
@@ -1134,15 +1181,42 @@ pub(crate) async fn handle_auto_write_undo(
         .collect();
     match result {
         Ok(text) => {
-            // 标记撤销（原子：重复点击第二次会 409）
-            if let Some(store) = agent.approval_manager.sqlite_store() {
-                if let Ok(g) = store.lock() {
-                    if let Err(e) =
-                        g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id))
-                    {
-                        return err_json(StatusCode::CONFLICT, "already-undone", &e);
-                    }
-                }
+            // 逆操作已执行成功；必须成功标记撤销才算完成。存储/锁不可用或
+            // mark_undone 返回错误（含并发/已标记）→ 500 undo-mark-failed，
+            // 打 error 日志并记 UndoFailed 审计（detail 写明逆操作已执行但标记失败，
+            // 便于人工对账）；不得返回 200。
+            let mark_result: Result<(), String> = match agent.approval_manager.sqlite_store() {
+                Some(store) => match store.lock() {
+                    Ok(g) => g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)),
+                    Err(e) => Err(format!("approval store lock unavailable: {}", e)),
+                },
+                None => Err("approval store unavailable".to_string()),
+            };
+            if let Err(e) = mark_result {
+                tracing::error!(
+                    approval_id = %approval_id,
+                    tool = %tool,
+                    error = %e,
+                    "逆操作已执行成功但标记撤销失败（需人工对账）"
+                );
+                agent
+                    .audit_logger
+                    .record_event(agent_core::audit::AuditEvent {
+                        ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                        trace_id: agent_core::audit::new_trace_id(),
+                        agent_id: auth.agent_id.clone(),
+                        session_id: None,
+                        event_type: agent_core::audit::AuditEventType::UndoFailed,
+                        detail: format!(
+                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） err={}",
+                            approval_id,
+                            tool,
+                            undo_args_summary,
+                            e.chars().take(300).collect::<String>()
+                        ),
+                    })
+                    .await;
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-mark-failed", &e);
             }
             agent
                 .audit_logger
@@ -1459,14 +1533,16 @@ mod tests {
         let ok_rec = serde_json::json!({
             "approval_id": "auto_ok",
             "undone_by": null,
-            "executed_at": 1700000000.0
+            "executed_at": 1700000000.0,
+            "executed": true
         });
         assert_eq!(super::check_auto_write_undo(&ok_rec, false), Ok(()));
 
         let not_exec = serde_json::json!({
             "approval_id": "auto_noexec",
             "undone_by": null,
-            "executed_at": null
+            "executed_at": null,
+            "executed": false
         });
         assert_eq!(
             super::check_auto_write_undo(&not_exec, false),
@@ -1480,7 +1556,8 @@ mod tests {
         let undone = serde_json::json!({
             "approval_id": "auto_done",
             "undone_by": "undo-ref:auto_done",
-            "executed_at": 1700000000.0
+            "executed_at": 1700000000.0,
+            "executed": true
         });
         assert_eq!(
             super::check_auto_write_undo(&undone, false),
