@@ -95,6 +95,9 @@ pub(crate) struct Config {
     /// 分级审批（落 [gateway_approval]，缺省 human_all=现状全人工）
     #[serde(default)]
     pub(crate) gateway_approval: Option<agent_core::gateway_approval::GatewayApprovalConfig>,
+    /// 确定性业务工具快速通道（落 [direct_fast_tool]，缺省空表：公司维度不命中）
+    #[serde(default)]
+    pub(crate) direct_fast_tool: agent_core::agent::DirectFastToolConfig,
     /// P2 服务编排（落 `[[services]]` 表）。缺省空表 = 不接管任何服务，零行为变化。
     /// 该表放在 agent.toml 里（已 gitignore），可写本机绝对路径与端口。
     #[serde(default)]

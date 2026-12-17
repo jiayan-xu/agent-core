@@ -1728,6 +1728,7 @@ pub(crate) async fn build_agent(
         meta_evolution: config.meta_evolution.clone().unwrap_or_default(),
         safety: safety_cfg,
         gateway_approval: config.gateway_approval.clone().unwrap_or_default(),
+        direct_fast_tool: config.direct_fast_tool.clone(),
         features: config.features.clone(),
         lats: config.lats.clone(),
         multiagent: config.multiagent.clone(),
