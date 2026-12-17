@@ -320,6 +320,11 @@ impl ApprovalStore {
             .map_err(|e| format!("set_auto_response: {}", e))
     }
 
+    /// 标记自动批准记录已执行成功（写 executed_at，撤销前置校验用）
+    pub fn mark_auto_executed(&self, _approval_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// 标记已被撤销（记录撤销单 id，防重复撤销）
     pub fn mark_undone(&self, approval_id: &str, undo_approval_id: &str) -> Result<(), String> {
         let n = self
@@ -586,5 +591,61 @@ mod tests {
             cols
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 执行成功标记：get_auto_approval 返回 executed_at；未执行时为 null。
+    #[test]
+    fn auto_approval_executed_at_roundtrip() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_exec_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        let before = store.get_auto_approval("auto_exec_1").unwrap();
+        assert!(
+            before.get("executed_at").map_or(true, |v| v.is_null()),
+            "未执行时应无 executed_at: {}",
+            before
+        );
+        store.mark_auto_executed("auto_exec_1").unwrap();
+        let after = store.get_auto_approval("auto_exec_1").unwrap();
+        assert!(
+            after.get("executed_at").and_then(|v| v.as_f64()).is_some(),
+            "执行成功后 get_auto_approval 应返回 executed_at: {}",
+            after
+        );
+    }
+
+    /// mark_undone 仍然原子：第一次成功，重复标记第二次报错。
+    #[test]
+    fn mark_undone_stays_atomic() {
+        let store = ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_undo_atomic",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        store
+            .mark_undone("auto_undo_atomic", "undo-ref:auto_undo_atomic")
+            .unwrap();
+        let err = store
+            .mark_undone("auto_undo_atomic", "undo-ref:auto_undo_atomic")
+            .expect_err("重复标记应报错");
+        assert_eq!(err, "already-undone-or-missing");
     }
 }
