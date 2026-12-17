@@ -210,6 +210,15 @@ impl AgentIdentity {
     }
 }
 
+/// 确定性业务工具快速通道配置（agent.toml `[direct_fast_tool]`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DirectFastToolConfig {
+    /// 「白名单清单」问法可识别的企业简称名单（精确子串匹配，恰好命中一个才路由
+    /// query_whitelist；空表时公司维度不命中，回退 nl_query）。示例见 agent.toml.example。
+    #[serde(default)]
+    pub companies: Vec<String>,
+}
+
 /// Agent 配置
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -250,6 +259,8 @@ pub struct AgentConfig {
     pub safety: crate::meta_evolve::SafetyConfig,
     /// 分级审批（2026-09-03）：llm_auto 启用 LLM judge 自动批准区；缺省 human_all=现状
     pub gateway_approval: crate::gateway_approval::GatewayApprovalConfig,
+    /// 确定性业务工具快速通道配置（`[direct_fast_tool]`）：企业简称名单（缺省空表）
+    pub direct_fast_tool: DirectFastToolConfig,
     /// HY3 1.3：三大项热路径接线开关（默认全 OFF；G 门未复验前不得开启）
     /// 注：AgentConfig 本身不 derive serde（由代码从 Config 构造），TOML 默认值
     /// 在 main.rs 的 `Config` 上处理，此处无需 `#[serde(default)]`。
@@ -4928,7 +4939,7 @@ impl AgentCore {
     /// 「按公司排名/指定车牌/白名单/异常检查」经常答错维度（全部回退成
     /// 「按固废种类统计」）。这里先把语义明确的问法直接映射到对应的
     /// 确定性工具，命中才走快速通道，未命中回退原 nl_query 路径。
-    fn direct_fast_tool(message: &str) -> Option<(String, serde_json::Value)> {
+    fn direct_fast_tool(message: &str, _companies: &[String]) -> Option<(String, serde_json::Value)> {
         // 与 privacy::PROVINCES 共享同一省份表（31 个），避免两处分叉
         const PLATE_PROVINCES: &str = crate::privacy::PROVINCES;
         const COMPANIES: &[&str] = &[
@@ -6482,7 +6493,10 @@ impl AgentCore {
         if is_easy_query || Self::is_analysis_query(message) {
             let fast_intent = Self::classify_intent(message);
             if fast_intent.data_query && !fast_intent.attachment {
-                let direct = Self::direct_fast_tool(message);
+                let direct = Self::direct_fast_tool(
+                    message,
+                    &self.config.direct_fast_tool.companies,
+                );
                 if let Some((tool, tool_args)) = direct {
                     match self
                         .call_tool_routed(&tool, &self.persona_for_session(session_id), &tool_args, allowed_ns, trace_id, Some(session_id))
@@ -16554,67 +16568,73 @@ mod whitelist_preroute_tests {
 
     #[test]
     fn direct_fast_tool_routing() {
+        let companies: Vec<String> = vec![
+            "示例公司甲".to_string(),
+            "示例公司乙".to_string(),
+            "示例环境科技有限公司".to_string(),
+        ];
+        let dft = |msg: &str| AgentCore::direct_fast_tool(msg, &companies);
         // 指定车牌 → query_vehicle（默认 30 天 / 解析 15 天）
-        let (tool, args) = AgentCore::direct_fast_tool("查询车牌 苏A10002 最近30天的进厂记录：总条数和最近一次进厂日期。").expect("应命中");
+        let (tool, args) = dft("查询车牌 苏B12345 最近30天的进厂记录：总条数和最近一次进厂日期。").expect("应命中");
         assert_eq!(tool, "query_vehicle");
-        assert_eq!(args["plate"], "苏A10002");
+        assert_eq!(args["plate"], "苏B12345");
         assert_eq!(args["days"], 30);
-        let (tool, args) = AgentCore::direct_fast_tool("查苏A10005近15天进厂记录").expect("应命中");
+        let (tool, args) = dft("查苏B123456近15天进厂记录").expect("应命中");
         assert_eq!(tool, "query_vehicle");
         assert_eq!(args["days"], 15);
         // 月度汇总 → query_monthly_stats（带年份 / 不带年份用当前年）
-        let (tool, args) = AgentCore::direct_fast_tool("查询2026年7月固废运营台进厂统计汇总：总车次、总重量，以及各公司车次排名前三。").expect("应命中");
+        let (tool, args) = dft("查询2026年7月固废运营台进厂统计汇总：总车次、总重量，以及各公司车次排名前三。").expect("应命中");
         assert_eq!(tool, "query_monthly_stats");
         assert_eq!(args["year"], 2026);
         assert_eq!(args["month"], 7);
-        let (tool, args) = AgentCore::direct_fast_tool("统计7月总车次和总重量").expect("应命中");
+        let (tool, args) = dft("统计7月总车次和总重量").expect("应命中");
         assert_eq!(tool, "query_monthly_stats");
         assert_eq!(args["month"], 7);
         // 白名单清单 → query_whitelist
-        let (tool, args) = AgentCore::direct_fast_tool("列出天越公司的白名单车辆：总数量，以及前5辆车牌和固废种类。").expect("应命中");
+        let (tool, args) = dft("列出示例公司甲公司的白名单车辆：总数量，以及前5辆车牌和固废种类。").expect("应命中");
         assert_eq!(tool, "query_whitelist");
-        assert_eq!(args["company"], "天越");
+        assert_eq!(args["company"], "示例公司甲");
         // 昨日概况 → query_yesterday
-        let (tool, _) = AgentCore::direct_fast_tool("用 query_yesterday 工具查询昨天(2026-08-16)固废运营台的进厂概况").expect("应命中");
+        let (tool, _) = dft("用 query_yesterday 工具查询昨天(2026-08-16)固废运营台的进厂概况").expect("应命中");
         assert_eq!(tool, "query_yesterday");
         // 异常检查 → explain_anomaly
-        let (tool, args) = AgentCore::direct_fast_tool("用 explain_anomaly 工具检查2026-08-16 这一天固废运营台的数据异常").expect("应命中");
+        let (tool, args) = dft("用 explain_anomaly 工具检查2026-08-16 这一天固废运营台的数据异常").expect("应命中");
         assert_eq!(tool, "explain_anomaly");
         assert_eq!(args["date_str"], "2026-08-16");
         // 未命中：模糊分析问法回退 nl_query
-        assert!(AgentCore::direct_fast_tool("分析最近固废数据的异常趋势").is_none());
-        // 非法车牌（数字开头 / 尾部过短或过长拼接串）不得当作车牌路由
-        assert!(AgentCore::direct_fast_tool("查苏12345近30天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("查苏A1234近30天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("查苏A10002123近30天进厂记录").is_none());
+        assert!(dft("分析最近固废数据的异常趋势").is_none());
+        // 非法车牌（缺字母 / 尾部过短或过长拼接串）不得当作车牌路由
+        assert!(dft("查苏12345近30天进厂记录").is_none());
+        assert!(dft("查苏B1234近30天进厂记录").is_none());
+        assert!(dft("查苏B12345678近30天进厂记录").is_none());
         // 复合时间范围回退 nl_query，避免只查一半
-        assert!(AgentCore::direct_fast_tool("昨天和今天的进厂概况").is_none());
-        assert!(AgentCore::direct_fast_tool("昨天和前天进厂概况").is_none());
-        assert!(AgentCore::direct_fast_tool("统计7月到8月总车次").is_none());
-        assert!(AgentCore::direct_fast_tool("2026年1月以后统计汇总").is_none());
+        assert!(dft("昨天和今天的进厂概况").is_none());
+        assert!(dft("昨天和前天进厂概况").is_none());
+        assert!(dft("统计7月到8月总车次").is_none());
+        assert!(dft("2026年1月以后统计汇总").is_none());
         // 非 N 天窗口 / 车牌+日/月范围 / 车牌+异常 / 前天等 一律回退
-        assert!(AgentCore::direct_fast_tool("苏A10002近一年进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏A10002昨天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏A100027月进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("苏A100022026-08-16数据异常").is_none());
-        assert!(AgentCore::direct_fast_tool("前天进厂概况").is_none());
+        assert!(dft("苏B12345近一年进厂记录").is_none());
+        assert!(dft("苏B12345昨天进厂记录").is_none());
+        assert!(dft("苏B123457月进厂记录").is_none());
+        assert!(dft("苏B123452026-08-16数据异常").is_none());
+        assert!(dft("前天进厂概况").is_none());
         // 多实体回退 nl_query
-        assert!(AgentCore::direct_fast_tool("苏A12345和苏B67890进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("天越和理文的白名单").is_none());
+        assert!(dft("苏B12345和苏B23456进厂记录").is_none());
+        assert!(dft("示例公司甲和示例公司乙的白名单").is_none());
         // 非法日历日期 / 越界年份不得路由
-        assert!(AgentCore::direct_fast_tool("检查2026-13-45的数据异常").is_none());
-        assert!(AgentCore::direct_fast_tool("1999年7月统计汇总").is_none());
+        assert!(dft("检查2026-13-45的数据异常").is_none());
+        assert!(dft("1999年7月统计汇总").is_none());
         // 白名单 0/多企业、中文窗口、复合数字窗口、开放范围、拼接标识符 全部回退
-        assert!(AgentCore::direct_fast_tool("苏A10002是否在白名单").is_none());
-        assert!(AgentCore::direct_fast_tool("天越和理文的白名单7月统计汇总").is_none());
-        assert!(AgentCore::direct_fast_tool("苏A10002过去一周进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("最近7天到最近15天进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("2026-08-01至今的数据异常").is_none());
-        assert!(AgentCore::direct_fast_tool("ID苏A10002进厂记录").is_none());
+        assert!(dft("苏B12345是否在白名单").is_none());
+        assert!(dft("示例公司甲和示例公司乙的白名单7月统计汇总").is_none());
+        assert!(dft("苏B12345过去一周进厂记录").is_none());
+        assert!(dft("最近7天到最近15天进厂记录").is_none());
+        assert!(dft("2026-08-01至今的数据异常").is_none());
+        assert!(dft("ID苏B12345进厂记录").is_none());
         // 第二意图 / ISO 日期 / 日粒度必须回退，不能只答一半
-        assert!(AgentCore::direct_fast_tool("苏A10002近30天进厂记录和总重量排名").is_none());
-        assert!(AgentCore::direct_fast_tool("苏A10002的2026-08-16进厂记录").is_none());
-        assert!(AgentCore::direct_fast_tool("统计7月5日总车次").is_none());
+        assert!(dft("苏B12345近30天进厂记录和总重量排名").is_none());
+        assert!(dft("苏B12345的2026-08-16进厂记录").is_none());
+        assert!(dft("统计7月5日总车次").is_none());
         // 成功载荷判定：必须齐全 + 无 truthy 错误标记
         assert!(AgentCore::direct_fast_success_like(
             "query_today",
@@ -16640,6 +16660,37 @@ mod whitelist_preroute_tests {
             "query_today",
             r#"{"date":"2026-08-17","total_vehicles":null}"#,
         ));
+    }
+
+    /// 公司维度由配置名单驱动：名单为空 / 未包含该简称时不命中，回退 nl_query。
+    #[test]
+    fn direct_fast_tool_company_dimension_uses_configured_list() {
+        let companies: Vec<String> = vec![
+            "示例公司甲".to_string(),
+            "示例环境科技有限公司".to_string(),
+        ];
+        let (tool, args) = AgentCore::direct_fast_tool(
+            "列出示例公司甲公司的白名单车辆：总数量，以及前5辆车牌和固废种类。",
+            &companies,
+        )
+        .expect("配置名单命中应路由 query_whitelist");
+        assert_eq!(tool, "query_whitelist");
+        assert_eq!(args["company"], "示例公司甲");
+
+        assert!(
+            AgentCore::direct_fast_tool(
+                "列出示例公司甲公司的白名单车辆：总数量，以及前5辆车牌和固废种类。",
+                &[],
+            )
+            .is_none(),
+            "companies 为空时公司维度不得命中，应回退 nl_query"
+        );
+
+        let other: Vec<String> = vec!["示例环境科技有限公司".to_string()];
+        assert!(
+            AgentCore::direct_fast_tool("列出示例公司甲公司的白名单车辆", &other).is_none(),
+            "名单未包含该企业简称时不得命中"
+        );
     }
 
     #[test]
