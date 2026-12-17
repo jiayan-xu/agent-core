@@ -755,6 +755,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn undo_failed_event_type_roundtrip() {
+        assert_eq!(AuditEventType::UndoFailed.as_str(), "undo_failed");
+        assert_eq!(
+            AuditEventType::from_str("undo_failed"),
+            Some(AuditEventType::UndoFailed)
+        );
+    }
+
     /// 本机回环临时端口上的延迟假 MCP 服务：对每个请求先睡 `delay` 再回成功响应。
     /// 用于证明审计的远程上报不阻塞调用方（延迟假 memoria）。
     fn spawn_delayed_mcp(delay: std::time::Duration) -> String {
