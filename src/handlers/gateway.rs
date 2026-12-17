@@ -602,15 +602,25 @@ fn record_auto_write_result(
     }
 }
 
-/// 红灯最小桩（修复提交按工具级失败载荷分类通知）。
+/// 自动批准调用返回后的通知类别（纯函数）：工具级失败载荷按 Failure 发且不带撤销路径
+/// （撤销接口对未执行记录返回 409 not-executed，不能误导调用方去点撤销），
+/// 其余（成功载荷与非 JSON 文本）按 Success 发并附撤销路径。
 fn auto_write_notice_outcome(
-    _text: &str,
+    text: &str,
     approval_id: String,
-    _execution_id: Option<String>,
+    execution_id: Option<String>,
 ) -> NoticeOutcome {
-    NoticeOutcome::Success {
-        approval_id,
-        undo_path: None,
+    if auto_write_result_indicates_failure(text) {
+        NoticeOutcome::Failure {
+            approval_id,
+            execution_id,
+        }
+    } else {
+        let undo_path = Some(format!("/api/tool/auto-writes/{}/undo", approval_id));
+        NoticeOutcome::Success {
+            approval_id,
+            undo_path,
+        }
     }
 }
 
@@ -736,13 +746,11 @@ async fn execute_auto_approved(
                     agent.config.gateway_approval.clone(),
                     caller.clone(),
                     arguments.clone(),
-                    NoticeOutcome::Success {
-                        approval_id: approval_id.clone(),
-                        undo_path: Some(format!(
-                            "/api/tool/auto-writes/{}/undo",
-                            approval_id
-                        )),
-                    },
+                    auto_write_notice_outcome(
+                        text,
+                        approval_id.clone(),
+                        Some(execution_id.clone()),
+                    ),
                 );
             }
             (
