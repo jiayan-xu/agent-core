@@ -143,6 +143,14 @@ log_origin = true
 [direct_fast_tool]
 companies = ["示例公司甲", "示例公司乙", "示例环境科技有限公司"]
 
+# ── 部门运维意图关键词（dept_ops）──────────────────────────────────────
+# 固废运维取证门禁（is_ops_investigate_intent）在通用关键词（联单/整理/文件夹/
+# 归档/放入/放错/归类/目录/未识别/自动整理等）之外，额外匹配这里列出的关键词
+# （通常填企业/供应商简称，trim 后非空生效）。留空 = 只用通用关键词。
+# 示例值为合成词，请按部署企业配置。
+[dept_ops]
+investigate_keywords = ["示例公司乙", "示例供应商甲"]
+
 # ── Memoria 服务写入封存名单（与上方 write_deny_ns 保持一致）──────────
 # agent.toml 的 [[services]] 中 key = "mem" 的 env 追加：
 #   MEMORIA_WRITE_DENY_NS = "agent/user,agent/user/user/user"
