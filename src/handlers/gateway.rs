@@ -523,9 +523,83 @@ async fn capture_before_state(
     }))
 }
 
-/// 红灯最小桩：工具返回文本是否表示工具级失败（修复提交实现）。
-fn auto_write_result_indicates_failure(_text: &str) -> bool {
-    false
+/// 工具返回文本是否表示工具级失败：JSON-RPC 顶层 Ok 只说明调用成功，
+/// 工具业务结果里的 `isError == true` 或 `success == false` 视为失败；
+/// 非 JSON 文本与其他形状一律按非失败处理（保持既有路径）。
+fn auto_write_result_indicates_failure(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    obj.get("isError").and_then(|x| x.as_bool()) == Some(true)
+        || obj.get("success").and_then(|x| x.as_bool()) == Some(false)
+}
+
+/// 失败载荷的日志摘要：只取错误码/消息字段的前 200 字符，不落整段正文。
+fn auto_write_failure_detail(text: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return String::new();
+    };
+    let pick = |key: &str| -> Option<String> {
+        let field = v.get(key)?;
+        match field {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            serde_json::Value::Object(o) => o
+                .get("code")
+                .and_then(|x| x.as_str())
+                .or_else(|| o.get("message").and_then(|x| x.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            _ => None,
+        }
+    };
+    ["code", "error", "message"]
+        .iter()
+        .find_map(|k| pick(k))
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// 回填自动批准工具结果：成功载荷写 response_json 并标 executed_at；
+/// 工具级失败载荷只告警、不写两列（记录保持无 response 的 AutoApproved，executed=false）。
+fn record_auto_write_result(
+    store: &agent_core::approval_store::ApprovalStore,
+    approval_id: &str,
+    tool: &str,
+    text: &str,
+) {
+    if auto_write_result_indicates_failure(text) {
+        let detail = auto_write_failure_detail(text);
+        tracing::warn!(
+            approval_id = %approval_id,
+            tool = %tool,
+            detail = %detail,
+            "自动批准工具返回失败载荷，未写 response_json/executed_at（保持未执行）"
+        );
+        return;
+    }
+    if let Err(e) = store.set_auto_response(
+        approval_id,
+        &text.chars().take(4000).collect::<String>(),
+    ) {
+        tracing::error!(
+            approval_id = %approval_id,
+            error = %e,
+            "自动批准记录写 response 失败"
+        );
+    }
+    // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
+    if let Err(e) = store.mark_auto_executed(approval_id) {
+        tracing::error!(
+            approval_id = %approval_id,
+            error = %e,
+            "自动批准记录写 executed_at 失败"
+        );
+    }
 }
 
 /// 自动批准执行路径：权威表记录（AutoApproved + before_state + judge 元数据）
@@ -630,26 +704,7 @@ async fn execute_auto_approved(
         Ok(text) => {
             if let Some(store) = agent.approval_manager.sqlite_store() {
                 match store.lock() {
-                    Ok(g) => {
-                        if let Err(e) = g.set_auto_response(
-                            &approval_id,
-                            &text.chars().take(4000).collect::<String>(),
-                        ) {
-                            tracing::error!(
-                                approval_id = %approval_id,
-                                error = %e,
-                                "自动批准记录写 response 失败"
-                            );
-                        }
-                        // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
-                        if let Err(e) = g.mark_auto_executed(&approval_id) {
-                            tracing::error!(
-                                approval_id = %approval_id,
-                                error = %e,
-                                "自动批准记录写 executed_at 失败"
-                            );
-                        }
-                    }
+                    Ok(g) => record_auto_write_result(&g, &approval_id, &tool, text),
                     Err(e) => tracing::error!(
                         approval_id = %approval_id,
                         error = %e,
@@ -1643,6 +1698,54 @@ mod tests {
         assert!(
             !super::auto_write_result_indicates_failure("纯文本成功回执"),
             "非 JSON 文本不判失败"
+        );
+    }
+
+    /// A-1（r16 v3）：工具级失败载荷只告警不落库，记录保持 executed=false（不可撤销）。
+    #[test]
+    fn auto_write_result_failure_payload_leaves_executed_false() {
+        let store = agent_core::approval_store::ApprovalStore::open_memory().unwrap();
+        store
+            .insert_auto_approval(
+                "auto_tool_fail_1",
+                "gateway/u_test01",
+                "示例同事",
+                "manage_whitelist",
+                r#"{"action":"add","plate":"苏B12345"}"#,
+                "规则快速通道",
+                "{}",
+                Some(r#"{"before":true}"#),
+            )
+            .unwrap();
+        super::record_auto_write_result(
+            &store,
+            "auto_tool_fail_1",
+            "manage_whitelist",
+            r#"{"isError":true,"message":"工具级失败"}"#,
+        );
+        let rec = store
+            .get_auto_approval("auto_tool_fail_1")
+            .expect("应取到记录");
+        assert_eq!(
+            rec.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "只走失败分支时 executed 必须仍为 false: {}",
+            rec
+        );
+        assert!(
+            rec.get("executed_at").map_or(true, |v| v.is_null()),
+            "失败分支不得写 executed_at: {}",
+            rec
+        );
+        let listed = store.list_auto_approvals(10);
+        let row = listed
+            .iter()
+            .find(|r| r.get("approval_id").and_then(|v| v.as_str()) == Some("auto_tool_fail_1"))
+            .expect("列表应包含记录");
+        assert!(
+            row.get("response").map_or(true, |v| v.is_null()),
+            "失败分支不得写 response_json: {}",
+            row
         );
     }
 
