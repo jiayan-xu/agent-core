@@ -104,10 +104,16 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
        2. 重启 hydrate 还原 `allowed_ns` 与 `execution_id`，执行期命名空间门控与
           执行记录终态回写不再丢失。
        3. 重启后自定义会话号的网关单驳回通知谓词为真。
-       4. 撤销接口校验 `executed_at`（未执行返回 409 `not-executed`）、在途
-          （409 `undo-in-progress`）与已撤销（409 `already-undone`）；先执行逆操作，
-          成功才 `mark_undone` 并返回 200；失败记 `UndoFailed` 审计并返回
-          502 `undo-failed`，记录保持可撤销。
+       4. 撤销接口：`get_auto_approval` / `list_auto_approvals` 返回 `executed`
+          布尔与 `executed_at`（`executed = executed_at IS NOT NULL OR response_json
+          非空串`，升级前旧记录只在工具成功时写 `response_json`，仍判为执行成功过，
+          新增 `executed_at` 列）；前置校验用 `executed`（未执行返回 409
+          `not-executed`）、在途（409 `undo-in-progress`）与已撤销（409
+          `already-undone`），拿到在途守卫后重读记录再校验；先执行逆操作，成功且
+          `mark_undone` 成功才记 `UndoExecuted` 并返回 200；`mark_undone` 失败或
+          存储/锁不可用返回 500 `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，
+          detail 写明逆操作已执行但标记失败，需人工对账）；逆操作失败记 `UndoFailed`
+          审计并返回 502 `undo-failed`，记录保持可撤销。
        5. 弱标记封口：聊天入口 `/api/chat`（与 `/api/chat/stream`）拒绝以 `gateway/`
           开头的 `session_id`，返回 400 + 错误码 `reserved-session-prefix`。
    - 通知构造与发送分离：`build_whitelist_notice_with(to, args, outcome, mask)` 的正文只来自
@@ -222,6 +228,13 @@ handle_tool_execute
   列不影响旧代码运行；`execute_auto_approved` 的 `approvals` 记录与 `auto-writes`
   撤销接口保持通用。
 - 回退前置：相关规则函数单测、网关接线源码断言与通知用例全绿。
+- 升级注意（2026-12-17 v2）：`executed_at` 为可空新增列；`executed` 判据兼容
+  `executed_at` 为空但 `response_json` 非空的旧记录（升级前已执行成功的自动批准仍可撤销）。
+  补列前已存在的网关待审批单（`PendingApproval`）缺少 `allowed_ns`（hydrate 后为 `None`），
+  批准后若走恢复执行可能被命名空间门控拒绝；升级前应清空或重新提交这些旧待审网关单。
+- 已知边界（2026-12-17 v2）：在途守卫是进程内 `Mutex<HashSet<String>>`；进程重启
+  落在「逆操作成功」与「标记撤销」之间的窄窗口仍可能重复撤销（多数逆操作幂等，但
+  `add` / `remove` 类逆操作重跑可能造成重复副作用或报错）。
 
 ## References
 
