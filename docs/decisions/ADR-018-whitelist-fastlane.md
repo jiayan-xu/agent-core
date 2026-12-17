@@ -217,7 +217,8 @@ handle_tool_execute
 8. ~~不修改 `approvals` 表结构补 `execution_id` / `allowed_ns`~~：2026-12-17 分支
    `feat/approval-execution-trail` 已补列并落库（另案处理完成）。
 9. ~~不修改撤销接口“不校验操作是否执行过、先标记后执行”的既有行为~~：2026-12-17
-   分支已改为校验 `executed_at` / 在途 / 已撤销，先执行后标记（另案处理完成）。
+   分支已改为校验 `executed`（`executed_at` 或非空 `response_json`）/ 在途 / 已撤销，
+   先执行后标记，`mark_undone` 失败返回 500 `undo-mark-failed`（另案处理完成）。
 
 ## Rollback
 
