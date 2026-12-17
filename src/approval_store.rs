@@ -116,6 +116,7 @@ impl ApprovalStore {
             "undone_by TEXT",
             "execution_id TEXT",
             "allowed_ns_json TEXT",
+            "executed_at REAL",
         ] {
             if let Err(e) = self.conn.execute(&format!("ALTER TABLE approvals ADD COLUMN {}", col), []) {
                 let msg = e.to_string();
@@ -321,8 +322,18 @@ impl ApprovalStore {
     }
 
     /// 标记自动批准记录已执行成功（写 executed_at，撤销前置校验用）
-    pub fn mark_auto_executed(&self, _approval_id: &str) -> Result<(), String> {
-        Ok(())
+    pub fn mark_auto_executed(&self, approval_id: &str) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        self.conn
+            .execute(
+                "UPDATE approvals SET executed_at = ? WHERE approval_id = ? AND status = 'AutoApproved'",
+                params![now, approval_id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("mark_auto_executed: {}", e))
     }
 
     /// 标记已被撤销（记录撤销单 id，防重复撤销）
@@ -373,7 +384,7 @@ impl ApprovalStore {
     /// 取单条自动批准（撤销端点用）
     pub fn get_auto_approval(&self, approval_id: &str) -> Option<serde_json::Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by
+            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at
              FROM approvals WHERE approval_id = ? AND status = 'AutoApproved'",
         )
         .ok()?;
@@ -385,6 +396,7 @@ impl ApprovalStore {
                 "arguments": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "undone_by": r.get::<_, Option<String>>(5).unwrap_or(None),
+                "executed_at": r.get::<_, Option<f64>>(6).unwrap_or(None),
             }))
         })
         .ok()

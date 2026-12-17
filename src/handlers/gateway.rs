@@ -616,6 +616,14 @@ async fn execute_auto_approved(
                         &approval_id,
                         &text.chars().take(4000).collect::<String>(),
                     );
+                    // 成功执行立刻写 executed_at：撤销接口据此校验「执行成功过才可撤销」
+                    if let Err(e) = g.mark_auto_executed(&approval_id) {
+                        tracing::warn!(
+                            approval_id = %approval_id,
+                            error = %e,
+                            "自动批准记录写 executed_at 失败"
+                        );
+                    }
                 }
             }
             agent_core::gateway::update_status(
@@ -999,6 +1007,44 @@ pub(crate) async fn handle_auto_writes_list(
     Json(serde_json::json!({"count": rows.len(), "items": rows})).into_response()
 }
 
+/// 撤销在途集合（进程内，按 approval_id 互斥）。RAII 守卫 Drop 时移除，
+/// 任何返回/异常路径都会释放，不会把记录永久卡在 undo-in-progress。
+static UNDO_IN_FLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn undo_in_flight_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    UNDO_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct UndoInFlightGuard {
+    approval_id: String,
+}
+
+impl UndoInFlightGuard {
+    fn try_acquire(approval_id: &str) -> Option<Self> {
+        let mut set = undo_in_flight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.insert(approval_id.to_string()) {
+            Some(Self {
+                approval_id: approval_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for UndoInFlightGuard {
+    fn drop(&mut self) {
+        let mut set = undo_in_flight_set()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.approval_id);
+    }
+}
+
 /// 撤销前置校验（纯函数）：放行或返回 (状态码, 错误码, 文案)。
 /// executed_at 为空 → 409 not-executed；已撤销 → 409 already-undone；
 /// 在途 → 409 undo-in-progress。
@@ -1006,7 +1052,23 @@ pub(crate) fn check_auto_write_undo(
     rec: &serde_json::Value,
     in_flight: bool,
 ) -> Result<(), (StatusCode, &'static str, &'static str)> {
-    let _ = (rec, in_flight);
+    if rec.get("undone_by").and_then(|x| x.as_str()).is_some() {
+        return Err((StatusCode::CONFLICT, "already-undone", "该操作已被撤销过"));
+    }
+    if in_flight {
+        return Err((
+            StatusCode::CONFLICT,
+            "undo-in-progress",
+            "该操作正在撤销中，请稍后重试",
+        ));
+    }
+    if rec.get("executed_at").and_then(|x| x.as_f64()).is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            "not-executed",
+            "该操作尚未执行成功，无法撤销",
+        ));
+    }
     Ok(())
 }
 
@@ -1039,9 +1101,15 @@ pub(crate) async fn handle_auto_write_undo(
             return err_json(StatusCode::FORBIDDEN, "not-owner", "只能撤销自己的自动批准记录");
         }
     }
-    if rec.get("undone_by").and_then(|x| x.as_str()).is_some() {
-        return err_json(StatusCode::CONFLICT, "already-undone", "该操作已被撤销过");
+    // 在途登记 + 前置校验纯函数（未执行 / 已撤销 / 在途一律 409）。
+    // 守卫为本函数内局部变量：成功、失败、提前返回都经 Drop 移除在途标记。
+    let flight_guard = UndoInFlightGuard::try_acquire(&approval_id);
+    if let Err((status, code, msg)) =
+        check_auto_write_undo(&rec, flight_guard.is_none())
+    {
+        return err_json(status, code, msg);
     }
+    let _flight_guard = flight_guard;
     let tool = rec.get("tool_name").and_then(|x| x.as_str()).unwrap_or("");
     let args = rec.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
     let before = rec.get("before_state");
@@ -1053,40 +1121,68 @@ pub(crate) async fn handle_auto_write_undo(
             "该工具/操作暂不支持自动撤销（无改前快照或无逆操作）",
         );
     };
-    // 标记撤销（原子：重复点击第二次会 409）
-    if let Some(store) = agent.approval_manager.sqlite_store() {
-        if let Ok(g) = store.lock() {
-            if let Err(e) = g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)) {
-                return err_json(StatusCode::CONFLICT, "already-undone", &e);
-            }
-        }
-    }
-    // 撤销是人工发起的纠正：直接执行（undo 参数已带 confirmed），全程审计
+    // 撤销是人工发起的纠正：直接执行（undo 参数已带 confirmed），全程审计。
+    // 先执行逆操作，成功后才 mark_undone；失败记 UndoFailed 审计并返回 502，
+    // 记录保持可撤销（可修正后重试）。
     let result = agent
         .call_tool_routed(tool, "default", &undo_args, &auth.allowed_ns.clone(), "", None)
         .await;
-    agent
-        .audit_logger
-        .record_event(agent_core::audit::AuditEvent {
-            ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            trace_id: agent_core::audit::new_trace_id(),
-            agent_id: auth.agent_id.clone(),
-            session_id: None,
-            event_type: agent_core::audit::AuditEventType::UndoExecuted,
-            detail: format!(
-                "[undo] auto={} tool={} args={}",
-                approval_id,
-                tool,
-                serde_json::to_string(&undo_args).unwrap_or_default().chars().take(300).collect::<String>()
-            ),
-        })
-        .await;
+    let undo_args_summary: String = serde_json::to_string(&undo_args)
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect();
     match result {
-        Ok(text) => Json(serde_json::json!({
-            "ok": true, "undone": approval_id, "undo_args": undo_args, "result": text
-        }))
-        .into_response(),
-        Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-failed", &e),
+        Ok(text) => {
+            // 标记撤销（原子：重复点击第二次会 409）
+            if let Some(store) = agent.approval_manager.sqlite_store() {
+                if let Ok(g) = store.lock() {
+                    if let Err(e) =
+                        g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id))
+                    {
+                        return err_json(StatusCode::CONFLICT, "already-undone", &e);
+                    }
+                }
+            }
+            agent
+                .audit_logger
+                .record_event(agent_core::audit::AuditEvent {
+                    ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    trace_id: agent_core::audit::new_trace_id(),
+                    agent_id: auth.agent_id.clone(),
+                    session_id: None,
+                    event_type: agent_core::audit::AuditEventType::UndoExecuted,
+                    detail: format!(
+                        "[undo] auto={} tool={} args={}",
+                        approval_id, tool, undo_args_summary
+                    ),
+                })
+                .await;
+            Json(serde_json::json!({
+                "ok": true, "undone": approval_id, "undo_args": undo_args, "result": text
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            agent
+                .audit_logger
+                .record_event(agent_core::audit::AuditEvent {
+                    ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    trace_id: agent_core::audit::new_trace_id(),
+                    agent_id: auth.agent_id.clone(),
+                    session_id: None,
+                    event_type: agent_core::audit::AuditEventType::UndoFailed,
+                    detail: format!(
+                        "[undo-failed] auto={} tool={} args={} err={}",
+                        approval_id,
+                        tool,
+                        undo_args_summary,
+                        e.chars().take(300).collect::<String>()
+                    ),
+                })
+                .await;
+            err_json(StatusCode::BAD_GATEWAY, "undo-failed", &e)
+        }
     }
 }
 
