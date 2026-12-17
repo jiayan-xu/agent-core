@@ -860,3 +860,45 @@ window.addEventListener('DOMContentLoaded', function() {
 </script>
 </body>
 </html>"##;
+
+#[cfg(test)]
+mod tests {
+    fn pending_with(
+        session_id: &str,
+        execution_id: Option<&str>,
+    ) -> agent_core::approval::PendingApproval {
+        agent_core::approval::PendingApproval {
+            approval_id: "apr_exec_1".to_string(),
+            tool_name: "manage_whitelist".to_string(),
+            arguments: serde_json::json!({"action": "add", "plate": "苏B12345"}),
+            description: "合成测试".to_string(),
+            approver_id: "dashboard-admin".to_string(),
+            requester_id: "示例同事".to_string(),
+            status: agent_core::approval::ApprovalStatus::Pending,
+            created_at: 0.0,
+            operation_hash: "hash_exec_1".to_string(),
+            session_id: session_id.to_string(),
+            allowed_ns: Some(vec!["agent/示例同事".to_string()]),
+            execution_id: execution_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn should_resume_gateway_approval_true_for_custom_session_with_execution_id() {
+        let custom = pending_with("partner/custom-session", Some("ex_custom_1"));
+        assert!(
+            super::should_resume_gateway_approval(&custom),
+            "带 execution_id 的自定义会话审批单批准后应恢复执行"
+        );
+        let legacy = pending_with("gateway/u_test01", None);
+        assert!(
+            super::should_resume_gateway_approval(&legacy),
+            "gateway/ 前缀会话单（无 execution_id）仍按前缀恢复执行"
+        );
+        let plain = pending_with("chat/session", None);
+        assert!(
+            !super::should_resume_gateway_approval(&plain),
+            "既无 execution_id 又无 gateway/ 前缀的普通审批单不恢复执行"
+        );
+    }
+}

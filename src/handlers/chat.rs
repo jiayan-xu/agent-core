@@ -810,3 +810,27 @@ pub(crate) async fn handle_memoria_info(
     }))
     .into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_id_guard_rejects_reserved_gateway_prefix() {
+        // gateway/ 为网关审批单保留前缀，聊天入口一律拒绝并返回错误码
+        assert_eq!(
+            validate_session_id("gateway/x"),
+            Err("reserved-session-prefix"),
+            "gateway/ 前缀应被拒绝并返回 reserved-session-prefix"
+        );
+        assert_eq!(
+            validate_session_id("gateway/"),
+            Err("reserved-session-prefix"),
+            "裸 gateway/ 同样属于保留前缀"
+        );
+        // 非保留值按原有白名单规则：abc 通过
+        assert_eq!(validate_session_id("abc"), Ok(()));
+        // 空串按原规则（不能为空）拒绝
+        assert_eq!(validate_session_id(""), Err("session_id 不能为空"));
+    }
+}
