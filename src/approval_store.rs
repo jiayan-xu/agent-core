@@ -310,15 +310,22 @@ impl ApprovalStore {
             .map_err(|e| format!("insert_auto_approval: {}", e))
     }
 
-    /// 回填执行结果（AutoApproved 的 response_json）
+    /// 回填执行结果（AutoApproved 的 response_json）；受影响行数必须为 1。
     pub fn set_auto_response(&self, approval_id: &str, response: &str) -> Result<(), String> {
-        self.conn
+        let n = self
+            .conn
             .execute(
                 "UPDATE approvals SET response_json = ? WHERE approval_id = ?",
                 params![response, approval_id],
             )
-            .map(|_| ())
-            .map_err(|e| format!("set_auto_response: {}", e))
+            .map_err(|e| format!("set_auto_response: {}", e))?;
+        if n != 1 {
+            return Err(format!(
+                "set_auto_response: expected 1 affected row, got {}",
+                n
+            ));
+        }
+        Ok(())
     }
 
     /// 标记自动批准记录已执行成功（写 executed_at，撤销前置校验用）
