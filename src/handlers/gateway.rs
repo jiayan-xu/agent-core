@@ -523,6 +523,11 @@ async fn capture_before_state(
     }))
 }
 
+/// 红灯最小桩：工具返回文本是否表示工具级失败（修复提交实现）。
+fn auto_write_result_indicates_failure(_text: &str) -> bool {
+    false
+}
+
 /// 自动批准执行路径：权威表记录（AutoApproved + before_state + judge 元数据）
 /// → 注入 confirmed=true 执行 → 审计 → 200（带 undo 路径）。
 #[allow(clippy::too_many_arguments)]
@@ -1616,6 +1621,28 @@ mod tests {
             super::check_auto_write_undo(&rec, false),
             Ok(()),
             "旧记录只写 response 也应放行撤销"
+        );
+    }
+
+    /// A-1（r16 v3）：JSON-RPC Ok 的文本载荷里 isError 真 / success 假视为工具级失败；
+    /// success 真与非 JSON 文本不算失败。
+    #[test]
+    fn auto_write_result_indicates_failure_classifies_payloads() {
+        assert!(
+            super::auto_write_result_indicates_failure(r#"{"isError":true,"message":"失败"}"#),
+            "isError=true 应判工具级失败"
+        );
+        assert!(
+            super::auto_write_result_indicates_failure(r#"{"success":false,"error":"失败"}"#),
+            "success=false 应判工具级失败"
+        );
+        assert!(
+            !super::auto_write_result_indicates_failure(r#"{"success":true,"total":1}"#),
+            "success=true 不应判失败"
+        );
+        assert!(
+            !super::auto_write_result_indicates_failure("纯文本成功回执"),
+            "非 JSON 文本不判失败"
         );
     }
 
