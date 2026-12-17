@@ -4934,23 +4934,36 @@ impl AgentCore {
             && QUERY_VERBS.iter().any(|v| message.contains(v))
     }
 
+    /// 公司名单归一（白名单路由、直答门禁、启动告警共用）：
+    /// trim、丢空、去重（保留首次出现顺序）。
+    pub fn normalized_companies(companies: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in companies {
+            let trimmed = c.trim();
+            if trimmed.is_empty() || out.iter().any(|x| x.as_str() == trimmed) {
+                continue;
+            }
+            out.push(trimmed.to_string());
+        }
+        out
+    }
+
+    /// 归一后为空即视为未配置（启动告警与各门禁判空共用同一判据）。
+    pub fn companies_unconfigured(companies: &[String]) -> bool {
+        Self::normalized_companies(companies).is_empty()
+    }
+
     /// 公司名单归一与最长匹配（白名单路由与直答门禁共用）：
-    /// trim、丢空、去重，按长度降序做子串匹配；已被更长命中项包含的更短项不计；
-    /// 返回去重后的命中名单。
+    /// 先由 normalized_companies 做 trim、丢空、去重，再按长度降序做子串匹配；
+    /// 已被更长命中项包含的更短项不计；返回去重后的命中名单。
     fn matched_company_names(message: &str, companies: &[String]) -> Vec<String> {
-        let mut list: Vec<String> = companies
-            .iter()
-            .map(|c| c.trim())
-            .filter(|c| !c.is_empty())
-            .map(|c| c.to_string())
-            .collect();
+        let mut list = Self::normalized_companies(companies);
         list.sort_by(|a, b| {
             b.chars()
                 .count()
                 .cmp(&a.chars().count())
                 .then_with(|| a.cmp(b))
         });
-        list.dedup();
         let mut hits: Vec<String> = Vec::new();
         for c in list {
             if !message.contains(c.as_str()) {
@@ -5489,8 +5502,8 @@ impl AgentCore {
     ///     （证明 query_skill 真的处理了该维度），否则 None——避免「非工作时间占比」被月度汇总截胡；
     ///   · 问句含「对比/分别/排名/排行/每天/每日/按日/趋势」等需多轮推理维度 → 一律 None
     ///     （回退 llm_loop 完整工具循环，不冒险直答）。
-    /// 公司简称表由配置 `[direct_fast_tool].companies` 提供；空表时 fail-closed
-    /// 直接返回 None（防多公司/排除公司门禁因未配名单而失效）。
+    /// 公司简称表由配置 `[direct_fast_tool].companies` 提供；归一后为空时 fail-closed
+    /// 直接返回 None（防多公司/排除公司门禁因未配名单或仅空白项而失效）。
     /// 长文本分析阈值（>80 字不直答 + 触发分析型预取；与 extract_final_answer 门禁共用，防漂移）。
     const ANALYSIS_TEXT_CAP: usize = 80;
     fn extract_final_answer(
@@ -5498,6 +5511,7 @@ impl AgentCore {
         question: &str,
         companies: &[String],
     ) -> Option<String> {
+        let companies = Self::normalized_companies(companies);
         if companies.is_empty() {
             return None;
         }
@@ -5509,7 +5523,7 @@ impl AgentCore {
         // 2026-08-07 修复 ocr(medium)：问题级分析门禁（长文本/多公司/排除）必须先于「多行直答」，
         // 否则长分析问法（>ANALYSIS_TEXT_CAP）会绕过 2026-08-06 P0 修复直接出表（数据可能为
         // partial，曾误判）。仅短、单公司(或无)、无排除的简单问法才进入下方直答分支。
-        let comp_hits = Self::matched_company_names(question, companies).len();
+        let comp_hits = Self::matched_company_names(question, &companies).len();
         if question.chars().count() > Self::ANALYSIS_TEXT_CAP {
             return None;
         }
@@ -16748,6 +16762,36 @@ mod whitelist_preroute_tests {
             AgentCore::extract_final_answer(tmpl, "7月示例公司甲进厂多少车", &blank).is_none(),
             "名单仅含空白项时归一为空，extract_final_answer 必须返回 None"
         );
+    }
+
+    /// B-1（r16 v3）：normalized_companies 做 trim、丢空、去重并保持首次出现顺序。
+    #[test]
+    fn normalized_companies_trims_drops_empty_and_dedups() {
+        let raw: Vec<String> = vec![
+            "  示例公司甲  ".to_string(),
+            "".to_string(),
+            "示例公司甲".to_string(),
+            "   ".to_string(),
+            "示例公司乙".to_string(),
+            "\t示例公司甲\n".to_string(),
+        ];
+        assert_eq!(
+            AgentCore::normalized_companies(&raw),
+            vec!["示例公司甲".to_string(), "示例公司乙".to_string()],
+            "应 trim、丢空、去重并保持首次出现顺序"
+        );
+        assert!(AgentCore::normalized_companies(&["  ".to_string(), "".to_string()]).is_empty());
+    }
+
+    /// B-1（r16 v3）：启动告警判空与直答 fail-closed 共用归一后判据（config 使用）。
+    #[test]
+    fn normalized_companies_config_warning_predicate() {
+        assert!(AgentCore::companies_unconfigured(&[]));
+        assert!(AgentCore::companies_unconfigured(&[
+            "".to_string(),
+            "   ".to_string()
+        ]));
+        assert!(!AgentCore::companies_unconfigured(&[" 示例公司甲 ".to_string()]));
     }
 
     /// B2：名单 trim/去重/最长匹配，短名与包含它的全名同时配置时单公司只算一次命中。
