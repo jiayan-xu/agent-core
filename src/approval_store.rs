@@ -56,6 +56,10 @@ pub struct ApprovalRecord {
     pub consumed_at: Option<f64>,
     pub decision_reason: Option<String>,
     pub response_json: Option<String>,
+    /// 网关审批链路：关联执行记录 id（落审批权威表，重启 hydrate 后恢复执行/回写终态用）
+    pub execution_id: Option<String>,
+    /// 网关审批链路：调用方授权域（落审批权威表，执行期命名空间门控用）
+    pub allowed_ns: Option<Vec<String>>,
 }
 
 /// 审批 SQLite 存储（与 CheckpointStore 共用 db 路径）
@@ -105,7 +109,14 @@ impl ApprovalStore {
         // 2026-09-03 分级审批：自动批准记录携带 judge 理由 / 改前状态 / 撤销链。
         // ALTER ADD COLUMN 幂等：已存在则忽略错误。
         // ocr R7：区分「已存在列」（预期，忽略）和真实迁移失败（传播）
-        for col in ["risk_reason TEXT", "before_state_json TEXT", "judge_meta TEXT", "undone_by TEXT"] {
+        for col in [
+            "risk_reason TEXT",
+            "before_state_json TEXT",
+            "judge_meta TEXT",
+            "undone_by TEXT",
+            "execution_id TEXT",
+            "allowed_ns_json TEXT",
+        ] {
             if let Err(e) = self.conn.execute(&format!("ALTER TABLE approvals ADD COLUMN {}", col), []) {
                 let msg = e.to_string();
                 if !msg.contains("duplicate column name") {
@@ -135,13 +146,18 @@ impl ApprovalStore {
     }
 
     pub fn upsert(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        let allowed_ns_json = rec
+            .allowed_ns
+            .as_ref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()));
         self.conn
             .execute(
                 "INSERT INTO approvals (
                     approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                  ON CONFLICT(approval_id) DO UPDATE SET
                     session_id=excluded.session_id,
                     agent_id=excluded.agent_id,
@@ -156,7 +172,9 @@ impl ApprovalStore {
                     decided_at=excluded.decided_at,
                     consumed_at=excluded.consumed_at,
                     decision_reason=excluded.decision_reason,
-                    response_json=excluded.response_json",
+                    response_json=excluded.response_json,
+                    execution_id=excluded.execution_id,
+                    allowed_ns_json=excluded.allowed_ns_json",
                 params![
                     rec.approval_id,
                     rec.session_id,
@@ -173,6 +191,8 @@ impl ApprovalStore {
                     rec.consumed_at,
                     rec.decision_reason,
                     rec.response_json,
+                    rec.execution_id,
+                    allowed_ns_json,
                 ],
             )
             .map_err(|e| format!("upsert approval: {}", e))?;
@@ -185,7 +205,8 @@ impl ApprovalStore {
             .prepare(
                 "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                         description, operation_hash, approver_id, requester_id, status,
-                        created_at, decided_at, consumed_at, decision_reason, response_json
+                        created_at, decided_at, consumed_at, decision_reason, response_json,
+                        execution_id, allowed_ns_json
                  FROM approvals WHERE approval_id=?1",
             )
             .ok()?;
@@ -211,6 +232,10 @@ impl ApprovalStore {
             consumed_at: row.get(12)?,
             decision_reason: row.get(13)?,
             response_json: row.get(14)?,
+            execution_id: row.get(15)?,
+            allowed_ns: row
+                .get::<_, Option<String>>(16)?
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()),
         })
     }
 
@@ -220,7 +245,8 @@ impl ApprovalStore {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
              FROM approvals WHERE status NOT IN ('Consumed', 'AutoApproved')",
         ) else {
             return out;
@@ -383,7 +409,8 @@ impl ApprovalStore {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT approval_id, session_id, agent_id, tool_name, arguments_json,
                     description, operation_hash, approver_id, requester_id, status,
-                    created_at, decided_at, consumed_at, decision_reason, response_json
+                    created_at, decided_at, consumed_at, decision_reason, response_json,
+                    execution_id, allowed_ns_json
              FROM approvals ORDER BY created_at DESC LIMIT ?",
         ) else {
             return out;
@@ -443,6 +470,8 @@ mod tests {
             consumed_at: None,
             decision_reason: None,
             response_json: None,
+            execution_id: None,
+            allowed_ns: None,
         };
         store.upsert(&rec).unwrap();
         let got = store.get("apr_1").unwrap();
@@ -489,6 +518,8 @@ mod tests {
             consumed_at: None,
             decision_reason: None,
             response_json: None,
+            execution_id: None,
+            allowed_ns: None,
         })
         .unwrap();
         assert!(cp.load("s1").is_some());

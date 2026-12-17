@@ -262,8 +262,8 @@ impl ApprovalManager {
                     description: rec.description.clone(),
                     approver_id: rec.approver_id.clone(),
                     requester_id: rec.requester_id.clone(),
-                    allowed_ns: None,
-                    execution_id: None,
+                    allowed_ns: rec.allowed_ns.clone(),
+                    execution_id: rec.execution_id.clone(),
                     status: ApprovalStatus::Pending,
                     created_at: rec.created_at,
                     operation_hash: rec.operation_hash.clone(),
@@ -304,6 +304,8 @@ impl ApprovalManager {
             consumed_at: None,
             decision_reason: response.and_then(|r| r.reason.clone()),
             response_json: response.and_then(|r| serde_json::to_string(r).ok()),
+            execution_id: p.execution_id.clone(),
+            allowed_ns: p.allowed_ns.clone(),
         }
     }
 

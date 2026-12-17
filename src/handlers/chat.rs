@@ -62,6 +62,11 @@ fn ensure_session_ownership(sid: &str, agent_id: &str) -> Result<(), &'static st
 }
 
 fn validate_session_id(sid: &str) -> Result<(), &'static str> {
+    // 弱标记封口：`gateway/` 为网关审批单保留的会话号前缀（恢复执行判据之一），
+    // 聊天入口自选会话号不得占用，否则可伪造网关审批单形态。
+    if sid.starts_with("gateway/") {
+        return Err("reserved-session-prefix");
+    }
     if sid.is_empty() {
         return Err("session_id 不能为空");
     }
@@ -74,6 +79,22 @@ fn validate_session_id(sid: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// session_id 校验失败响应：保留前缀拒绝返回 400 + `reserved-session-prefix`；
+/// 其余错误维持原有 Json({error}) 形态（兼容既有前端）。
+fn session_id_error_response(err: &'static str) -> axum::response::Response {
+    if err == "reserved-session-prefix" {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::response::Json(serde_json::json!({
+                "error": "reserved-session-prefix",
+                "message": "session_id 不能以 gateway/ 开头（系统保留前缀）"
+            })),
+        )
+            .into_response();
+    }
+    axum::response::Json(serde_json::json!({ "error": err })).into_response()
+}
+
 pub(crate) async fn handle_chat(
     State(st): State<Arc<AppState>>,
     Extension(ctx): Extension<AuthContext>,
@@ -81,7 +102,7 @@ pub(crate) async fn handle_chat(
 ) -> axum::response::Response {
     // D0-NS P0-2：入口 A session_id 白名单
     if let Err(e) = validate_session_id(&req.session_id) {
-        return axum::response::Json(serde_json::json!({ "error": e })).into_response();
+        return session_id_error_response(e);
     }
     if let Err(e) = ensure_session_ownership(&req.session_id, &ctx.agent_id) {
         return axum::response::Json(serde_json::json!({ "error": e })).into_response();
@@ -139,7 +160,7 @@ pub(crate) async fn handle_chat_stream(
 ) -> axum::response::Response {
     // D0-NS P0-2：入口 A session_id 白名单
     if let Err(e) = validate_session_id(&params.session_id) {
-        return axum::response::Json(serde_json::json!({ "error": e })).into_response();
+        return session_id_error_response(e);
     }
     if let Err(e) = ensure_session_ownership(&params.session_id, &ctx.agent_id) {
         return axum::response::Json(serde_json::json!({ "error": e })).into_response();

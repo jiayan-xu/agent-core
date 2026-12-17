@@ -1370,11 +1370,11 @@ mod tests {
     #[test]
     fn rejected_gateway_approval_custom_session_id_notifies() {
         let cfg = notice_on_cfg();
-        // 自定义 session_id + execution_id：恢复执行判据为假（与基线一致），驳回会通知
+        // 自定义 session_id + execution_id：带执行号即恢复执行，驳回会通知
         let mut p = pending_for_test("partner/custom-session", Some("ex_custom_1"));
         assert!(
-            !crate::handlers::approval::should_resume_gateway_approval(&p),
-            "恢复执行判据看 session_id 前缀（基线），不看 execution_id"
+            crate::handlers::approval::should_resume_gateway_approval(&p),
+            "带 execution_id 的网关审批单批准后应恢复执行"
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&p));
         assert!(
@@ -1382,7 +1382,7 @@ mod tests {
             "自定义 session_id 的网关审批单被驳回后也应触发通知"
         );
 
-        // session_id 以 gateway/ 开头且 execution_id=None（hydrate 后形态）：恢复执行与通知都为真
+        // session_id 以 gateway/ 开头且 execution_id=None（补列前旧单形态）：前缀回退仍恢复执行，通知为真
         p.session_id = "gateway/u_test01".to_string();
         p.execution_id = None;
         assert!(crate::handlers::approval::should_resume_gateway_approval(&p));
@@ -1439,8 +1439,8 @@ mod tests {
         assert!(!crate::handlers::approval::should_notify_approval_result(&non_gateway, &cfg));
     }
 
-    /// 真实 SQLite 审批权威表往返：网关单经 hydrate_from_record 后 execution_id 置回 None，
-    /// session_id=gateway/... 保留；恢复执行判据（基线）与驳回通知判据都为真。
+    /// 真实 SQLite 审批权威表往返：网关单的 execution_id 与 allowed_ns 落库并在
+    /// hydrate_from_record 原样还原；恢复执行判据与驳回通知判据都为真。
     #[tokio::test]
     async fn hydrated_gateway_approval_keeps_resume_and_rejected_notice() {
         let stamp = std::time::SystemTime::now()
@@ -1488,15 +1488,20 @@ mod tests {
                 .await
                 .expect("hydrated pending after reopen")
         };
-        assert!(
-            hydrated.execution_id.is_none(),
-            "execution_id 未落库，hydrate_from_record 应置回 None"
+        assert_eq!(
+            hydrated.execution_id.as_deref(),
+            Some("ex_gateway_before_restart"),
+            "execution_id 已落库并在 hydrate 还原"
         );
         assert_eq!(hydrated.session_id, "gateway/u_test01", "session_id 已落库并保留");
-        assert!(hydrated.allowed_ns.is_none(), "allowed_ns 未落库（既有缺口）");
+        assert_eq!(
+            hydrated.allowed_ns,
+            Some(vec!["agent/u_test01".to_string()]),
+            "allowed_ns 已落库并在 hydrate 还原"
+        );
         assert!(
             crate::handlers::approval::should_resume_gateway_approval(&hydrated),
-            "重启后批准仍应进入恢复执行（基线 session 前缀）"
+            "重启后批准仍应进入恢复执行"
         );
         assert!(crate::handlers::approval::is_gateway_approval_notice(&hydrated));
         let mut cfg = notice_on_cfg();
