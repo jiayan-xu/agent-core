@@ -49,6 +49,8 @@ pub enum AuditEventType {
     AutoApproval,
     /// 分级审批：自动批准写操作的撤销已执行
     UndoExecuted,
+    /// 分级审批：自动批准写操作的撤销执行失败（记录保持可撤销）
+    UndoFailed,
     /// 平台事件（assistant/a2a/外部上报等）：真实事件名直接落 event_type 列，
     /// 使 `/api/admin/audit?event=a2a.task.created` 按名过滤可命中。
     /// 因携带 String，枚举不再 Copy——按值传递或克隆即可。
@@ -70,6 +72,7 @@ impl AuditEventType {
             AuditEventType::IdentityChange => "identity_change",
             AuditEventType::AutoApproval => "auto_approval",
             AuditEventType::UndoExecuted => "undo_executed",
+            AuditEventType::UndoFailed => "undo_failed",
             AuditEventType::Custom(name) => name,
         }
     }
@@ -91,6 +94,7 @@ impl AuditEventType {
             "identity_change" => Some(AuditEventType::IdentityChange),
             "auto_approval" => Some(AuditEventType::AutoApproval),
             "undo_executed" => Some(AuditEventType::UndoExecuted),
+            "undo_failed" => Some(AuditEventType::UndoFailed),
             _ => None,
         };
         known.or_else(|| {
