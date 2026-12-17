@@ -3,9 +3,9 @@
 ## 2026-12-17
 
 - 审批单持久化执行号与命名空间：`approvals` 表新增 `execution_id` / `allowed_ns_json`（幂等 ALTER），`ApprovalRecord` 与 `pending_to_record` / `hydrate_from_record` 同步读写，批准恢复执行判据改为 `execution_id` 存在或 `gateway/` 前缀，聊天入口 `/api/chat`（含 `/api/chat/stream`）拒绝 `gateway/` 前缀并返回 400 `reserved-session-prefix`。
-- 撤销接口改为先校验 `executed_at`（未执行 409 `not-executed`）、在途（409 `undo-in-progress`）与已撤销（409 `already-undone`），先执行逆操作、成功才 `mark_undone` 并返回 200，失败记 `UndoFailed` 审计并返回 502 `undo-failed`，在途集合用进程内 `Mutex<HashSet<String>>` 加 RAII 守卫，自动执行成功时写 `executed_at`。
-- `agent.toml.example` 修复 `[namespace]` 的 `write_deny_ns` 与 `identity_mapping` 两行（拆成合法 TOML 数组与字符串），tomllib 解析通过。
-- 企业简称名单外置到配置 `[direct_fast_tool].companies`（缺省空表时公司维度不命中、回退 nl_query，并用于直答多公司门禁），模板与源码注释/提示词/测试里的真实简称全部替换为合成值，`direct_fast_tool_routing` 车牌改用 苏B 合成样例，新增名单为空不命中用例，HEAD 全树对原 13 个简称零命中。
+- 撤销接口（r16 v2）：`get_auto_approval` / `list_auto_approvals` 返回 `executed` 布尔与 `executed_at`，`executed = executed_at IS NOT NULL OR response_json 非空串`（旧记录只在工具成功时写 `response_json`，升级后仍判为执行成功过）；`check_auto_write_undo` 改用 `executed` 判据（未执行 409 `not-executed`）、已撤销 409 `already-undone`、在途 409 `undo-in-progress`，拿到在途守卫后重读记录再校验（修先读后拿守卫竞态）。逆操作成功后 `mark_undone` 返回错误或存储/锁不可用返回 500 `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，detail 写明逆操作已执行但标记失败，需人工对账），成功才记 `UndoExecuted` 并返回 200；逆操作失败仍记 `UndoFailed` 并返回 502 `undo-failed`。`mark_auto_executed` 要求受影响行数=1；`execute_auto_approved` 的 `insert_auto_approval` / `set_auto_response` / `mark_auto_executed` 失败日志提升到 `error`。在途集合为进程内 `Mutex<HashSet<String>>` + RAII 守卫；进程重启落在「逆操作成功」与「标记撤销」之间仍可能重复撤销（已知边界，见 ADR-018）。
+- `agent.toml.example` 修复 `[namespace]` 的 `write_deny_ns` 与 `identity_mapping` 两行（拆成合法 TOML 数组与字符串），tomllib 解析通过；新增 `[dept_ops] investigate_keywords` 注释说明（示例值为合成词）。
+- 企业简称名单外置到配置 `[direct_fast_tool].companies`：名单统一 trim、丢空、去重、按长度降序最长匹配（已被更长命中项包含的更短项不计），`direct_fast_tool` 与 `extract_final_answer` 共用；空表时 `direct_fast_tool` 回退 `nl_query`，`extract_final_answer` fail-closed 直接返回 None，启动时一次性 `tracing::warn!` 提示配置。`dept_ops` 运维取证附加关键词从 `[dept_ops] investigate_keywords` 进程级注入（`is_ops_investigate_intent` 匹配内置通用关键词 + 配置词），`composer_ops_rules` 改为通用措辞不再写具体企业名。模板与源码注释/提示词/测试夹具里的 13 个简称换为合成值，本轮再清理 `plugins/agentcore-mcp/mcp_server.py` 注释、`plugins/agentcore-mcp/tests/test_mask_audit.py` 语料、`src/llm.rs` 与 `src/privacy.rs` 测试夹具共 11 行残余真实供应商/企业名（残留扫描 `lines=0`），`direct_fast_tool_routing` 车牌改用 苏B 合成样例。
 
 ## 2026-12-16
 
