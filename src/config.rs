@@ -737,6 +737,7 @@ pub(crate) fn load_or_create_config() -> Config {
         orchestration: None,
         boundary: None,
         gateway_approval: None,
+        direct_fast_tool: Default::default(),
         services: Vec::new(),
     };
     init_domain_and_org(&cfg);
