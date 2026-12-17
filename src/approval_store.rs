@@ -327,13 +327,20 @@ impl ApprovalStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        self.conn
+        let n = self
+            .conn
             .execute(
                 "UPDATE approvals SET executed_at = ? WHERE approval_id = ? AND status = 'AutoApproved'",
                 params![now, approval_id],
             )
-            .map(|_| ())
-            .map_err(|e| format!("mark_auto_executed: {}", e))
+            .map_err(|e| format!("mark_auto_executed: {}", e))?;
+        if n != 1 {
+            return Err(format!(
+                "mark_auto_executed: expected 1 affected row, got {}",
+                n
+            ));
+        }
+        Ok(())
     }
 
     /// 标记已被撤销（记录撤销单 id，防重复撤销）
@@ -351,17 +358,22 @@ impl ApprovalStore {
         Ok(())
     }
 
-    /// 近期自动批准列表（倒序）
+    /// 近期自动批准列表（倒序）。`executed` = executed_at 非空 或 response_json 非空串
+    /// （升级前旧记录只在工具成功时写 response_json，以它作为「执行成功过」的兼容证据）。
     pub fn list_auto_approvals(&self, limit: usize) -> Vec<serde_json::Value> {
         let mut stmt = match self.conn.prepare(
             "SELECT approval_id, agent_id, tool_name, arguments_json, status, created_at,
-                    risk_reason, before_state_json, judge_meta, response_json, undone_by
+                    risk_reason, before_state_json, judge_meta, response_json, undone_by, executed_at
              FROM approvals WHERE status = 'AutoApproved' ORDER BY created_at DESC LIMIT ?",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let response = r.get::<_, Option<String>>(9).unwrap_or(None);
+            let executed_at = r.get::<_, Option<f64>>(11).unwrap_or(None);
+            let executed = executed_at.is_some()
+                || response.as_deref().is_some_and(|s| !s.is_empty());
             Ok(serde_json::json!({
                 "approval_id": r.get::<_, String>(0).unwrap_or_default(),
                 "agent_id": r.get::<_, String>(1).unwrap_or_default(),
@@ -371,8 +383,10 @@ impl ApprovalStore {
                 "risk_reason": r.get::<_, String>(6).unwrap_or_default(),
                 "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(7).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "judge_meta": r.get::<_, String>(8).unwrap_or_default(),
-                "response": r.get::<_, Option<String>>(9).unwrap_or(None),
+                "response": response,
                 "undone_by": r.get::<_, Option<String>>(10).unwrap_or(None),
+                "executed_at": executed_at,
+                "executed": executed,
             }))
         });
         match rows {
@@ -381,14 +395,19 @@ impl ApprovalStore {
         }
     }
 
-    /// 取单条自动批准（撤销端点用）
+    /// 取单条自动批准（撤销端点用）。`executed` = executed_at 非空 或 response_json 非空串
+    /// （旧记录只在工具成功时写 response_json，升级后仍判为「执行成功过」可撤销）。
     pub fn get_auto_approval(&self, approval_id: &str) -> Option<serde_json::Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at
+            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at, response_json
              FROM approvals WHERE approval_id = ? AND status = 'AutoApproved'",
         )
         .ok()?;
         stmt.query_row(params![approval_id], |r| {
+            let executed_at = r.get::<_, Option<f64>>(6).unwrap_or(None);
+            let response = r.get::<_, Option<String>>(7).unwrap_or(None);
+            let executed = executed_at.is_some()
+                || response.as_deref().is_some_and(|s| !s.is_empty());
             Ok(serde_json::json!({
                 "approval_id": r.get::<_, String>(0).unwrap_or_default(),
                 "agent_id": r.get::<_, String>(1).unwrap_or_default(),
@@ -396,7 +415,8 @@ impl ApprovalStore {
                 "arguments": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
                 "undone_by": r.get::<_, Option<String>>(5).unwrap_or(None),
-                "executed_at": r.get::<_, Option<f64>>(6).unwrap_or(None),
+                "executed_at": executed_at,
+                "executed": executed,
             }))
         })
         .ok()
@@ -646,11 +666,23 @@ mod tests {
             "未执行时应无 executed_at: {}",
             before
         );
+        assert_eq!(
+            before.get("executed").and_then(|v| v.as_bool()),
+            Some(false),
+            "未执行时 executed 应为 false: {}",
+            before
+        );
         store.mark_auto_executed("auto_exec_1").unwrap();
         let after = store.get_auto_approval("auto_exec_1").unwrap();
         assert!(
             after.get("executed_at").and_then(|v| v.as_f64()).is_some(),
             "执行成功后 get_auto_approval 应返回 executed_at: {}",
+            after
+        );
+        assert_eq!(
+            after.get("executed").and_then(|v| v.as_bool()),
+            Some(true),
+            "执行成功后 executed 应为 true: {}",
             after
         );
     }
