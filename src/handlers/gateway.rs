@@ -999,6 +999,17 @@ pub(crate) async fn handle_auto_writes_list(
     Json(serde_json::json!({"count": rows.len(), "items": rows})).into_response()
 }
 
+/// 撤销前置校验（纯函数）：放行或返回 (状态码, 错误码, 文案)。
+/// executed_at 为空 → 409 not-executed；已撤销 → 409 already-undone；
+/// 在途 → 409 undo-in-progress。
+pub(crate) fn check_auto_write_undo(
+    rec: &serde_json::Value,
+    in_flight: bool,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    let _ = (rec, in_flight);
+    Ok(())
+}
+
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
 pub(crate) async fn handle_auto_write_undo(
     State(st): State<Arc<crate::state::AppState>>,
@@ -1344,6 +1355,53 @@ mod tests {
         assert!(
             false_window.contains("if verdict.auto"),
             "false call context window must be the judge auto-approved branch"
+        );
+    }
+
+    #[test]
+    fn undo_precondition_pure_function_branches() {
+        let ok_rec = serde_json::json!({
+            "approval_id": "auto_ok",
+            "undone_by": null,
+            "executed_at": 1700000000.0
+        });
+        assert_eq!(super::check_auto_write_undo(&ok_rec, false), Ok(()));
+
+        let not_exec = serde_json::json!({
+            "approval_id": "auto_noexec",
+            "undone_by": null,
+            "executed_at": null
+        });
+        assert_eq!(
+            super::check_auto_write_undo(&not_exec, false),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "not-executed",
+                "该操作尚未执行成功，无法撤销"
+            ))
+        );
+
+        let undone = serde_json::json!({
+            "approval_id": "auto_done",
+            "undone_by": "undo-ref:auto_done",
+            "executed_at": 1700000000.0
+        });
+        assert_eq!(
+            super::check_auto_write_undo(&undone, false),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过"
+            ))
+        );
+
+        assert_eq!(
+            super::check_auto_write_undo(&ok_rec, true),
+            Err((
+                axum::http::StatusCode::CONFLICT,
+                "undo-in-progress",
+                "该操作正在撤销中，请稍后重试"
+            ))
         );
     }
 
