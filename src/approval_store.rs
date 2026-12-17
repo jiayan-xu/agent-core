@@ -495,4 +495,65 @@ mod tests {
         assert!(ap.get("apr_x").is_some());
         let _ = std::fs::remove_file(&path);
     }
+
+    /// 旧库迁移：不含 execution_id / allowed_ns_json 两列的旧表，open 后应补齐两列；
+    /// 再次 open 幂等不报错。
+    #[test]
+    fn legacy_db_migration_adds_execution_and_allowed_ns_columns() {
+        let path = std::env::temp_dir().join(format!(
+            "appr_legacy_migrate_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE approvals (
+                    approval_id     TEXT PRIMARY KEY,
+                    session_id      TEXT NOT NULL DEFAULT 'legacy',
+                    agent_id        TEXT NOT NULL DEFAULT '',
+                    tool_name       TEXT NOT NULL,
+                    arguments_json  TEXT NOT NULL DEFAULT '{}',
+                    description     TEXT NOT NULL DEFAULT '',
+                    operation_hash  TEXT NOT NULL DEFAULT '',
+                    approver_id     TEXT NOT NULL DEFAULT '',
+                    requester_id    TEXT NOT NULL DEFAULT '',
+                    status          TEXT NOT NULL,
+                    created_at      REAL NOT NULL,
+                    decided_at      REAL,
+                    consumed_at     REAL,
+                    decision_reason TEXT,
+                    response_json   TEXT
+                );",
+            )
+            .unwrap();
+        }
+        let p = path.to_string_lossy().to_string();
+        {
+            let _first = ApprovalStore::open(&p).expect("旧库首次 open 应完成迁移");
+            let _second = ApprovalStore::open(&p).expect("再次 open 应幂等不报错");
+        }
+        let conn = Connection::open(&path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(approvals)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|x| x.ok())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "execution_id"),
+            "旧库迁移后应存在 execution_id 列: {:?}",
+            cols
+        );
+        assert!(
+            cols.iter().any(|c| c == "allowed_ns_json"),
+            "旧库迁移后应存在 allowed_ns_json 列: {:?}",
+            cols
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
