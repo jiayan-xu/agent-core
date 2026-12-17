@@ -2691,14 +2691,14 @@ mod sanitize_messages_tests {
         //（原「已知边界：role=tool 原样上送」向量就此收口）
         let msgs = vec![Message {
             role: "tool".into(),
-            content: Some("今日进场：苏E12345 [scrub-hist-5]科技有限公司 2车".into()),
+            content: Some("今日进场：苏E12345 合成示例环保科技有限公司 2车".into()),
             tool_calls: None,
             tool_call_id: None,
         }];
         let out = sanitize_messages(&msgs);
         assert!(matches!(out, Cow::Owned(_)), "tool 消息含 PII 应走 Owned");
         let c = out[0].content.as_ref().unwrap();
-        assert!(!c.contains("苏E12345") && !c.contains("天悦"), "PII 未掩码: {}", c);
+        assert!(!c.contains("苏E12345") && !c.contains("示例环保"), "PII 未掩码: {}", c);
         assert!(c.contains("「车牌") && c.contains("「公司"), "缺占位符: {}", c);
     }
 
