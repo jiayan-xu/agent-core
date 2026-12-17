@@ -2001,6 +2001,155 @@ mod tests {
         );
     }
 
+    /// 2026-12-17 补覆盖缺口：Mutex<ApprovalStore> 锁中毒时 read_auto_approval_reread 必须归 Unavailable
+    /// （理由指向锁不可用），classify_undo_mark_failure 落 500 undo-mark-failed，不得把中毒
+    /// 当成 Missing 判 404；同时锁内即使有记录也不得用 into_inner() 吞毒恢复。
+    #[test]
+    fn read_auto_approval_reread_poisoned_lock_is_unavailable_not_missing() {
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            agent_core::approval_store::ApprovalStore::open_memory().unwrap(),
+        ));
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .insert_auto_approval(
+                    "auto_poison_seed",
+                    "gateway/u_test01",
+                    "示例同事",
+                    "manage_whitelist",
+                    r#"{"action":"add","plate":"苏B12345"}"#,
+                    "规则快速通道",
+                    "{}",
+                    Some(r#"{"before":true}"#),
+                )
+                .unwrap();
+        }
+        let poison_target = std::sync::Arc::clone(&store);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional poison for reread test");
+        }));
+        assert!(panicked.is_err(), "夹具应通过持锁 panic 使互斥锁中毒");
+        assert!(store.is_poisoned(), "互斥锁应已处于中毒状态");
+
+        let reread = super::read_auto_approval_reread(Some(&store), "auto_poison_seed");
+        match &reread {
+            super::ApprovalReread::Unavailable(reason) => {
+                assert!(
+                    reason.contains("approval store lock unavailable"),
+                    "Unavailable 理由应指向锁不可用，实际: {reason}"
+                );
+            }
+            other => panic!(
+                "锁中毒必须归 Unavailable（不得把中毒当 Missing/Found），实际: {other:?}"
+            ),
+        }
+        let (status, code, msg) = super::classify_undo_mark_failure(reread);
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "锁中毒重读应分类为 500 undo-mark-failed"
+        );
+        assert!(
+            msg.contains("人工对账"),
+            "undo-mark-failed 文案应提示人工对账，实际: {msg}"
+        );
+
+        // 源码断言：read_auto_approval_reread 的生产实现不得用 into_inner() 吞毒恢复。
+        const SOURCE: &str = include_str!("gateway.rs");
+        let prod = SOURCE
+            .split(concat!("#[cfg(", "test)]"))
+            .next()
+            .expect("production part");
+        let start = prod
+            .find(concat!("fn read_auto_approval_reread", "("))
+            .expect("read_auto_approval_reread definition");
+        let after = &prod[start..];
+        let end = after
+            .find("\n}\r\n")
+            .or_else(|| after.find("\n}\n"))
+            .expect("read_auto_approval_reread body end");
+        let body = &after[..end];
+        assert!(
+            !body.contains("into_inner"),
+            "read_auto_approval_reread 不得用 into_inner() 吞掉锁中毒恢复: {body}"
+        );
+    }
+
+    /// 2026-12-17 补覆盖缺口：try_get_auto_approval 遇 SQL 出错必须返回 Err（带 get_auto_approval 前缀，
+    /// 不吞成 Ok(None)）；经 read_auto_approval_reread 消费后归 Unavailable，分类落 500 undo-mark-failed。
+    #[test]
+    fn read_auto_approval_reread_sql_error_is_unavailable() {
+        let path = std::env::temp_dir().join(format!(
+            "reread_sql_err_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let p = path.to_string_lossy().to_string();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            agent_core::approval_store::ApprovalStore::open(&p)
+                .expect("文件库应可打开并初始化 schema"),
+        ));
+        {
+            let conn = rusqlite::Connection::open(&path).expect("第二条连接应可打开同一文件库");
+            conn.execute_batch("DROP TABLE approvals;")
+                .expect("第二条连接删表应成功（构造 SQL 错误）");
+        }
+
+        let err = store
+            .lock()
+            .expect("未中毒互斥锁应可获取")
+            .try_get_auto_approval("auto_sql_err_1")
+            .expect_err("approvals 表缺失时 try_get_auto_approval 必须返回 Err 而不是 Ok(None)");
+        assert!(
+            err.contains("get_auto_approval"),
+            "Err 文案应带 get_auto_approval 前缀: {err}"
+        );
+        assert!(
+            err.contains("no such table") && err.contains("approvals"),
+            "Err 文案应带底层 SQL 信息（no such table: approvals）: {err}"
+        );
+
+        let reread = super::read_auto_approval_reread(Some(&store), "auto_sql_err_1");
+        match &reread {
+            super::ApprovalReread::Unavailable(reason) => {
+                assert_eq!(
+                    reason, &err,
+                    "read_auto_approval_reread 应原样透传 try_get_auto_approval 的 Err 文案"
+                );
+                assert!(
+                    reason.contains("get_auto_approval") && reason.contains("approvals"),
+                    "Unavailable 理由应带 SQL 错误信息: {reason}"
+                );
+            }
+            other => panic!(
+                "SQL 出错必须归 Unavailable（不得当成 Missing/Found），实际: {other:?}"
+            ),
+        }
+        let (status, code, msg) = super::classify_undo_mark_failure(reread);
+        assert_eq!(
+            (status, code),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "undo-mark-failed"
+            ),
+            "SQL 出错重读应分类为 500 undo-mark-failed"
+        );
+        assert!(
+            msg.contains("人工对账"),
+            "undo-mark-failed 文案应提示人工对账，实际: {msg}"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn pending_for_test(
         session_id: &str,
         execution_id: Option<&str>,
