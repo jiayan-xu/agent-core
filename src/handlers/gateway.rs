@@ -1163,11 +1163,10 @@ fn read_auto_approval(
     agent: &agent_core::agent::AgentCore,
     approval_id: &str,
 ) -> Option<serde_json::Value> {
-    agent
-        .approval_manager
-        .sqlite_store()
-        .and_then(|s| s.lock().ok())
-        .and_then(|s| s.get_auto_approval(approval_id))
+    match read_auto_approval_reread(agent.approval_manager.sqlite_store(), approval_id) {
+        ApprovalReread::Found(rec) => Some(rec),
+        ApprovalReread::Missing | ApprovalReread::Unavailable(_) => None,
+    }
 }
 
 /// 撤销标记失败后重读自动批准记录的三态：读到记录 / 记录确实不存在 / 读不到
@@ -1179,23 +1178,58 @@ pub(crate) enum ApprovalReread {
     Unavailable(String),
 }
 
-/// 红灯最小桩（修复提交实现三态产出）。
+/// 产出三态重读结果：拿不到存储、锁不可用（如中毒）或 SQL 出错一律归 Unavailable，
+/// 只有存储可用且确实查无记录才归 Missing。
 pub(crate) fn read_auto_approval_reread(
-    _store: Option<&std::sync::Arc<std::sync::Mutex<agent_core::approval_store::ApprovalStore>>>,
-    _approval_id: &str,
+    store: Option<&std::sync::Arc<std::sync::Mutex<agent_core::approval_store::ApprovalStore>>>,
+    approval_id: &str,
 ) -> ApprovalReread {
-    ApprovalReread::Missing
+    let Some(store) = store else {
+        return ApprovalReread::Unavailable("approval store unavailable".to_string());
+    };
+    let guard = match store.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            return ApprovalReread::Unavailable(format!(
+                "approval store lock unavailable: {}",
+                e
+            ))
+        }
+    };
+    match guard.try_get_auto_approval(approval_id) {
+        Ok(Some(rec)) => ApprovalReread::Found(rec),
+        Ok(None) => ApprovalReread::Missing,
+        Err(e) => ApprovalReread::Unavailable(e),
+    }
 }
 
-/// 红灯最小桩（修复提交实现三态分类）。
+/// 逆操作成功但 mark_undone 失败后的返回分类（纯函数）：重读发现 `undone_by`
+/// 已有值 → 并发请求已先完成（409 already-undone）；记录确实不存在 → 404 not-found；
+/// 其余（读到但未撤销，或重读本身失败：存储/锁/SQL 不可用）→ 500 undo-mark-failed。
 pub(crate) fn classify_undo_mark_failure(
-    _rec_after: ApprovalReread,
+    rec_after: ApprovalReread,
 ) -> (StatusCode, &'static str, &'static str) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "undo-mark-failed",
-        "stub",
-    )
+    match rec_after {
+        ApprovalReread::Found(rec)
+            if rec.get("undone_by").and_then(|x| x.as_str()).is_some() =>
+        {
+            (
+                StatusCode::CONFLICT,
+                "already-undone",
+                "该操作已被撤销过",
+            )
+        }
+        ApprovalReread::Missing => (
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "自动批准记录不存在",
+        ),
+        ApprovalReread::Found(_) | ApprovalReread::Unavailable(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "undo-mark-failed",
+            "逆操作已执行成功但标记撤销失败（需人工对账）",
+        ),
+    }
 }
 
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
@@ -1269,10 +1303,11 @@ pub(crate) async fn handle_auto_write_undo(
         .collect();
     match result {
         Ok(text) => {
-            // 逆操作已执行成功；必须成功标记撤销才算完成。失败后重读记录分类：
-            // 并发已标记 → 409 already-undone；记录不存在 → 404 not-found；
-            // 其余（存储/锁不可用等）→ 500 undo-mark-failed。均打 error 日志并记
-            // UndoFailed 审计（带逆操作结果摘要，便于人工对账）；不得返回 200。
+            // 逆操作已执行成功；必须成功标记撤销才算完成。失败后重读记录三态分类：
+            // 并发已标记 → 409 already-undone；记录确实不存在 → 404 not-found；
+            // 其余（读到未撤销或重读本身失败：存储/锁/SQL 不可用）→ 500 undo-mark-failed。
+            // 均打 error 日志并记 UndoFailed 审计（带逆操作结果摘要与重读状态/原因，
+            // 便于人工对账）；不得返回 200。
             let mark_result: Result<(), String> = match agent.approval_manager.sqlite_store() {
                 Some(store) => match store.lock() {
                     Ok(g) => g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)),
@@ -1283,6 +1318,11 @@ pub(crate) async fn handle_auto_write_undo(
             if let Err(e) = mark_result {
                 let rec_after =
                     read_auto_approval_reread(agent.approval_manager.sqlite_store(), &approval_id);
+                let (reread_kind, reread_reason) = match &rec_after {
+                    ApprovalReread::Found(_) => ("found", String::new()),
+                    ApprovalReread::Missing => ("missing", String::new()),
+                    ApprovalReread::Unavailable(reason) => ("unavailable", reason.clone()),
+                };
                 let (status, code, msg) = classify_undo_mark_failure(rec_after);
                 let undo_result_summary: String = text.chars().take(300).collect();
                 tracing::error!(
@@ -1291,6 +1331,8 @@ pub(crate) async fn handle_auto_write_undo(
                     undo_result = %undo_result_summary,
                     status = status.as_u16(),
                     code = code,
+                    reread = reread_kind,
+                    reread_reason = %reread_reason,
                     error = %e,
                     "逆操作已执行成功但标记撤销失败（需人工对账）"
                 );
@@ -1303,13 +1345,15 @@ pub(crate) async fn handle_auto_write_undo(
                         session_id: None,
                         event_type: agent_core::audit::AuditEventType::UndoFailed,
                         detail: format!(
-                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） result={} err={} code={}",
+                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） result={} err={} code={} reread={} reread_reason={}",
                             approval_id,
                             tool,
                             undo_args_summary,
                             undo_result_summary,
                             e.chars().take(300).collect::<String>(),
-                            code
+                            code,
+                            reread_kind,
+                            reread_reason.chars().take(300).collect::<String>()
                         ),
                     })
                     .await;
