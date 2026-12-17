@@ -1170,12 +1170,31 @@ fn read_auto_approval(
         .and_then(|s| s.get_auto_approval(approval_id))
 }
 
-/// 红灯最小桩：逆操作成功但 mark_undone 失败后的返回分类（修复提交实现）。
+/// 逆操作成功但 mark_undone 失败后的返回分类（纯函数）：重读记录发现 `undone_by`
+/// 已有值 → 并发请求已先完成（409 already-undone）；记录不存在 → 404 not-found；
+/// 其余（存储/锁错误等）→ 500 undo-mark-failed。`err` 保留给调用方日志/审计。
 pub(crate) fn classify_undo_mark_failure(
-    _rec_after: Option<serde_json::Value>,
-    _err: &str,
+    rec_after: Option<serde_json::Value>,
+    err: &str,
 ) -> (StatusCode, &'static str, &'static str) {
-    (StatusCode::INTERNAL_SERVER_ERROR, "undo-mark-failed", "stub")
+    let _ = err;
+    match rec_after {
+        Some(rec) if rec.get("undone_by").and_then(|x| x.as_str()).is_some() => (
+            StatusCode::CONFLICT,
+            "already-undone",
+            "该操作已被撤销过",
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "自动批准记录不存在",
+        ),
+        Some(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "undo-mark-failed",
+            "逆操作已执行成功但标记撤销失败（需人工对账）",
+        ),
+    }
 }
 
 /// POST /api/tool/auto-writes/{id}/undo —— 一键撤销（人发起的纠正动作，直接执行+审计）
@@ -1249,10 +1268,10 @@ pub(crate) async fn handle_auto_write_undo(
         .collect();
     match result {
         Ok(text) => {
-            // 逆操作已执行成功；必须成功标记撤销才算完成。存储/锁不可用或
-            // mark_undone 返回错误（含并发/已标记）→ 500 undo-mark-failed，
-            // 打 error 日志并记 UndoFailed 审计（detail 写明逆操作已执行但标记失败，
-            // 便于人工对账）；不得返回 200。
+            // 逆操作已执行成功；必须成功标记撤销才算完成。失败后重读记录分类：
+            // 并发已标记 → 409 already-undone；记录不存在 → 404 not-found；
+            // 其余（存储/锁不可用等）→ 500 undo-mark-failed。均打 error 日志并记
+            // UndoFailed 审计（带逆操作结果摘要，便于人工对账）；不得返回 200。
             let mark_result: Result<(), String> = match agent.approval_manager.sqlite_store() {
                 Some(store) => match store.lock() {
                     Ok(g) => g.mark_undone(&approval_id, &format!("undo-ref:{}", approval_id)),
@@ -1261,9 +1280,15 @@ pub(crate) async fn handle_auto_write_undo(
                 None => Err("approval store unavailable".to_string()),
             };
             if let Err(e) = mark_result {
+                let rec_after = read_auto_approval(&agent, &approval_id);
+                let (status, code, msg) = classify_undo_mark_failure(rec_after, &e);
+                let undo_result_summary: String = text.chars().take(300).collect();
                 tracing::error!(
                     approval_id = %approval_id,
                     tool = %tool,
+                    undo_result = %undo_result_summary,
+                    status = status.as_u16(),
+                    code = code,
                     error = %e,
                     "逆操作已执行成功但标记撤销失败（需人工对账）"
                 );
@@ -1276,15 +1301,17 @@ pub(crate) async fn handle_auto_write_undo(
                         session_id: None,
                         event_type: agent_core::audit::AuditEventType::UndoFailed,
                         detail: format!(
-                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） err={}",
+                            "[undo-mark-failed] auto={} tool={} args={} 逆操作已执行成功但标记撤销失败（需人工对账） result={} err={} code={}",
                             approval_id,
                             tool,
                             undo_args_summary,
-                            e.chars().take(300).collect::<String>()
+                            undo_result_summary,
+                            e.chars().take(300).collect::<String>(),
+                            code
                         ),
                     })
                     .await;
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "undo-mark-failed", &e);
+                return err_json(status, code, msg);
             }
             agent
                 .audit_logger
