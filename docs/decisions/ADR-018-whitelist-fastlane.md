@@ -112,7 +112,11 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
           `auto_write_result_indicates_failure`：JSON `isError == true` 或
           `success == false` 视为工具级失败，只打 `warn`（approval_id、tool、错误码
           或消息前 200 字符，不记整段正文），不写 `response_json` 与 `executed_at`，
-          记录保持无 response 的 `AutoApproved`、`executed=false`）；
+          记录保持无 response 的 `AutoApproved`、`executed=false`）；工具级失败时通知
+          按失败发出、不带撤销路径；HTTP 仍为 200 `status=executed`，网关执行状态仍为
+          `Executed`，工具失败原文在 `result` 字段。工具报失败但可能已产生部分副作用时，
+          记录保持未执行、撤销接口返回 409 `not-executed`，需凭 approval_id 按记录里的
+          `before_state` 人工对账。
           前置校验用 `executed`（未执行返回 409 `not-executed`）、在途（409
           `undo-in-progress`）与已撤销（409 `already-undone`），拿到在途守卫后重读
           记录再校验；先执行逆操作，成功且 `mark_undone` 成功才记 `UndoExecuted`
@@ -120,7 +124,9 @@ LLM judge；judge 不通过或配额满则落人工审批。实际运行中：
           分类：`undone_by` 已有值（并发请求已先完成）返回 409 `already-undone`，
           记录不存在返回 404 `not-found`，其余（含存储/锁不可用）返回 500
           `undo-mark-failed`（`error` 日志 + `UndoFailed` 审计，detail 写明逆操作
-          已执行但标记失败并补逆操作结果摘要截 300 字符，需人工对账）；逆操作失败
+          已执行但标记失败并补逆操作结果摘要截 300 字符与重读状态/原因，需人工对账）；
+          重读本身失败（存储、锁、SQL）时返回 500 `undo-mark-failed`，不返回 404；
+          逆操作失败
           记 `UndoFailed` 审计并返回 502 `undo-failed`，记录保持可撤销。
        5. 弱标记封口：聊天入口 `/api/chat`（与 `/api/chat/stream`）拒绝以 `gateway/`
           开头的 `session_id`，返回 400 + 错误码 `reserved-session-prefix`。
@@ -249,11 +255,17 @@ handle_tool_execute
   之后为 no-op）。工具级失败不再记为已执行：`execute_auto_approved` 的 `Ok(text)` 若
   JSON 为 `isError == true` 或 `success == false`，只告警、不写 `response_json` /
   `executed_at`，记录保持 `AutoApproved` 且 `executed=false`（撤销前置校验 409
-  `not-executed`）；旧记录仍以非空 `response_json` 判定执行成功过，但升级前判据只到
+  `not-executed`）；工具级失败时通知按失败发出、不带撤销路径；HTTP 仍为 200
+  `status=executed`，网关执行状态仍为 `Executed`，工具失败原文在 `result` 字段。
+  工具报失败但可能已产生部分副作用时，记录保持未执行、撤销接口返回 409
+  `not-executed`，需凭 approval_id 按记录里的 `before_state` 人工对账。旧记录仍以
+  非空 `response_json` 判定执行成功过，但升级前判据只到
   JSON-RPC 成功，可能含工具级失败文本。标记撤销失败按重读记录返回三种码：`undone_by`
   已有值（并发请求已先完成）→ 409 `already-undone`；记录不存在 → 404 `not-found`；
   其余 → 500 `undo-mark-failed`（`UndoFailed` 审计 detail 与 error 日志补逆操作结果摘要，
-  截 300 字符）；500 后记录仍可撤销，直接重试会再次执行逆操作，应先按审计对账。
+  截 300 字符与重读状态/原因）；重读本身失败（存储、锁、SQL）时返回 500
+  `undo-mark-failed`，不返回 404；500 后记录仍可撤销，直接重试会再次执行逆操作，
+  应先按审计对账。
   `[direct_fast_tool].companies` 仅含空白项时归一后为空，按未配置处理（直答 fail-closed、
   启动告警触发）；`set_auto_response` 校验受影响行数为 1。
 - 已知边界（2026-12-17 v2）：在途守卫是进程内 `Mutex<HashSet<String>>`；进程重启
