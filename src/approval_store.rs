@@ -405,28 +405,44 @@ impl ApprovalStore {
     /// 取单条自动批准（撤销端点用）。`executed` = executed_at 非空 或 response_json 非空串
     /// （旧记录只在工具成功时写 response_json，升级后仍判为「执行成功过」可撤销）。
     pub fn get_auto_approval(&self, approval_id: &str) -> Option<serde_json::Value> {
-        let mut stmt = self.conn.prepare(
-            "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at, response_json
+        self.try_get_auto_approval(approval_id).ok().flatten()
+    }
+
+    /// 同 `get_auto_approval`，但区分「记录确实不存在（Ok(None)）」与
+    /// 「SQL prepare/query 失败（Err）」，供撤销标记失败后的三态重读分类使用。
+    pub fn try_get_auto_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT approval_id, agent_id, tool_name, arguments_json, before_state_json, undone_by, executed_at, response_json
              FROM approvals WHERE approval_id = ? AND status = 'AutoApproved'",
-        )
-        .ok()?;
-        stmt.query_row(params![approval_id], |r| {
-            let executed_at = r.get::<_, Option<f64>>(6).unwrap_or(None);
-            let response = r.get::<_, Option<String>>(7).unwrap_or(None);
-            let executed = executed_at.is_some()
-                || response.as_deref().is_some_and(|s| !s.is_empty());
-            Ok(serde_json::json!({
-                "approval_id": r.get::<_, String>(0).unwrap_or_default(),
-                "agent_id": r.get::<_, String>(1).unwrap_or_default(),
-                "tool_name": r.get::<_, String>(2).unwrap_or_default(),
-                "arguments": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
-                "before_state": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
-                "undone_by": r.get::<_, Option<String>>(5).unwrap_or(None),
-                "executed_at": executed_at,
-                "executed": executed,
-            }))
-        })
-        .ok()
+            )
+            .map_err(|e| format!("get_auto_approval: {}", e))?;
+        let mut rows = stmt
+            .query(params![approval_id])
+            .map_err(|e| format!("get_auto_approval: {}", e))?;
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(format!("get_auto_approval: {}", e)),
+        };
+        let executed_at = row.get::<_, Option<f64>>(6).unwrap_or(None);
+        let response = row.get::<_, Option<String>>(7).unwrap_or(None);
+        let executed =
+            executed_at.is_some() || response.as_deref().is_some_and(|s| !s.is_empty());
+        Ok(Some(serde_json::json!({
+            "approval_id": row.get::<_, String>(0).unwrap_or_default(),
+            "agent_id": row.get::<_, String>(1).unwrap_or_default(),
+            "tool_name": row.get::<_, String>(2).unwrap_or_default(),
+            "arguments": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(3).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
+            "before_state": serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(4).unwrap_or_default()).unwrap_or(serde_json::Value::Null),
+            "undone_by": row.get::<_, Option<String>>(5).unwrap_or(None),
+            "executed_at": executed_at,
+            "executed": executed,
+        })))
     }
 
     /// 每人当日 AutoApproved 计数（quota）
