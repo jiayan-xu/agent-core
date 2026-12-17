@@ -4934,6 +4934,36 @@ impl AgentCore {
             && QUERY_VERBS.iter().any(|v| message.contains(v))
     }
 
+    /// 公司名单归一与最长匹配（白名单路由与直答门禁共用）：
+    /// trim、丢空、去重，按长度降序做子串匹配；已被更长命中项包含的更短项不计；
+    /// 返回去重后的命中名单。
+    fn matched_company_names(message: &str, companies: &[String]) -> Vec<String> {
+        let mut list: Vec<String> = companies
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .map(|c| c.to_string())
+            .collect();
+        list.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+        list.dedup();
+        let mut hits: Vec<String> = Vec::new();
+        for c in list {
+            if !message.contains(c.as_str()) {
+                continue;
+            }
+            if hits.iter().any(|longer| longer.contains(c.as_str())) {
+                continue;
+            }
+            hits.push(c);
+        }
+        hits
+    }
+
     /// 确定性业务工具路由（2026-08-17 A/B pilot 修复）：
     /// 快速通道原先把所有数据查询都交给 `nl_query`，而 QueryAgent 对
     /// 「按公司排名/指定车牌/白名单/异常检查」经常答错维度（全部回退成
@@ -5215,14 +5245,11 @@ impl AgentCore {
             {
                 return None;
             }
-            let matched: Vec<&String> = companies
-                .iter()
-                .filter(|c| !c.is_empty() && message.contains(c.as_str()))
-                .collect();
+            let matched = Self::matched_company_names(message, companies);
             if matched.len() == 1 {
                 return Some((
                     "query_whitelist".into(),
-                    serde_json::json!({"company": matched[0]}),
+                    serde_json::json!({"company": matched[0].clone()}),
                 ));
             }
             // 0 家或多家匹配：不能把「车牌是否在白名单」路由成车辆进厂查询，
@@ -5462,7 +5489,8 @@ impl AgentCore {
     ///     （证明 query_skill 真的处理了该维度），否则 None——避免「非工作时间占比」被月度汇总截胡；
     ///   · 问句含「对比/分别/排名/排行/每天/每日/按日/趋势」等需多轮推理维度 → 一律 None
     ///     （回退 llm_loop 完整工具循环，不冒险直答）。
-    /// 公司简称表由配置 `[direct_fast_tool].companies` 提供（空表时多公司门禁不命中）。
+    /// 公司简称表由配置 `[direct_fast_tool].companies` 提供；空表时 fail-closed
+    /// 直接返回 None（防多公司/排除公司门禁因未配名单而失效）。
     /// 长文本分析阈值（>80 字不直答 + 触发分析型预取；与 extract_final_answer 门禁共用，防漂移）。
     const ANALYSIS_TEXT_CAP: usize = 80;
     fn extract_final_answer(
@@ -5470,6 +5498,9 @@ impl AgentCore {
         question: &str,
         companies: &[String],
     ) -> Option<String> {
+        if companies.is_empty() {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(raw).ok()?;
         let answer = v.get("answer")?.as_str()?.trim();
         if answer.is_empty() || answer.starts_with("查询结果：") {
@@ -5478,10 +5509,7 @@ impl AgentCore {
         // 2026-08-07 修复 ocr(medium)：问题级分析门禁（长文本/多公司/排除）必须先于「多行直答」，
         // 否则长分析问法（>ANALYSIS_TEXT_CAP）会绕过 2026-08-06 P0 修复直接出表（数据可能为
         // partial，曾误判）。仅短、单公司(或无)、无排除的简单问法才进入下方直答分支。
-        let comp_hits = companies
-            .iter()
-            .filter(|cn| !cn.is_empty() && question.contains(cn.as_str()))
-            .count();
+        let comp_hits = Self::matched_company_names(question, companies).len();
         if question.chars().count() > Self::ANALYSIS_TEXT_CAP {
             return None;
         }
