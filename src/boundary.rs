@@ -2980,7 +2980,7 @@ mod tests {
             // ④ query_oplog 纯查询（带 limit 分页）
             ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "limit": 50}), "query_oplog"),
             // ⑤ update_company 写动作
-            ("sync_whitelist_plates", serde_json::json!({"action": "update_company", "plate": "苏B12345", "company_name": "佳士能"}), "update_company"),
+            ("sync_whitelist_plates", serde_json::json!({"action": "update_company", "plate": "苏B12345", "company_name": "示例公司壬"}), "update_company"),
             // ⑥ query 携带写参数（effective_date）
             ("manage_whitelist", serde_json::json!({"action": "query", "plate": "苏B12345", "effective_date": "2026-08-01"}), "query 带 effective_date"),
             // ⑦ query_oplog 携带 plates 数组
@@ -2988,7 +2988,7 @@ mod tests {
             // ⑧ 未知 action（fail-closed）
             ("manage_whitelist", serde_json::json!({"action": "export", "plate": "苏B12345"}), "未知 action"),
             // ⑨ query 携带嵌套对象写参数（filters.company_name）
-            ("manage_whitelist", serde_json::json!({"action": "query", "plate": "苏B12345", "filters": {"company_name": "佳士能"}}), "嵌套写参数"),
+            ("manage_whitelist", serde_json::json!({"action": "query", "plate": "苏B12345", "filters": {"company_name": "示例公司壬"}}), "嵌套写参数"),
             // ⑩ query_oplog 携带 plate
             ("sync_whitelist_plates", serde_json::json!({"action": "query_oplog", "plate": "苏B12345"}), "query_oplog 携带 plate"),
             // ⑪ query 携带嵌套写意图于允许键值（plate 是对象）

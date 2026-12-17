@@ -2494,7 +2494,7 @@ mod dsml_tests {
             "<｜DSML｜invoke name=\"sync_whitelist_plates\">",
             "<｜DSML｜parameter name=\"action\" string=\"true\">update_company</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"plate\" string=\"true\">苏A10004</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"company_name\" string=\"true\">佳士能环境工程有限公司</｜DSML｜parameter>",
+            "<｜DSML｜parameter name=\"company_name\" string=\"true\">示例公司壬环境工程有限公司</｜DSML｜parameter>",
             "<｜DSML｜parameter name=\"confirmed\" string=\"false\">true</｜DSML｜parameter>",
             "</｜DSML｜invoke>",
             "</｜DSML｜tool_calls>",
@@ -2509,7 +2509,7 @@ mod dsml_tests {
         assert_eq!(calls[0].name, "sync_whitelist_plates");
         assert_eq!(calls[0].arguments["action"], "update_company");
         assert_eq!(calls[0].arguments["plate"], "苏A10004");
-        assert_eq!(calls[0].arguments["company_name"], "佳士能环境工程有限公司");
+        assert_eq!(calls[0].arguments["company_name"], "示例公司壬环境工程有限公司");
         assert_eq!(calls[0].arguments["confirmed"], true);
         assert!(!clean.contains("DSML"));
         assert!(clean.contains("先查一下再改"));

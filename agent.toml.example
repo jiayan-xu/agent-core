@@ -135,6 +135,14 @@ write_deny_ns = ["agent/user", "agent/user/user/user"]
 identity_mapping = "alias"
 log_origin = true
 
+# ── 确定性业务工具快速通道（direct_fast_tool）──────────────────────────
+# 「白名单清单」问法只识别这里列出的企业简称：精确子串匹配，恰好命中一个才路由
+# query_whitelist；0 个或多个命中、以及名单为空时一律回退 nl_query。
+# 同一名单也用于直答门禁（extract_final_answer）的多公司识别。
+# 留空 = 公司维度不命中（回退 nl_query）。示例值为合成名，请按部署企业配置。
+[direct_fast_tool]
+companies = ["示例公司甲", "示例公司乙", "示例环境科技有限公司"]
+
 # ── Memoria 服务写入封存名单（与上方 write_deny_ns 保持一致）──────────
 # agent.toml 的 [[services]] 中 key = "mem" 的 env 追加：
 #   MEMORIA_WRITE_DENY_NS = "agent/user,agent/user/user/user"

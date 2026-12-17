@@ -587,8 +587,8 @@ mod tests {
 
     #[test]
     fn match_pass_and_fail() {
-        assert!(match_expected_in_readback("白名单", "佳士能", "公司=佳士能环境").is_pass());
-        assert!(!match_expected_in_readback("白名单", "佳士能", "公司=其他").is_pass());
+        assert!(match_expected_in_readback("白名单", "示例公司壬", "公司=示例公司壬环境").is_pass());
+        assert!(!match_expected_in_readback("白名单", "示例公司壬", "公司=其他").is_pass());
     }
 
     #[test]
@@ -602,9 +602,9 @@ mod tests {
         assert!(verify_file_writeback("a.txt", "abc", "abc").is_pass());
         assert!(!verify_file_writeback("a.txt", "abc", "ab").is_pass());
         let ok = verify_json_field(
-            r#"{"success":true,"new_company":"佳士能"}"#,
+            r#"{"success":true,"new_company":"示例公司壬"}"#,
             "new_company",
-            "佳士能",
+            "示例公司壬",
         );
         assert!(ok.unwrap().is_pass());
     }
@@ -614,7 +614,7 @@ mod tests {
         let args = serde_json::json!({
             "action": "update_company",
             "plate": "苏A10004",
-            "company_name": "佳士能环境工程有限公司"
+            "company_name": "示例公司壬环境工程有限公司"
         });
         let plan = plan_post_verify("sync_whitelist_plates", &args, r#"{"success":true}"#);
         match plan {
@@ -622,7 +622,7 @@ mod tests {
                 assert!(sql.contains("license_plate"));
                 assert!(sql.contains("苏A10004"));
                 assert!(!sql.to_lowercase().contains("drop"));
-                assert_eq!(expected, "佳士能环境工程有限公司");
+                assert_eq!(expected, "示例公司壬环境工程有限公司");
             }
             other => panic!("unexpected {:?}", other),
         }
@@ -681,7 +681,7 @@ mod tests {
             &serde_json::json!({
                 "table": "vehicle_whitelist",
                 "column": "company_name",
-                "value": "佳士能环境",
+                "value": "示例公司壬环境",
                 "where_column": "license_plate",
                 "where_value": "苏A10004"
             }),
@@ -692,7 +692,7 @@ mod tests {
                 assert!(sql.contains("WHERE license_plate = ?"));
                 assert!(!sql.contains("苏A10004"));
                 assert_eq!(params, vec!["苏A10004".to_string()]);
-                assert_eq!(expected, "佳士能环境");
+                assert_eq!(expected, "示例公司壬环境");
             }
             other => panic!("{:?}", other),
         }
@@ -721,7 +721,7 @@ mod tests {
         let args = serde_json::json!({
             "action": "update_company",
             "plate": "苏A10004",
-            "company_name": "佳士能环境",
+            "company_name": "示例公司壬环境",
             "confirmed": true,
             "dry_run": false,
             "reason": "审批注入"

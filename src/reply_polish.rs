@@ -87,7 +87,7 @@ mod tests {
     fn test_normal_reply_not_flagged() {
         assert!(!needs_polish("7月共进厂 123 车次，合计 456.7 吨。"));
         assert!(!needs_polish("您好，请问需要什么帮助？"));
-        assert!(!needs_polish("| 车牌 | 公司 |\n| --- | --- |\n| 苏A10002 | 理文 |"));
+        assert!(!needs_polish("| 车牌 | 公司 |\n| --- | --- |\n| 苏A10002 | 示例公司乙 |"));
     }
 
     #[test]
