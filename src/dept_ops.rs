@@ -112,7 +112,7 @@ pub fn is_ops_investigate_intent(message: &str) -> bool {
         "放错",
         "归类",
         "目录",
-        "[scrub-short-8]",
+        "示例公司乙",
         "organize",
         "manifest",
         "archive",
@@ -240,7 +240,7 @@ pub fn composer_ops_rules() -> &'static str {
         return "";
     }
     r#"
-- 【固废运维强制】用户提到联单/整理/文件夹/归档/放入/[scrub-short-8]时：
+- 【固废运维强制】用户提到联单/整理/文件夹/归档/放入/示例公司乙时：
   - 禁止整单只用 auto_route / cross_agent_query / a2a_*
   - 必须优先使用 dashboard 固废技能：organize_folders、check_media_files、query_entrance、query_today、archive_ops、ocr_manifest、download_nvr_videos 等（以可用工具列表为准）
   - 第一步必须是取证（查目录或查进厂），不能先「路由到某个 Agent」
@@ -294,7 +294,7 @@ mod tests {
 
     #[test]
     fn ops_intent_and_theater() {
-        assert!(is_ops_investigate_intent("7月26日[scrub-short-8]联单整理放错文件夹"));
+        assert!(is_ops_investigate_intent("7月26日示例公司乙联单整理放错文件夹"));
         assert!(!is_ops_investigate_intent("今天进厂多少车"));
         let plan = ExecutionPlan {
             steps: vec![

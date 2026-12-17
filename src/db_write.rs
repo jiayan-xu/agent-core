@@ -240,7 +240,7 @@ mod tests {
         assert!(!s.contains('\''));
         assert!(!s.contains(';'));
         assert!(!s.contains('\\'));
-        assert_eq!(sanitize_value("[scrub-short-2]环境"), "[scrub-short-2]环境");
+        assert_eq!(sanitize_value("示例公司壬环境"), "示例公司壬环境");
     }
 
     #[test]
@@ -248,7 +248,7 @@ mod tests {
         let args = serde_json::json!({
             "table": "vehicle_whitelist",
             "column": "company_name",
-            "value": "[scrub-short-2]环境",
+            "value": "示例公司壬环境",
             "where_column": "license_plate",
             "where_value": "苏A10004",
             "confirmed": true
@@ -256,7 +256,7 @@ mod tests {
         let out = validate_write_args(&args).unwrap();
         assert_eq!(out["table"], "vehicle_whitelist");
         assert_eq!(out["column"], "company_name");
-        assert_eq!(out["value"], "[scrub-short-2]环境");
+        assert_eq!(out["value"], "示例公司壬环境");
         assert_eq!(out["where_value"], "苏A10004");
         assert_eq!(out["confirmed"], true);
     }
