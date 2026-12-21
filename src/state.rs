@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::agent::{AgentCore, MeetingEvent};
+use agent_core::audit::AuditLogger;
 use agent_core::metrics::MetricsRegistry;
 use agent_core::resources::SharedResourceSnapshot;
 use chrono::Local;
@@ -167,6 +168,10 @@ pub(crate) struct AppState {
     /// 用 Arc 包装：chat/consolidate 等 handler 克隆 Arc 后立即释放全局锁，
     /// 使 LLM 往返在锁外并发执行（解除单点串行瓶颈）。
     pub(crate) agent: Mutex<Option<Arc<AgentCore>>>,
+    /// 共享审计日志记录器（与 `AgentCore.audit_logger` 同一 Arc）。
+    /// 用于不持有 / 尚未构建 AgentCore 的路径（如 identity 安全审计）；
+    /// 耐久库 `audit_events.db` 只在 `build_agent` 挂载一次。
+    pub(crate) audit_logger: Arc<AuditLogger>,
     #[allow(dead_code)]
     pub(crate) config_path: String,
     /// 身份认证缓存 (agent_id → (badge_token, expires_at))

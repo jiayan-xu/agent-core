@@ -160,7 +160,14 @@ impl AuditLogger {
 
     /// A3: 挂载（或创建）本地耐久审计库 `audit_events.db`。
     /// 失败仅告警，不影响内存环形缓冲（best-effort 耐久层）。
+    /// 幂等：已挂载则跳过，重建 agent 时共享 logger 不会重复打开连接。
     pub fn attach_db(&self, path: &str) {
+        if let Ok(g) = self.db.lock() {
+            if g.is_some() {
+                tracing::debug!("[audit] durable store already attached; skip {}", path);
+                return;
+            }
+        }
         match Connection::open(path) {
             Ok(c) => {
                 let _ = c.execute_batch(
@@ -725,86 +732,34 @@ mod tests {
         assert_eq!(events[0].agent_id, "tray-local");
     }
 
-    /// 计数版假 MCP：收到 `tools/call` 请求时计入返回的计数器，
-    /// 其它请求（initialize 等）立即成功回复。用于断言审计不再发出远程工具调用。
-    fn spawn_counting_delayed_tools_call(
-        delay: std::time::Duration,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind counting fake");
-        let addr = format!(
-            "http://{}",
-            listener.local_addr().expect("counting fake addr")
+    /// 源码锚定（判伪）：`AuditLogger` 实现（生产部分）不得再引用远程
+    /// `memory_observe` 或持有 `McpClient`。2026-12-21 起审计只落本地。
+    #[test]
+    fn audit_logger_source_has_no_remote_observe_or_client() {
+        let source: &str = include_str!("audit.rs");
+        let prod = source.split("#[cfg(test)]").next().expect("prod part");
+        // 顶部模块注释保留移除记录；锚定从结构体定义到测试模块之间的实现代码。
+        let code = prod
+            .split("pub struct AuditLogger")
+            .nth(1)
+            .expect("AuditLogger definition");
+        let observe = concat!("memory_", "observe");
+        let client = concat!("Mcp", "Client");
+        assert_eq!(
+            code.matches(observe).count(),
+            0,
+            "AuditLogger 实现不得再引用 {observe}"
         );
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_srv = calls.clone();
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(mut stream) = conn else { break };
-                let calls = calls_srv.clone();
-                std::thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    let header_end = loop {
-                        let Ok(n) = stream.read(&mut tmp) else { return };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break p + 4;
-                        }
-                        if buf.len() > 64 * 1024 {
-                            return;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..header_end]);
-                    let mut content_length = 0usize;
-                    for line in head.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                    let body_end = header_end + content_length;
-                    while buf.len() < body_end {
-                        let Ok(n) = stream.read(&mut tmp) else { return };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let is_tools_call = buf
-                        .get(header_end..body_end)
-                        .map(|b| b.windows(b"tools/call".len()).any(|w| w == b"tools/call"))
-                        .unwrap_or(false);
-                    if is_tools_call {
-                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(delay);
-                    }
-                    let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}"#;
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(payload.as_bytes());
-                    let _ = stream.flush();
-                });
-            }
-        });
-        (addr, calls)
+        assert!(
+            !code.contains(client),
+            "AuditLogger 实现不得持有 {client} 远程客户端"
+        );
     }
 
-    /// 回归：`record_event` 与 `record_event_detached` 只落本地（环形缓冲 + 耐久库），
-    /// 不再向假 memoria 发送任何 `memory_observe`（工具调用）请求。
-    /// 改写前旧实现会发出请求（计数为 2），本测试为红；删除远程转发后转绿：
-    /// `AuditLogger` 不再持有任何客户端，假服务器仅作哨兵。
+    /// 回归：`record_event` 与 `record_event_detached` 只落本地（环形缓冲 + 耐久库）。
+    /// 远程上报已移除（由上方源码锚定守护），不再用假服务器计 0 次请求自证。
     #[tokio::test]
     async fn record_event_and_detached_send_no_memory_observe() {
-        let (_addr, calls) = spawn_counting_delayed_tools_call(std::time::Duration::from_millis(0));
         let logger = AuditLogger::new();
         let db_path = std::env::temp_dir().join(format!(
             "agent-core-audit-regression-{}-{}.db",
@@ -835,13 +790,6 @@ mod tests {
             detail: "regression-detached".into(),
         });
 
-        // 留出窗口让旧实现的后台任务/同步调用把请求发到假服务器。
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "审计事件不得再发送 memory_observe 请求"
-        );
         assert_eq!(
             logger.recent_events(None, Some("auth_fail"), 10).len(),
             2,

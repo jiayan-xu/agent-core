@@ -91,6 +91,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
     let st = Arc::new(AppState {
         config: tokio::sync::Mutex::new(config),
         agent: tokio::sync::Mutex::new(None),
+        audit_logger: Arc::new(agent_core::audit::AuditLogger::new()),
         config_path: db_path.to_string_lossy().into_owned(),
         auth_cache: tokio::sync::Mutex::new(HashMap::new()),
         ns_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -114,6 +115,32 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
         rotate_lock: tokio::sync::Mutex::new(()),
     });
     TestEnv { st, _guard: TempDbGuard { dir } }
+}
+
+/// 共享审计 logger 中指定动作名的 identity_change 事件（detail 形如 `<action>=...`）。
+pub(crate) fn identity_audit_events(
+    st: &Arc<AppState>,
+    action: &str,
+) -> Vec<agent_core::audit::AuditEvent> {
+    let prefix = format!("{action}=");
+    st.audit_logger
+        .recent_events(None, Some("identity_change"), usize::MAX)
+        .into_iter()
+        .filter(|e| e.detail.starts_with(&prefix))
+        .collect()
+}
+
+/// 审计 logger 是否记录过指定 identity 动作。
+pub(crate) fn identity_audit_action_seen(st: &Arc<AppState>, action: &str) -> bool {
+    !identity_audit_events(st, action).is_empty()
+}
+
+/// 指定 identity 动作的事件里是否带 `reason=<reason>`。
+pub(crate) fn identity_audit_reason_seen(st: &Arc<AppState>, action: &str, reason: &str) -> bool {
+    let needle = format!("reason={reason}");
+    identity_audit_events(st, action)
+        .iter()
+        .any(|e| e.detail.contains(&needle))
 }
 
 /// 安全闸：构造完 AppState 之后、调用被测函数之前必须立刻调用。
@@ -192,19 +219,6 @@ pub(crate) struct FakeShared {
     /// 每次 agent_list：请求头 X-Agent-Id 是否为 admin（只存布尔，与
     /// get_allowed_ns_key_ok 同风格；绝不记录请求头的值）。
     pub(crate) agent_list_admin_id: Mutex<Vec<bool>>,
-    /// 审计载荷是否出现过 register_rate_limited 动作名（只存布尔，
-    /// 不存审计正文）。
-    pub(crate) audit_rate_limited_seen: Mutex<bool>,
-    /// register_rate_limited 审计载荷累计条数（P2-B：每来源每窗口至多一条）。
-    /// 只计数，不存审计正文。
-    pub(crate) audit_rate_limited_calls: AtomicU64,
-    /// 最近一条 register_rate_limited 审计的 detail（P2-B：断言来源标识）。
-    /// 只保存这一条动作的正文，其它动作不落。
-    pub(crate) audit_rate_limited_detail: Mutex<Option<String>>,
-    /// 审计载荷是否出现过 agent_badge_rotated 动作名（布尔）。
-    pub(crate) audit_rotated_seen: Mutex<bool>,
-    /// 审计载荷是否出现过 agent_badge_rotate_failed 动作名（布尔）。
-    pub(crate) audit_rotate_failed_seen: Mutex<bool>,
     /// 轮换用例预置的目标档案 (agent_id, display_name, namespace, permission)。
     /// 仅档案字段，非密钥、非请求头；agent_list 据此返回该行，同时作为
     /// 「重建参数带回原字段」的期望值。
@@ -225,13 +239,6 @@ pub(crate) struct FakeShared {
     /// 读旧徽章（INSERT OR IGNORE + 无条件回读，memoria-open/src/auth.rs
     /// 99-126）。徽章值全是固定假哨兵，不含真实凭据。
     pub(crate) live_badges: Mutex<HashMap<String, String>>,
-    /// 审计载荷是否出现过 agent_badge_rotate_partial 动作名（布尔）。
-    pub(crate) audit_rotate_partial_seen: Mutex<bool>,
-    /// 审计载荷是否出现过 agent_badge_rotate_denied 动作名（布尔）。
-    pub(crate) audit_rotate_denied_seen: Mutex<bool>,
-    /// 审计 detail 里出现过的 `reason=<token>` 值（只认我方固定写法，token
-    /// 取到空白或结尾）。同一动作名下多个失败分支靠它区分，逐条对账用。
-    pub(crate) audit_reasons: Mutex<HashSet<String>>,
     /// agent_revoke 用指定 status 覆盖正常回值（模拟非 revoked 的异常形状）。
     pub(crate) revoke_status_override: Mutex<Option<String>>,
     /// agent_update 还要连续失败几次（模拟权限回补失败）。
@@ -475,11 +482,6 @@ impl FakeMemoria {
             agent_list_fail: Mutex::new(false),
             agent_list_malformed: Mutex::new(false),
             agent_list_admin_id: Mutex::new(Vec::new()),
-            audit_rate_limited_seen: Mutex::new(false),
-            audit_rate_limited_calls: AtomicU64::new(0),
-            audit_rate_limited_detail: Mutex::new(None),
-            audit_rotated_seen: Mutex::new(false),
-            audit_rotate_failed_seen: Mutex::new(false),
             rotate_agent: Mutex::new(None),
             rotate_register_args: Mutex::new(Vec::new()),
             rotate_update_args: Mutex::new(Vec::new()),
@@ -487,9 +489,6 @@ impl FakeMemoria {
             revoke_deleted_zero_remaining: Mutex::new(0),
             transport_fail: Mutex::new(HashSet::new()),
             live_badges: Mutex::new(HashMap::new()),
-            audit_rotate_partial_seen: Mutex::new(false),
-            audit_rotate_denied_seen: Mutex::new(false),
-            audit_reasons: Mutex::new(HashSet::new()),
             revoke_status_override: Mutex::new(None),
             update_fail_remaining: Mutex::new(0),
             star_ns_agents: Mutex::new(HashSet::new()),
@@ -834,45 +833,6 @@ pub(crate) fn dispatch(
                         "namespace": args["namespace"].as_str().unwrap_or(""),
                         "permission": args["permission"].as_str().unwrap_or("")
                     }).to_string())
-                }
-                "memory_observe" => {
-                    // 审计写入：只做动作名存在性判定（布尔），不存审计正文。
-                    let detail = req["params"]["arguments"]["params"]["detail"]
-                        .as_str()
-                        .unwrap_or("");
-                    if detail.contains("register_rate_limited") {
-                        *shared.audit_rate_limited_seen.lock().unwrap() = true;
-                    }
-                    if detail.contains("agent_badge_rotated") {
-                        *shared.audit_rotated_seen.lock().unwrap() = true;
-                    }
-                    if detail.contains("agent_badge_rotate_failed") {
-                        *shared.audit_rotate_failed_seen.lock().unwrap() = true;
-                    }
-                    if detail.contains("agent_badge_rotate_partial") {
-                        *shared.audit_rotate_partial_seen.lock().unwrap() = true;
-                    }
-                    if detail.contains("agent_badge_rotate_denied") {
-                        *shared.audit_rotate_denied_seen.lock().unwrap() = true;
-                    }
-                    // 被拒注册审计的条数：P2-B 的「每来源每窗口最多一次」靠它计数。
-                    if detail.contains("register_rate_limited") {
-                        shared.audit_rate_limited_calls.fetch_add(1, Ordering::SeqCst);
-                        *shared.audit_rate_limited_detail.lock().unwrap() =
-                            Some(detail.to_string());
-                    }
-                    // 记录出现过的 reason token（我方固定写法 reason=<短词>），
-                    // 同一动作名下多个失败分支靠它区分。
-                    if let Some(pos) = detail.find("reason=") {
-                        let tok: String = detail[pos + "reason=".len()..]
-                            .chars()
-                            .take_while(|c| !c.is_whitespace() && *c != ',')
-                            .collect();
-                        if !tok.is_empty() {
-                            shared.audit_reasons.lock().unwrap().insert(tok);
-                        }
-                    }
-                    mcp_ok(serde_json::json!({"ok": true}).to_string())
                 }
                 _ => serde_json::json!({"jsonrpc":"2.0","id":1,
                     "error":{"code":-32601,"message":"unknown tool"}}),

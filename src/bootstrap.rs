@@ -183,6 +183,7 @@ pub(crate) fn spawn_server(
             let state = Arc::new(AppState {
                 config: Mutex::new(config.clone()),
                 agent: Mutex::new(None),
+                audit_logger: Arc::new(agent_core::audit::AuditLogger::new()),
                 config_path: path,
                 auth_cache: tokio::sync::Mutex::new(HashMap::new()),
                 ns_cache: tokio::sync::Mutex::new(HashMap::new()),
@@ -251,7 +252,7 @@ pub(crate) fn spawn_server(
                 // 避免 reg_config 在 load 展开之后被重新填充未展开副本时，persona tick 把字面量 ${...} 发往平台。
                 expand_config_llm_env(&mut reg_config);
                 tokio::spawn(async move {
-                    match build_agent(&resolve_config_for_runtime(&reg_config), local_resources.clone(), reg_state.metrics.clone()).await {
+                    match build_agent(&resolve_config_for_runtime(&reg_config), local_resources.clone(), reg_state.metrics.clone(), reg_state.audit_logger.clone()).await {
                         Ok(agent) => {
                             println!(
                                 "✓ Agent 已就绪（{}@{}）",

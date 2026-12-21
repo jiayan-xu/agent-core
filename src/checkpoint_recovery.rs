@@ -1,8 +1,8 @@
 //! Checkpoint 恢复核心（审计无关），可独立单测 / e2e 集成测试。
 //!
 //! `AgentCore::restore_checkpoint` 把「计数 + 内存重建」核心抽离到本模块的 free fn，
-//! 使 e2e 测试无需构造完整 `AgentCore`（及其 `AuditLogger` 所需的 Memoria 网络）。
-//! 审计日志（checkpoint_resume 写 Memoria）仍由 `AgentCore::restore_checkpoint` 负责，
+//! 使 e2e 测试无需构造完整 `AgentCore`（及其运行时依赖；审计日志现已仅本地落盘）。
+//! 审计日志（checkpoint_resume 本地落盘）仍由 `AgentCore::restore_checkpoint` 负责，
 //! 本模块只返回命中的 `CheckpointState`（None = 无 checkpoint，调用方跳过审计）。
 //!
 //! 这样「进程重启后真实续跑」可被纯内存集成测试覆盖，零生产污染、零网络依赖。
@@ -22,7 +22,7 @@ use crate::session::{PendingAction, SessionManager, SessionState};
 ///
 /// 从 `checkpoint_store` 读盘 → 非 New 状态计数恢复 → 按状态重建内存
 /// （session_manager 状态 / in_progress_plan / in_progress_step_results）→ 成功计数。
-/// 与 `AgentCore::restore_checkpoint` 走同一恢复路径，只是不含 Memoria 审计写。
+/// 与 `AgentCore::restore_checkpoint` 走同一恢复路径，只是不含 checkpoint_resume 审计写。
 ///
 /// 返回命中的 `CheckpointState`：`None` 表示无 checkpoint（调用方应跳过审计）；
 /// `Some(state)` 表示命中（含 New 状态），调用方据此审计。

@@ -291,7 +291,7 @@ pub(crate) async fn handle_save_config(
     save_config(&cfg);
     drop(cfg);
     let cfg = st.config.lock().await.clone();
-    match build_agent(&resolve_config_for_runtime(&cfg), st.local_resources.clone(), st.metrics.clone()).await {
+    match build_agent(&resolve_config_for_runtime(&cfg), st.local_resources.clone(), st.metrics.clone(), st.audit_logger.clone()).await {
         Ok(agent) => {
             *st.agent.lock().await = Some(Arc::new(agent));
             Json(SetupResponse {

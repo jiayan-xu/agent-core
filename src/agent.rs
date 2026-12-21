@@ -442,8 +442,8 @@ pub struct AgentCore {
     inbox_cache: tokio::sync::Mutex<InboxCache>,
     /// 会话管理器
     pub session_manager: SessionManager,
-    /// 审计日志记录器
-    pub audit_logger: AuditLogger,
+    /// 审计日志记录器（与 AppState.audit_logger 共享同一 Arc，attach_db 只在 build_agent 挂一次）
+    pub audit_logger: Arc<AuditLogger>,
     /// 工具路由缓存（P1-3 修复：精确匹配而非 starts_with）
     /// tool_name → MCP 源索引
     tool_route_cache: tokio::sync::Mutex<HashMap<String, usize>>,
@@ -1667,6 +1667,7 @@ impl AgentCore {
         checkpoint: CheckpointStore,
         local_resources: crate::resources::SharedResourceSnapshot,
         metrics: std::sync::Arc<crate::metrics::MetricsRegistry>,
+        audit_logger: Arc<AuditLogger>,
     ) -> Self {
         // Memoria 主客户端（self.mcp，供 LLM 工具执行与记忆写入复用）必须走 admin 身份 + admin 密钥：
         // memoria 的 admin 身份**仅接受 MEMORIA_ADMIN_KEY**（MEMORIA_JARVIS_BADGE 等非 admin 密钥
@@ -1891,7 +1892,7 @@ impl AgentCore {
             history_summary_cache: tokio::sync::Mutex::new(HashMap::new()),
             mutation_snapshot: tokio::sync::Mutex::new(HashMap::new()),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            audit_logger: AuditLogger::new(),
+            audit_logger,
             tool_route_cache: tokio::sync::Mutex::new(HashMap::new()),
             bg_interests: tokio::sync::Mutex::new(HashMap::new()),
             namespace_registry: std::sync::Mutex::new(NamespaceRegistry::new()),
