@@ -2025,7 +2025,7 @@ mod tray_bootstrap_tests {
         assert_eq!(
             body.matches(sync_needle).count(),
             0,
-            "候选路径鉴权失败审计不得同步等待远程上报（须经 audit_auth_fail 分流）"
+            "候选路径鉴权失败审计不得直接同步调用 auth_fail（须经 audit_auth_fail 分流）"
         );
         let helper_needle = concat!("audit_auth_fail(", "&a.audit_logger, lookup_budget");
         assert!(
