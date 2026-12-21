@@ -14517,11 +14517,14 @@ let content = format!(
     }
 
     /// 构造洞见写入 memoria 的 `memory_remember` 载荷。
+    /// `category = "insight"`：memoria 的 LLM 整合只吃 observation/NULL，
+    /// `memory_profile` 动态清单也排除带 insight 标签的行，故洞见既不进整合也不进动态清单。
     fn insight_memory_payload(ns: &str, content: String, tags: Vec<String>) -> serde_json::Value {
-        let _ = ns;
         serde_json::json!({
             "content": content,
+            "category": "insight",
             "tags": tags,
+            "namespace": ns,
             "confidence": 70,
         })
     }
@@ -14614,9 +14617,19 @@ let content = format!(
         if let Some(n) = n_entrance {
             tags.push(format!("records:{}", n));
         }
-        let ns = allowed_ns.first().map(String::as_str).unwrap_or("");
+        let Some(ns) = allowed_ns.first() else {
+            tracing::warn!("洞见未写入 memoria：allowed_ns 为空");
+            return format!("洞见: {}", reply);
+        };
         let payload = Self::insight_memory_payload(ns, content, tags);
-        let _ = self.mcp.call("memory_remember", &payload).await;
+        match self.mcp.call("memory_remember", &payload).await {
+            Ok(_) => tracing::debug!(ns = %ns, "洞见已写入 memoria"),
+            Err(e) => {
+                // 错误文本可能带远端错误对象，截断后再记日志，避免整段载荷进日志
+                let err: String = e.chars().take(200).collect();
+                tracing::warn!(ns = %ns, err = %err, "洞见写入 memoria 失败");
+            }
+        }
         format!("洞见: {}", reply)
     }
 
