@@ -21,7 +21,7 @@ use agent_core::llm::{LlmConfig, LlmProvider};
 use agent_core::metrics::MetricsRegistry;
 use agent_core::resources::SharedResourceSnapshot;
 use crate::auth::authenticate;
-use crate::config::{env_memoria_admin_key, env_memoria_jarvis_badge, extract_register_badge, memoria_audit_client, memoria_proxy_client, Config};
+use crate::config::{env_memoria_admin_key, env_memoria_jarvis_badge, extract_register_badge, memoria_proxy_client, Config};
 use crate::state::AppState;
 
 
@@ -629,16 +629,15 @@ pub(crate) async fn handle_register(
     };
     if !allowed {
         // P2-B：被拒流量本身不受限，若每次 429 都写审计（本地 SQLite 一次
-        // INSERT + 上游 memory_observe 一次写），未鉴权入口就成了 memoria 的
-        // 写放大器。只在「该来源本窗口第一次被拒」时留一条，既能按来源取证，
-        // 又让写放大与请求量脱钩。
+        // INSERT），未鉴权入口就成了本地写放大器。只在「该来源本窗口第一次
+        // 被拒」时留一条，既能按来源取证，又让写放大与请求量脱钩。
         if first_denial {
             // 来源标识：局域网地址不是密钥，是取证需要（被刷时定位机器）。
             // 取不到对端地址时写 unknown，与限流口径的「未知来源」桶一致。
             let source = ip
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            let audit = AuditLogger::new();
             audit
                 .log_identity(
                     &agent_id,
@@ -667,7 +666,7 @@ pub(crate) async fn handle_register(
     match preflight {
         Ok(true) => {
             // 已存在身份：不调 register_agent、不写 auth_cache。
-            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            let audit = AuditLogger::new();
             audit
                 .log_identity(
                     &agent_id,
@@ -686,7 +685,7 @@ pub(crate) async fn handle_register(
         Err(e) => {
             // fail-closed：上游错误只进审计（AuditLogger 内部会脱敏），
             // 绝不回给调用方，响应只给固定的用户文案。
-            let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+            let audit = AuditLogger::new();
             audit
                 .log_identity(&agent_id, "register_failed_preflight", &e)
                 .await;
@@ -748,7 +747,7 @@ pub(crate) async fn handle_register(
     }
 
     // 审计日志：记录身份注册（admin + ADMIN_KEY，禁止 admin + jarvis badge）
-    let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+    let audit = AuditLogger::new();
     audit
         .log_identity(
             &agent_id,
@@ -960,11 +959,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     if !is_admin {
         // P2-3：非管理员触达凭据签发端点必须留痕。审计含 operator（调用方
         // 身份）与固定原因；detail 绝不放上游原文。
-        let (server, cfg_admin) = {
-            let cfg = st.config.lock().await;
-            (cfg.server.clone(), cfg.memoria_admin_key.clone())
-        };
-        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+        AuditLogger::new()
             .log_identity(&caller_id, "agent_badge_rotate_denied", "reason=not_admin")
             .await;
         return (
@@ -1002,11 +997,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     let _rotate_guard = match st.rotate_lock.try_lock() {
         Ok(g) => g,
         Err(_) => {
-            let (server, cfg_admin) = {
-                let cfg = st.config.lock().await;
-                (cfg.server.clone(), cfg.memoria_admin_key.clone())
-            };
-            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            AuditLogger::new()
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_denied",
@@ -1029,7 +1020,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     if admin_key.is_empty() {
         // P3-A：端点整体不可用必须留痕，否则运维在审计里查不到「为什么轮换全挂」
         // 的原因（503 不是调用方的错）。固定 reason，detail 不放任何密钥值。
-        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+        AuditLogger::new()
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_failed",
@@ -1053,7 +1044,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         Ok(v) => v,
         Err(e) => {
             // P2-3：agent_list 传输失败留痕（固定 reason；上游原文不进审计正文）。
-            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            AuditLogger::new()
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1070,7 +1061,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         }
     };
     if list.get("status").and_then(|s| s.as_str()) != Some("ok") {
-        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+        AuditLogger::new()
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_failed",
@@ -1093,7 +1084,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         });
     let Some(row) = row else {
         // P2-3：目标不存在/已归档留痕（denied；detail 只放固定原因）。
-        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+        AuditLogger::new()
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_denied",
@@ -1113,7 +1104,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     //    轮换会把库内值换成随机值，破坏全服务鉴权。
     if agent_id == "admin" {
         // P2-3：轮换 admin 目标被拒是最该留痕的信号（denied + operator）。
-        AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+        AuditLogger::new()
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_denied",
@@ -1170,7 +1161,7 @@ pub(crate) async fn handle_agent_rotate_badge(
             // 当新凭据发出、审计记成轮换成功。故 deleted 必须 ≥ 1 才继续。
             let deleted = v.get("deleted").and_then(|d| d.as_u64()).unwrap_or(0);
             if deleted < 1 {
-                AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+                AuditLogger::new()
                     .log_identity(
                         &agent_id,
                         "agent_badge_rotate_failed",
@@ -1202,7 +1193,7 @@ pub(crate) async fn handle_agent_rotate_badge(
                 .and_then(|m| m.as_str())
                 .unwrap_or("agent_revoke 返回异常");
             // P2-3：非 revoked 的异常形状留痕（固定 reason；上游原文不进审计正文）。
-            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            AuditLogger::new()
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1216,7 +1207,7 @@ pub(crate) async fn handle_agent_rotate_badge(
                 .into_response();
         }
         Err(e) => {
-            AuditLogger::new(memoria_audit_client(&server, &cfg_admin))
+            AuditLogger::new()
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1316,7 +1307,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         }
     }
     if !rotated {
-        let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+        let audit = AuditLogger::new();
         if registered_ok {
             // P1-3：register 成功过、update 失败 → 部分成功终态。行存在、
             // 新徽章在库内但从未交出、permission 可能已被降级。绝不能指示
@@ -1352,7 +1343,7 @@ pub(crate) async fn handle_agent_rotate_badge(
 
     // 5) 清缓存已在第 3 步 revoke 成功处完成（P2-A）：覆盖成功、partial、failed
     //    三种终态。此处只记成功审计。
-    let audit = AuditLogger::new(memoria_audit_client(&server, &cfg_admin));
+    let audit = AuditLogger::new();
     audit
         .log_identity(
             &agent_id,

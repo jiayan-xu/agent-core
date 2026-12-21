@@ -1738,8 +1738,6 @@ impl AgentCore {
             Err(_) => tracing::error!("PermissionChain Mutex 中毒，跳过注册"),
         }
 
-        let mcp_for_audit = mcp.clone();
-
         // PR5: 审批闸门 + 元进化引擎（机制账本落 agent-core 本地 rusqlite）
         let approval_gate = crate::meta_evolve::ApprovalGate::from_safety(
             &config.safety,
@@ -1893,7 +1891,7 @@ impl AgentCore {
             history_summary_cache: tokio::sync::Mutex::new(HashMap::new()),
             mutation_snapshot: tokio::sync::Mutex::new(HashMap::new()),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            audit_logger: AuditLogger::new(mcp_for_audit),
+            audit_logger: AuditLogger::new(),
             tool_route_cache: tokio::sync::Mutex::new(HashMap::new()),
             bg_interests: tokio::sync::Mutex::new(HashMap::new()),
             namespace_registry: std::sync::Mutex::new(NamespaceRegistry::new()),
@@ -14516,6 +14514,19 @@ let content = format!(
         prompt
     }
 
+    /// 构造洞见写入 memoria 的 `memory_remember` 载荷。
+    /// `category = "insight"`：memoria 的 LLM 整合只吃 observation/NULL，
+    /// `memory_profile` 动态清单也排除带 insight 标签的行，故洞见既不进整合也不进动态清单。
+    fn insight_memory_payload(ns: &str, content: String, tags: Vec<String>) -> serde_json::Value {
+        serde_json::json!({
+            "content": content,
+            "category": "insight",
+            "tags": tags,
+            "namespace": ns,
+            "confidence": 70,
+        })
+    }
+
     /// 洞见发现：拉取最近 7 天数据，LLM 分析模式，存入 Memoria
     pub async fn run_insights(&self, allowed_ns: &[String]) -> String {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -14604,17 +14615,19 @@ let content = format!(
         if let Some(n) = n_entrance {
             tags.push(format!("records:{}", n));
         }
-        let _ = self
-            .mcp
-            .call(
-                "memory_remember",
-                &serde_json::json!({
-                    "content": content,
-                    "tags": tags,
-                    "confidence": 70,
-                }),
-            )
-            .await;
+        let Some(ns) = allowed_ns.first() else {
+            tracing::warn!("洞见未写入 memoria：allowed_ns 为空");
+            return format!("洞见: {}", reply);
+        };
+        let payload = Self::insight_memory_payload(ns, content, tags);
+        match self.mcp.call("memory_remember", &payload).await {
+            Ok(_) => tracing::debug!(ns = %ns, "洞见已写入 memoria"),
+            Err(e) => {
+                // 错误文本可能带远端错误对象，截断后再记日志，避免整段载荷进日志
+                let err: String = e.chars().take(200).collect();
+                tracing::warn!(ns = %ns, err = %err, "洞见写入 memoria 失败");
+            }
+        }
         format!("洞见: {}", reply)
     }
 
@@ -18579,6 +18592,27 @@ mod collab_inbox_ns_tests {
                 " ".to_string()
             ]),
             NsDoor::NoKey { star_only: true }
+        );
+    }
+}
+
+#[cfg(test)]
+mod insight_payload_tests {
+    use super::AgentCore;
+
+    #[test]
+    fn insight_payload_carries_namespace_category_and_preserves_content_tags() {
+        let payload = AgentCore::insight_memory_payload(
+            "agent/system",
+            "[洞见] 内容".to_string(),
+            vec!["insight".to_string(), "auto_discovered".to_string()],
+        );
+        assert_eq!(payload["namespace"], "agent/system");
+        assert_eq!(payload["category"], "insight");
+        assert_eq!(payload["content"], "[洞见] 内容");
+        assert_eq!(
+            payload["tags"],
+            serde_json::json!(["insight", "auto_discovered"])
         );
     }
 }
