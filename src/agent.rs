@@ -18615,4 +18615,34 @@ mod insight_payload_tests {
             serde_json::json!(["insight", "auto_discovered"])
         );
     }
+
+    /// 生产形状回归：`agent_id = "user"` → 身份命名空间 `agent/user`，
+    /// 且 `[namespace].write_deny_ns` 含它（memoria 的封存检查先于 admin 放行）。
+    /// 洞见写入目标不得是被封存的身份命名空间，必须是主记忆区。
+    #[test]
+    fn insight_payload_never_targets_sealed_identity_ns() {
+        let identity_ns = "agent/user";
+        let ns_cfg = crate::namespace::NamespaceConfig::default();
+        assert!(
+            ns_cfg.is_write_denied(identity_ns),
+            "前提：生产 write_deny_ns 含身份命名空间"
+        );
+        let allowed_ns = vec![identity_ns.to_string()];
+        // 修复前 run_insights 取 allowed_ns.first() 作为写入目标。
+        let payload = AgentCore::insight_memory_payload(
+            allowed_ns.first().expect("allowed_ns non-empty"),
+            "[洞见] 内容".to_string(),
+            vec!["insight".to_string(), "auto_discovered".to_string()],
+        );
+        assert_ne!(
+            payload["namespace"].as_str(),
+            Some(identity_ns),
+            "洞见写入目标不得是被封存的命名空间（写入会 100% 被拒）"
+        );
+        assert_eq!(
+            payload["namespace"].as_str(),
+            Some(AgentCore::memoria_main_ns().as_str()),
+            "洞见写入目标必须是主记忆区 memoria_main_ns()"
+        );
+    }
 }
