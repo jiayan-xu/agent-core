@@ -628,16 +628,16 @@ pub(crate) async fn handle_register(
         limiter.allow(std::time::Instant::now(), ip)
     };
     if !allowed {
-        // P2-B：被拒流量本身不受限，若每次 429 都写审计（本地 SQLite 一次
-        // INSERT），未鉴权入口就成了本地写放大器。只在「该来源本窗口第一次
-        // 被拒」时留一条，既能按来源取证，又让写放大与请求量脱钩。
+        // P2-B：被拒流量本身不受限，若每次 429 都写审计（环形缓冲 + 本地
+        // SQLite 一次 INSERT），未鉴权入口就成了本地写放大器。只在「该来源
+        // 本窗口第一次被拒」时留一条，既能按来源取证，又让写放大与请求量脱钩。
         if first_denial {
             // 来源标识：局域网地址不是密钥，是取证需要（被刷时定位机器）。
             // 取不到对端地址时写 unknown，与限流口径的「未知来源」桶一致。
             let source = ip
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            let audit = AuditLogger::new();
+            let audit = st.audit_logger.as_ref();
             audit
                 .log_identity(
                     &agent_id,
@@ -666,7 +666,7 @@ pub(crate) async fn handle_register(
     match preflight {
         Ok(true) => {
             // 已存在身份：不调 register_agent、不写 auth_cache。
-            let audit = AuditLogger::new();
+            let audit = st.audit_logger.as_ref();
             audit
                 .log_identity(
                     &agent_id,
@@ -685,7 +685,7 @@ pub(crate) async fn handle_register(
         Err(e) => {
             // fail-closed：上游错误只进审计（AuditLogger 内部会脱敏），
             // 绝不回给调用方，响应只给固定的用户文案。
-            let audit = AuditLogger::new();
+            let audit = st.audit_logger.as_ref();
             audit
                 .log_identity(&agent_id, "register_failed_preflight", &e)
                 .await;
@@ -747,7 +747,7 @@ pub(crate) async fn handle_register(
     }
 
     // 审计日志：记录身份注册（admin + ADMIN_KEY，禁止 admin + jarvis badge）
-    let audit = AuditLogger::new();
+    let audit = st.audit_logger.as_ref();
     audit
         .log_identity(
             &agent_id,
@@ -959,7 +959,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     if !is_admin {
         // P2-3：非管理员触达凭据签发端点必须留痕。审计含 operator（调用方
         // 身份）与固定原因；detail 绝不放上游原文。
-        AuditLogger::new()
+        st.audit_logger
             .log_identity(&caller_id, "agent_badge_rotate_denied", "reason=not_admin")
             .await;
         return (
@@ -997,7 +997,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     let _rotate_guard = match st.rotate_lock.try_lock() {
         Ok(g) => g,
         Err(_) => {
-            AuditLogger::new()
+            st.audit_logger
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_denied",
@@ -1020,7 +1020,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     if admin_key.is_empty() {
         // P3-A：端点整体不可用必须留痕，否则运维在审计里查不到「为什么轮换全挂」
         // 的原因（503 不是调用方的错）。固定 reason，detail 不放任何密钥值。
-        AuditLogger::new()
+        st.audit_logger
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_failed",
@@ -1044,7 +1044,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         Ok(v) => v,
         Err(e) => {
             // P2-3：agent_list 传输失败留痕（固定 reason；上游原文不进审计正文）。
-            AuditLogger::new()
+            st.audit_logger
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1061,7 +1061,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         }
     };
     if list.get("status").and_then(|s| s.as_str()) != Some("ok") {
-        AuditLogger::new()
+        st.audit_logger
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_failed",
@@ -1084,7 +1084,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         });
     let Some(row) = row else {
         // P2-3：目标不存在/已归档留痕（denied；detail 只放固定原因）。
-        AuditLogger::new()
+        st.audit_logger
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_denied",
@@ -1104,7 +1104,7 @@ pub(crate) async fn handle_agent_rotate_badge(
     //    轮换会把库内值换成随机值，破坏全服务鉴权。
     if agent_id == "admin" {
         // P2-3：轮换 admin 目标被拒是最该留痕的信号（denied + operator）。
-        AuditLogger::new()
+        st.audit_logger
             .log_identity(
                 &agent_id,
                 "agent_badge_rotate_denied",
@@ -1161,7 +1161,7 @@ pub(crate) async fn handle_agent_rotate_badge(
             // 当新凭据发出、审计记成轮换成功。故 deleted 必须 ≥ 1 才继续。
             let deleted = v.get("deleted").and_then(|d| d.as_u64()).unwrap_or(0);
             if deleted < 1 {
-                AuditLogger::new()
+                st.audit_logger
                     .log_identity(
                         &agent_id,
                         "agent_badge_rotate_failed",
@@ -1193,7 +1193,7 @@ pub(crate) async fn handle_agent_rotate_badge(
                 .and_then(|m| m.as_str())
                 .unwrap_or("agent_revoke 返回异常");
             // P2-3：非 revoked 的异常形状留痕（固定 reason；上游原文不进审计正文）。
-            AuditLogger::new()
+            st.audit_logger
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1207,7 +1207,7 @@ pub(crate) async fn handle_agent_rotate_badge(
                 .into_response();
         }
         Err(e) => {
-            AuditLogger::new()
+            st.audit_logger
                 .log_identity(
                     &agent_id,
                     "agent_badge_rotate_failed",
@@ -1307,7 +1307,7 @@ pub(crate) async fn handle_agent_rotate_badge(
         }
     }
     if !rotated {
-        let audit = AuditLogger::new();
+        let audit = st.audit_logger.as_ref();
         if registered_ok {
             // P1-3：register 成功过、update 失败 → 部分成功终态。行存在、
             // 新徽章在库内但从未交出、permission 可能已被降级。绝不能指示
@@ -1343,7 +1343,7 @@ pub(crate) async fn handle_agent_rotate_badge(
 
     // 5) 清缓存已在第 3 步 revoke 成功处完成（P2-A）：覆盖成功、partial、failed
     //    三种终态。此处只记成功审计。
-    let audit = AuditLogger::new();
+    let audit = st.audit_logger.as_ref();
     audit
         .log_identity(
             &agent_id,
@@ -1583,6 +1583,7 @@ pub(crate) async fn build_agent(
     config: &Config,
     local_resources: SharedResourceSnapshot,
     metrics: Arc<MetricsRegistry>,
+    audit_logger: Arc<AuditLogger>,
 ) -> Result<AgentCore, String> {
     // 单元 C：进程级注入 `[dept_ops] investigate_keywords`（build_agent 直接收 Config
     // 的调用路径也生效；重复调用为 OnceLock 幂等）。
@@ -1763,6 +1764,7 @@ pub(crate) async fn build_agent(
         checkpoint,
         local_resources,
         metrics,
+        audit_logger,
     );
     // A1: safe_mode 激活时，抑制危险/未分类/外发工具的自动执行（需人工介入解除）。
     {
@@ -2285,7 +2287,10 @@ mod register_rate_limit_tests {
     use axum::Json;
 
     use crate::state::AppState;
-    use crate::test_support::{assert_safe_server, build_state, FakeMemoria};
+    use crate::test_support::{
+        assert_safe_server, build_state, identity_audit_action_seen, identity_audit_events,
+        FakeMemoria,
+    };
 
     use super::{handle_register, RegisterRequest};
 
@@ -2378,7 +2383,7 @@ mod register_rate_limit_tests {
             "被限请求不得再调 register_agent"
         );
         assert!(
-            *fake.shared.audit_rate_limited_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "register_rate_limited"),
             "超限必须写审计事件 register_rate_limited"
         );
     }
@@ -2449,7 +2454,7 @@ mod register_rate_limit_tests {
             "超限响应体应只有 ok/error 两键"
         );
         assert!(
-            *fake.shared.audit_rate_limited_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "register_rate_limited"),
             "必须写审计事件 register_rate_limited"
         );
     }
@@ -2482,10 +2487,10 @@ mod register_rate_limit_tests {
 
     /// P2-B（红灯）：同一来源同一窗口内，第 2 次及以后的被拒不得再写审计。
     ///
-    /// 修前每次 429 都 `audit.log_identity(...)`，本地 SQLite 一次 INSERT 加
-    /// 一次上游 `memory_observe`，被拒流量本身不受限，等于给未鉴权入口开了
-    /// 一个无上限的写放大器。修后 RegisterLimiter 只在「该来源本窗口首次被拒」
-    /// 时返回首次标记，handler 据此只审计一次。
+    /// 修前每次 429 都 `audit.log_identity(...)`，未鉴权入口成了无上限写
+    /// 放大器（现在每次都落共享持久 logger 的环形缓冲 + SQLite）。修后
+    /// RegisterLimiter 只在「该来源本窗口首次被拒」时返回首次标记，handler
+    /// 据此只审计一次。
     #[tokio::test]
     async fn repeated_denials_from_same_source_audit_once_per_window() {
         let fake = FakeMemoria::spawn();
@@ -2503,9 +2508,7 @@ mod register_rate_limit_tests {
             assert_eq!(status, 429, "第 {} 次连发仍应 429", n + 1);
         }
         assert_eq!(
-            fake.shared
-                .audit_rate_limited_calls
-                .load(std::sync::atomic::Ordering::SeqCst),
+            identity_audit_events(&env.st, "register_rate_limited").len(),
             1,
             "同一来源同一窗口内 5 次被拒只应写 1 条 register_rate_limited 审计"
         );
@@ -2524,16 +2527,12 @@ mod register_rate_limit_tests {
                 call_raw(&env.st, register_req(&format!("s{i}")), Some(ip(6, 60))).await;
         }
         let _ = call_raw(&env.st, register_req("over"), Some(ip(6, 60))).await;
-        let detail = fake
-            .shared
-            .audit_rate_limited_detail
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("必须已写入一条 register_rate_limited 审计");
+        let events = identity_audit_events(&env.st, "register_rate_limited");
+        assert_eq!(events.len(), 1, "已知来源被拒应恰好写一条审计");
         assert!(
-            detail.contains("source=192.168.6.60"),
-            "被拒审计必须带来源 IP（实际 detail={detail}）"
+            events[0].detail.contains("source=192.168.6.60"),
+            "被拒审计必须带来源 IP（实际 detail={}）",
+            events[0].detail
         );
         // 未知来源桶：同一套路，detail 必须写 unknown。
         let _ = call_raw(&env.st, register_req("x"), None).await;
@@ -2541,16 +2540,15 @@ mod register_rate_limit_tests {
             let _ = call_raw(&env.st, register_req(&format!("y{i}")), None).await;
         }
         let _ = call_raw(&env.st, register_req("z"), None).await;
-        let detail = fake
-            .shared
-            .audit_rate_limited_detail
-            .lock()
-            .unwrap()
-            .clone()
+        let events = identity_audit_events(&env.st, "register_rate_limited");
+        let unknown = events
+            .iter()
+            .find(|e| e.detail.contains("source=unknown"))
             .expect("未知来源被拒也必须有审计");
         assert!(
-            detail.contains("source=unknown"),
-            "取不到来源时必须写 source=unknown（实际 detail={detail}）"
+            unknown.detail.contains("source=unknown"),
+            "取不到来源时必须写 source=unknown（实际 detail={}）",
+            unknown.detail
         );
     }
 }
@@ -2564,7 +2562,8 @@ mod rotate_badge_tests {
     use crate::state::{AppState, NsCacheEntry};
     use crate::test_support::{
         assert_safe_server, assert_safe_server_without_admin_key, build_state,
-        build_state_with_admin_key, FakeMemoria, ADMIN_TAG, TEST_KEY,
+        build_state_with_admin_key, identity_audit_action_seen, identity_audit_reason_seen,
+        FakeMemoria, ADMIN_TAG, TEST_KEY,
     };
 
     use super::{handle_agent_rotate_badge, RotateBadgeRequest};
@@ -2640,7 +2639,7 @@ mod rotate_badge_tests {
         (status, body)
     }
 
-    /// 只取档案相关工具的调用序列（initialize/get_allowed_ns/memory_observe 不计）。
+    /// 只取档案相关工具的调用序列（initialize/get_allowed_ns 等不计）。
     fn tool_sequence(fake: &FakeMemoria) -> Vec<String> {
         fake.shared
             .methods
@@ -2802,15 +2801,15 @@ mod rotate_badge_tests {
         );
         // P2-6：成功审计必须有断言守护。把成功审计整段删掉，本用例应红。
         assert!(
-            *fake.shared.audit_rotated_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotated"),
             "成功路径必须写审计 agent_badge_rotated"
         );
         assert!(
-            !*fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            !identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "成功路径不得写 agent_badge_rotate_failed"
         );
         assert!(
-            !*fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            !identity_audit_action_seen(&env.st, "agent_badge_rotate_partial"),
             "成功路径不得写 agent_badge_rotate_partial"
         );
     }
@@ -2835,16 +2834,11 @@ mod rotate_badge_tests {
         );
         // P2-3：404 必须留痕（denied + reason=target_not_found）。
         assert!(
-            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_denied"),
             "404 必须写审计 agent_badge_rotate_denied"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("target_not_found"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_denied", "target_not_found"),
             "404 审计必须带 reason=target_not_found"
         );
     }
@@ -2875,16 +2869,11 @@ mod rotate_badge_tests {
         );
         // P2-3：轮换 admin 目标被拒必须留痕（denied + reason=admin_target）。
         assert!(
-            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_denied"),
             "admin 目标拒绝必须写审计 agent_badge_rotate_denied"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("admin_target"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_denied", "admin_target"),
             "admin 目标拒绝审计必须带 reason=admin_target"
         );
     }
@@ -2906,7 +2895,7 @@ mod rotate_badge_tests {
             .count();
         assert_eq!(register_attempts, 3, "应重试到第三次");
         assert!(
-            !*fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            !identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "最终成功不得写失败审计"
         );
     }
@@ -2926,11 +2915,11 @@ mod rotate_badge_tests {
             Some("重签失败，身份已移除，请让本人重新走注册")
         );
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "必须写审计 agent_badge_rotate_failed"
         );
         assert!(
-            !*fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            !identity_audit_action_seen(&env.st, "agent_badge_rotate_partial"),
             "register 从未成功不得记 agent_badge_rotate_partial（两种终态互斥）"
         );
         assert_eq!(
@@ -2981,16 +2970,11 @@ mod rotate_badge_tests {
         );
         // P2-3：403 必须留痕（denied + reason=not_admin）。
         assert!(
-            *fake.shared.audit_rotate_denied_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_denied"),
             "403 必须写审计 agent_badge_rotate_denied"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("not_admin"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_denied", "not_admin"),
             "403 审计必须带 reason=not_admin"
         );
     }
@@ -3045,16 +3029,11 @@ mod rotate_badge_tests {
             "deleted:0 后不得继续 register_agent"
         );
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "deleted:0 必须写 agent_badge_rotate_failed 审计"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("revoke_deleted_zero"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "revoke_deleted_zero"),
             "失败审计必须带 reason=revoke_deleted_zero"
         );
     }
@@ -3121,20 +3100,15 @@ mod rotate_badge_tests {
              (auth_cached={auth_cached}, ns_cached={ns_cached})"
         );
         assert!(
-            *fake.shared.audit_rotate_partial_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_partial"),
             "必须写审计 agent_badge_rotate_partial"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("update_failed"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_partial", "update_failed"),
             "partial 审计必须带 reason=update_failed"
         );
         assert!(
-            !*fake.shared.audit_rotated_seen.lock().unwrap(),
+            !identity_audit_action_seen(&env.st, "agent_badge_rotated"),
             "未轮换成功不得写 agent_badge_rotated"
         );
     }
@@ -3268,16 +3242,11 @@ mod rotate_badge_tests {
             "503 不得调 agent_list/revoke/register"
         );
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "503 必须写 agent_badge_rotate_failed 审计"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("admin_key_unconfigured"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "admin_key_unconfigured"),
             "审计必须带 reason=admin_key_unconfigured"
         );
     }
@@ -3292,16 +3261,11 @@ mod rotate_badge_tests {
         let (status, body) = call(&env.st, admin_headers(), TARGET).await;
         assert_eq!(status, 502, "agent_list 不可用应 502 (body={body})");
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "agent_list 传输失败必须写 agent_badge_rotate_failed"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("agent_list_transport"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "agent_list_transport"),
             "审计必须带 reason=agent_list_transport"
         );
     }
@@ -3316,16 +3280,11 @@ mod rotate_badge_tests {
         let (status, body) = call(&env.st, admin_headers(), TARGET).await;
         assert_eq!(status, 502, "agent_list 异常应 502 (body={body})");
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "agent_list 状态异常必须写 agent_badge_rotate_failed"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("agent_list_status"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "agent_list_status"),
             "审计必须带 reason=agent_list_status"
         );
     }
@@ -3341,16 +3300,11 @@ mod rotate_badge_tests {
         let (status, body) = call(&env.st, admin_headers(), TARGET).await;
         assert_eq!(status, 502, "agent_revoke 不可用应 502 (body={body})");
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "agent_revoke 传输失败必须写 agent_badge_rotate_failed"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("revoke_transport"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "revoke_transport"),
             "审计必须带 reason=revoke_transport"
         );
     }
@@ -3376,16 +3330,11 @@ mod rotate_badge_tests {
             "非 revoked 形状下库内行必须仍在（P3-C：假服务只在 status=revoked 时删行）"
         );
         assert!(
-            *fake.shared.audit_rotate_failed_seen.lock().unwrap(),
+            identity_audit_action_seen(&env.st, "agent_badge_rotate_failed"),
             "非 revoked 形状必须写 agent_badge_rotate_failed"
         );
         assert!(
-            fake
-                .shared
-                .audit_reasons
-                .lock()
-                .unwrap()
-                .contains("revoke_status_not_revoked"),
+            identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "revoke_status_not_revoked"),
             "审计必须带 reason=revoke_status_not_revoked"
         );
     }

@@ -147,10 +147,9 @@ async fn authenticate_with(
     authenticate_with_lookup_budget(headers, st, require_key, None).await
 }
 
-/// 鉴权失败审计落点：`Unavailable` 原本就走后台上报；有查询预算的引导候选路径
-/// （`lookup_budget.is_some()`）无论失败分类（含 `Denied`）一律走 detached，避免
-/// Memoria 给出明确拒绝后在上报阶段挂住，把 401 延迟拖过托盘超时。
-/// 无预算的非候选路径保持原样：`Denied` 仍同步等待远程上报完成。
+/// 鉴权失败审计落点：`Unavailable` 与有查询预算的引导候选路径（`lookup_budget.is_some()`）
+/// 无论失败分类（含 `Denied`）一律走 detached 入口，避免审计拖慢 401。
+/// 无预算的非候选路径走同步入口。（2026-12-21 起审计仅本地落盘，见 ADR-006。）
 async fn audit_auth_fail(
     logger: &AuditLogger,
     lookup_budget: Option<Duration>,
@@ -2009,8 +2008,8 @@ mod tray_bootstrap_tests {
     }
 
     /// 源码锚定：候选路径（lookup_budget = Some）的鉴权失败审计一律走 detached——
-    /// `authenticate_with_lookup_budget` 内不得直接同步调用 `auth_fail`（Denied 也
-    /// 不得等待远程 memory_observe），改由 `audit_auth_fail` 按预算分流。
+    /// `authenticate_with_lookup_budget` 内不得直接同步调用 `auth_fail`，改由
+    /// `audit_auth_fail` 按预算分流（2026-12-21 起审计仅本地落盘，不再有远程上报）。
     #[test]
     fn candidate_auth_fail_audit_never_blocks_on_remote_observe() {
         let source: &str = include_str!("auth.rs");
@@ -2026,7 +2025,7 @@ mod tray_bootstrap_tests {
         assert_eq!(
             body.matches(sync_needle).count(),
             0,
-            "候选路径鉴权失败审计不得同步等待远程上报（须经 audit_auth_fail 分流）"
+            "候选路径鉴权失败审计不得直接同步调用 auth_fail（须经 audit_auth_fail 分流）"
         );
         let helper_needle = concat!("audit_auth_fail(", "&a.audit_logger, lookup_budget");
         assert!(
@@ -2036,7 +2035,7 @@ mod tray_bootstrap_tests {
     }
 
     /// 有预算（候选路径）的明确拒绝审计走 detached：`audit_auth_fail`
-    /// 必须立即返回且本地环形缓冲已有 auth_fail 事件。
+    /// 必须立即返回且本地环形缓冲已有 auth_fail 事件（审计仅本地落盘）。
     #[tokio::test]
     async fn candidate_denied_audit_returns_without_waiting_remote_observe() {
         let logger = AuditLogger::new();
@@ -2052,13 +2051,13 @@ mod tray_bootstrap_tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_millis(300),
-            "候选路径 Denied 审计不得等待远程上报，实际耗时 {elapsed:?}"
+            "候选路径 Denied 审计应立即返回（实际耗时 {elapsed:?}）"
         );
         let events = logger.recent_events(None, Some("auth_fail"), 10);
         assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
     }
 
-    /// 无预算（非候选路径）的明确拒绝审计：审计只落本地，不等远程上报。
+    /// 无预算（非候选路径）的明确拒绝审计：审计仅本地落盘（无远程上报），确认环形缓冲有事件。
     #[tokio::test]
     async fn non_candidate_denied_audit_records_locally() {
         let logger = AuditLogger::new();
@@ -2074,7 +2073,7 @@ mod tray_bootstrap_tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < Duration::from_millis(300),
-            "审计只落本地，不得等待远程上报，实际耗时 {elapsed:?}"
+            "审计仅本地落盘，应立即返回（实际耗时 {elapsed:?}）"
         );
         assert_eq!(logger.recent_events(None, Some("auth_fail"), 10).len(), 1);
     }
