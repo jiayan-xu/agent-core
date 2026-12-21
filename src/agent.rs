@@ -14516,6 +14516,16 @@ let content = format!(
         prompt
     }
 
+    /// 构造洞见写入 memoria 的 `memory_remember` 载荷。
+    fn insight_memory_payload(ns: &str, content: String, tags: Vec<String>) -> serde_json::Value {
+        let _ = ns;
+        serde_json::json!({
+            "content": content,
+            "tags": tags,
+            "confidence": 70,
+        })
+    }
+
     /// 洞见发现：拉取最近 7 天数据，LLM 分析模式，存入 Memoria
     pub async fn run_insights(&self, allowed_ns: &[String]) -> String {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -14604,17 +14614,9 @@ let content = format!(
         if let Some(n) = n_entrance {
             tags.push(format!("records:{}", n));
         }
-        let _ = self
-            .mcp
-            .call(
-                "memory_remember",
-                &serde_json::json!({
-                    "content": content,
-                    "tags": tags,
-                    "confidence": 70,
-                }),
-            )
-            .await;
+        let ns = allowed_ns.first().map(String::as_str).unwrap_or("");
+        let payload = Self::insight_memory_payload(ns, content, tags);
+        let _ = self.mcp.call("memory_remember", &payload).await;
         format!("洞见: {}", reply)
     }
 
@@ -18579,6 +18581,27 @@ mod collab_inbox_ns_tests {
                 " ".to_string()
             ]),
             NsDoor::NoKey { star_only: true }
+        );
+    }
+}
+
+#[cfg(test)]
+mod insight_payload_tests {
+    use super::AgentCore;
+
+    #[test]
+    fn insight_payload_carries_namespace_category_and_preserves_content_tags() {
+        let payload = AgentCore::insight_memory_payload(
+            "agent/system",
+            "[洞见] 内容".to_string(),
+            vec!["insight".to_string(), "auto_discovered".to_string()],
+        );
+        assert_eq!(payload["namespace"], "agent/system");
+        assert_eq!(payload["category"], "insight");
+        assert_eq!(payload["content"], "[洞见] 内容");
+        assert_eq!(
+            payload["tags"],
+            serde_json::json!(["insight", "auto_discovered"])
         );
     }
 }
