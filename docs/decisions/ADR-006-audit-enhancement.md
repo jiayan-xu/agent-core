@@ -12,7 +12,7 @@ P0/P1 阶段已零散埋点（鉴权失败、边界拒绝、审批），但事�
 ## Decision
 1. **统一事件模型**：`audit.rs` 定义 9 类 `AuditEventType`（serde `snake_case` 稳定字符串）：`AuthFail` / `BoundaryDeny` / `ApprovalCreated` / `ApprovalApproved` / `ApprovalRejected` / `McpRetry` / `CheckpointResume` / `HarnessHit` / `ToolInvocation` / `IdentityChange`。
 2. **链路 `trace_id`**：`new_trace_id()` = 纳秒时间戳 + `AtomicU64` 自增序号（免 `uuid` 依赖）；一次 `chat()` 生成并下穿 `llm_loop` → `call_tool_routed`，同链事件共享。
-3. **双写**：事件异步写 Memoria `memory_observe`（耐久，失败忽略）+ 本地有界环形缓冲 `Mutex<VecDeque<AuditEvent>>`（容量 `RING_CAPACITY=2000`），供即时查询。
+3. **本地落盘**：事件写本地有界环形缓冲 `Mutex<VecDeque<AuditEvent>>`（容量 `RING_CAPACITY=2000`）+ 本地耐久库 `audit_events.db`，供即时查询。（2026-12-21 移除向 Memoria `memory_observe` 的远程镜像：载荷缺 `namespace`，自上线起从未被接受，且无消费方。）
 4. **只读查询 API**：`GET /api/admin/audit`（需鉴权）支持 `trace_id` / `event` / `limit` 过滤。
 5. **脱敏**：`redact()` 对 `admin_key` / `api_key` / `token` / `password` / `secret` / `authorization` 等值的敏感字段替换为 `***`，默认不落明文凭证。
 

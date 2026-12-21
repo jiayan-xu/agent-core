@@ -4,21 +4,22 @@
 //! CheckpointResume / HarnessHit / ToolInvocation / IdentityChange），
 //! 每条事件带 `trace_id`（同一请求链路可串联）+ `session_id`（可选）+ 已脱敏 detail。
 //!
-//! 双写：
-//! 1. 异步写入 Memoria 的 audit_log（耐久，失败忽略，不阻塞主流程）；
-//! 2. 本地有界环形缓冲（`events`），供只读审计查询 API（`/api/admin/audit`）即时返回，
-//!    无需每次查询都打 Memoria。
+//! 落盘：
+//! 1. 本地有界环形缓冲（`events`），供只读审计查询 API（`/api/admin/audit`）即时返回；
+//! 2. 挂载后的本地耐久库 `audit_events.db`（best-effort）。
+//!
+//! 2026-12-21 移除向 Memoria `memory_observe` 的远程镜像：该载荷缺 `namespace`
+//! 自上线起从未被接受，且没有消费方；Memoria 自身的 audit.db 已记录到达它的调用。
 //!
 //! 敏感字段（admin_key / api_key / token / password / secret 等）在写入前脱敏。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
-use crate::mcp_client::McpClient;
 use serde::Serialize;
 
 /// 统一审计事件类型
@@ -139,7 +140,6 @@ pub fn new_trace_id() -> String {
 
 /// 审计日志记录器
 pub struct AuditLogger {
-    mcp: McpClient,
     /// 本地有界环形缓冲（只读查询 API 用）
     events: Mutex<VecDeque<AuditEvent>>,
     /// A3 (OpenClaw 吸收): 本地耐久审计元数据表（SQLite）。
@@ -149,65 +149,17 @@ pub struct AuditLogger {
 
 const RING_CAPACITY: usize = 2000;
 
-/// 后台远程审计任务在飞上限：memoria 挂住时每个任务可达约 90 秒，反复的候选
-/// 请求不能让任务无界堆积；达到上限后只保留本地落盘，远程上报丢弃。
-const MAX_INFLIGHT_DETACHED_AUDIT: usize = 8;
-/// 当前在飞的后台远程审计任务数。
-static INFLIGHT_DETACHED_AUDIT: AtomicUsize = AtomicUsize::new(0);
-/// 上次「超限丢弃远程上报」WARN 的 unix 秒数（节流：每 60 秒最多一条）。
-static LAST_DETACHED_AUDIT_DROP_WARN: AtomicU64 = AtomicU64::new(0);
-const DETACHED_AUDIT_DROP_WARN_INTERVAL_SECS: u64 = 60;
-
-/// 在飞名额的 RAII 句柄：任务正常结束或 panic 展开时自动归还名额。
-struct DetachedAuditSlot;
-
-impl Drop for DetachedAuditSlot {
-    fn drop(&mut self) {
-        INFLIGHT_DETACHED_AUDIT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// 尝试占用一个后台远程审计名额；达到上限返回 `None`。
-fn acquire_detached_audit_slot() -> Option<DetachedAuditSlot> {
-    INFLIGHT_DETACHED_AUDIT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_INFLIGHT_DETACHED_AUDIT).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| DetachedAuditSlot)
-}
-
-/// 超限丢弃远程上报的节流 WARN（每 60 秒最多一条）。
-fn warn_detached_audit_overflow() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_DETACHED_AUDIT_DROP_WARN.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= DETACHED_AUDIT_DROP_WARN_INTERVAL_SECS
-        && LAST_DETACHED_AUDIT_DROP_WARN
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        tracing::warn!(
-            limit = MAX_INFLIGHT_DETACHED_AUDIT,
-            "后台审计远程上报在飞任务已达上限，本次仅保留本地落盘（远程上报丢弃）"
-        );
-    }
-}
-
 impl AuditLogger {
-    /// 创建审计日志记录器（复用指向 Memoria 的 MCP 连接）
-    pub fn new(mcp: McpClient) -> Self {
+    /// 创建审计日志记录器（仅本地落盘，不持有远程连接）
+    pub fn new() -> Self {
         AuditLogger {
-            mcp,
             events: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             db: Mutex::new(None),
         }
     }
 
     /// A3: 挂载（或创建）本地耐久审计库 `audit_events.db`。
-    /// 失败仅告警，不影响内存环形缓冲与 Memoria 双写（best-effort 耐久层）。
+    /// 失败仅告警，不影响内存环形缓冲（best-effort 耐久层）。
     pub fn attach_db(&self, path: &str) {
         match Connection::open(path) {
             Ok(c) => {
@@ -275,43 +227,15 @@ impl AuditLogger {
         ev
     }
 
-    /// 构造 memory_observe 远程上报载荷。
-    fn observe_payload(ev: &AuditEvent) -> serde_json::Value {
-        serde_json::json!({
-            "agent_id": &ev.agent_id,
-            "tool": format!("audit/{}", ev.event_type.as_str()),
-            "params": serde_json::json!({
-                "trace_id": &ev.trace_id,
-                "session_id": &ev.session_id,
-                "detail": &ev.detail,
-            }),
-            "allowed": true,
-        })
-    }
-
-    /// 记录一条事件（脱敏 → 入环 → 耐久库 → 等待异步写 Memoria）
+    /// 记录一条事件（脱敏 → 入环 → 本地耐久库），仅本地落盘，不发送远程请求。
     pub async fn record_event(&self, ev: AuditEvent) {
-        let ev = self.persist_local(ev);
-        let payload = Self::observe_payload(&ev);
-        let _ = self.mcp.call("memory_observe", &payload).await;
+        self.persist_local(ev);
     }
 
-    /// 本地落盘后把远程上报放进后台任务（失败丢弃），不阻塞调用方。
-    /// 仅用于 memoria 不可达或引导候选路径触发的审计，避免 memoria 挂住时拖死响应。
-    /// 后台任务在飞数有上限（`MAX_INFLIGHT_DETACHED_AUDIT`）：达到上限时只保留
-    /// 本地落盘，远程上报丢弃并打节流 WARN。
+    /// 本地落盘（脱敏 → 入环 → 本地耐久库），不阻塞调用方、不发送远程请求。
+    /// 保留独立入口供 memoria 不可达或引导候选路径触发的审计复用。
     pub fn record_event_detached(&self, ev: AuditEvent) {
-        let ev = self.persist_local(ev);
-        let payload = Self::observe_payload(&ev);
-        let Some(slot) = acquire_detached_audit_slot() else {
-            warn_detached_audit_overflow();
-            return;
-        };
-        let mcp = self.mcp.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            let _ = mcp.call("memory_observe", &payload).await;
-        });
+        self.persist_local(ev);
     }
 
     /// 只读查询：按 trace_id / event_type 过滤，返回最近 limit 条
@@ -397,8 +321,7 @@ impl AuditLogger {
         .await;
     }
 
-    /// 鉴权不可达审计（memoria 不可达未判定身份）：本地落盘后远程上报后台进行，
-    /// 不阻塞调用方，避免 memoria 挂住时拖死引导响应。
+    /// 鉴权不可达审计（memoria 不可达未判定身份）：本地落盘（不阻塞调用方）。
     pub async fn auth_fail_detached(&self, agent_id: &str, detail: &str) {
         self.record_event_detached(AuditEvent {
             ts: now_ts(),
@@ -411,7 +334,7 @@ impl AuditLogger {
     }
 
     /// 本地引导鉴权放行（2026-12-16）：memoria 不可达时托盘经回环调用服务编排路由。
-    /// 本地落盘后远程上报后台进行，不阻塞响应（memoria 不可达触发的审计路径）。
+    /// 本地落盘，不阻塞响应（memoria 不可达触发的审计路径）。
     pub async fn auth_bootstrap(&self, agent_id: &str, detail: &str) {
         self.record_event_detached(AuditEvent {
             ts: now_ts(),
@@ -764,50 +687,11 @@ mod tests {
         );
     }
 
-    /// 本机回环临时端口上的延迟假 MCP 服务：对每个请求先睡 `delay` 再回成功响应。
-    /// 用于证明审计的远程上报不阻塞调用方（延迟假 memoria）。
-    fn spawn_delayed_mcp(delay: std::time::Duration) -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind delayed fake");
-        let addr = format!("http://{}", listener.local_addr().expect("delayed fake addr"));
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(mut stream) = conn else { break };
-                std::thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    let mut buf = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    loop {
-                        let Ok(n) = stream.read(&mut tmp) else { return };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    std::thread::sleep(delay);
-                    let payload = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true}"}]}}"#;
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(payload.as_bytes());
-                    let _ = stream.flush();
-                });
-            }
-        });
-        addr
-    }
-
-    /// 本地引导审计（memoria 不可达触发）不得等待远程上报：慢 memoria（延迟 2s）
-    /// 下 `auth_bootstrap` 必须在远小于延迟的时间内返回，且本地环形缓冲已有事件。
+    /// 本地引导审计（memoria 不可达触发）只落本地：`auth_bootstrap` 立即返回，
+    /// 本地环形缓冲已有事件。
     #[tokio::test]
     async fn auth_bootstrap_is_non_blocking_and_records_locally() {
-        let addr = spawn_delayed_mcp(std::time::Duration::from_secs(2));
-        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
+        let logger = AuditLogger::new();
         let t0 = std::time::Instant::now();
         logger
             .auth_bootstrap("tray-local", "path=/api/services/mem/restart reason=memoria_unreachable")
@@ -815,19 +699,18 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < std::time::Duration::from_millis(500),
-            "auth_bootstrap 不得等待远程上报，实际耗时 {elapsed:?}"
+            "auth_bootstrap 不得阻塞调用方，实际耗时 {elapsed:?}"
         );
         let events = logger.recent_events(None, Some("auth_bootstrap"), 10);
         assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_bootstrap 事件");
         assert_eq!(events[0].agent_id, "tray-local");
     }
 
-    /// 鉴权不可达（memory 不可达原因此触发的 auth_fail）不得等待远程上报：
-    /// `auth_fail_detached` 必须在远小于延迟的时间内返回，且本地环形缓冲已有事件。
+    /// 鉴权不可达（memory 不可达原因此触发的 auth_fail）只落本地：
+    /// `auth_fail_detached` 立即返回，本地环形缓冲已有事件。
     #[tokio::test]
     async fn auth_fail_detached_is_non_blocking_and_records_locally() {
-        let addr = spawn_delayed_mcp(std::time::Duration::from_secs(2));
-        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
+        let logger = AuditLogger::new();
         let t0 = std::time::Instant::now();
         logger
             .auth_fail_detached("tray-local", "Memoria 不可达，未能校验身份")
@@ -835,15 +718,15 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed < std::time::Duration::from_millis(500),
-            "不可达 auth_fail 不得等待远程上报，实际耗时 {elapsed:?}"
+            "不可达 auth_fail 不得阻塞调用方，实际耗时 {elapsed:?}"
         );
         let events = logger.recent_events(None, Some("auth_fail"), 10);
         assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
         assert_eq!(events[0].agent_id, "tray-local");
     }
 
-    /// 计数版延迟假 MCP：`tools/call` 延迟 `delay` 并计入返回的计数器，
-    /// 其它请求（initialize 等）立即成功回复。用于观察后台审计任务的在飞数。
+    /// 计数版假 MCP：收到 `tools/call` 请求时计入返回的计数器，
+    /// 其它请求（initialize 等）立即成功回复。用于断言审计不再发出远程工具调用。
     fn spawn_counting_delayed_tools_call(
         delay: std::time::Duration,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -915,112 +798,69 @@ mod tests {
         (addr, calls)
     }
 
-    /// 串行化会检查在飞名额全局计数的用例（Rust 测试默认并行）。
-    static DETACHED_SLOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// 后台审计远程上报必须有界：延迟假 memoria 下连续触发超过上限的次数，
-    /// 实际发出的 memory_observe 不得超过在飞上限，本地落盘完整保留，调用方不阻塞。
+    /// 回归：`record_event` 与 `record_event_detached` 只落本地（环形缓冲 + 耐久库），
+    /// 不再向假 memoria 发送任何 `memory_observe`（工具调用）请求。
+    /// 改写前旧实现会发出请求（计数为 2），本测试为红；删除远程转发后转绿：
+    /// `AuditLogger` 不再持有任何客户端，假服务器仅作哨兵。
     #[tokio::test]
-    async fn detached_audit_remote_tasks_are_bounded_and_non_blocking() {
-        const LIMIT: usize = 8;
-        const TOTAL: usize = 30;
-        let _serial = DETACHED_SLOT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (addr, calls) = spawn_counting_delayed_tools_call(std::time::Duration::from_secs(1));
-        let logger = AuditLogger::new(McpClient::new(&addr, "audit-test", "x"));
-        for i in 0..TOTAL {
-            let t0 = std::time::Instant::now();
-            logger.record_event_detached(AuditEvent {
+    async fn record_event_and_detached_send_no_memory_observe() {
+        let (_addr, calls) = spawn_counting_delayed_tools_call(std::time::Duration::from_millis(0));
+        let logger = AuditLogger::new();
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-core-audit-regression-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        logger.attach_db(&db_path.to_string_lossy());
+
+        logger
+            .record_event(AuditEvent {
                 ts: now_ts(),
-                trace_id: format!("bounded-{i}"),
+                trace_id: "regression-sync".into(),
                 agent_id: "tray-local".into(),
                 session_id: None,
                 event_type: AuditEventType::AuthFail,
-                detail: "bounded-test".into(),
-            });
-            let elapsed = t0.elapsed();
-            assert!(
-                elapsed < std::time::Duration::from_millis(100),
-                "record_event_detached 不得阻塞调用方，实际耗时 {elapsed:?}"
-            );
-        }
-        assert_eq!(
-            logger
-                .recent_events(None, Some("auth_fail"), TOTAL + 1)
-                .len(),
-            TOTAL,
-            "超限丢弃远程上报时本地落盘必须完整保留"
-        );
-        // 等已 spawn 的任务把请求发到假服务器（或超时），统计实际发出的 memory_observe。
-        let mut observed = 0usize;
-        for _ in 0..100 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            observed = calls.load(std::sync::atomic::Ordering::SeqCst);
-            if observed >= LIMIT {
-                break;
-            }
-        }
-        assert!(observed > 0, "后台任务应发出远程上报");
-        assert!(
-            observed <= LIMIT,
-            "后台远程上报在飞任务数不得超过上限 {LIMIT}（实际发出 {observed}）"
-        );
-        // 等任务结束归还名额，保证同进程后续用例从干净的在飞计数开始。
-        for _ in 0..200 {
-            if INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst),
-            0,
-            "后台任务结束后必须归还在飞名额"
-        );
-    }
-
-    /// 在飞名额由 RAII 归还：任务 panic 展开时同样释放，不泄漏名额。
-    #[tokio::test]
-    async fn detached_audit_slot_is_released_on_task_panic() {
-        let _serial = DETACHED_SLOT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // 等其它用例的短暂后台任务归还名额后再测（Rust 测试默认并行）。
-        for _ in 0..100 {
-            if INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst),
-            0,
-            "用例开始前在飞名额应为 0"
-        );
-        let slot = acquire_detached_audit_slot().expect("free slot");
-        assert_eq!(INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst), 1);
-        let handle = tokio::spawn(async move {
-            let _slot = slot;
-            panic!("simulated detached audit task panic");
+                detail: "regression-sync".into(),
+            })
+            .await;
+        logger.record_event_detached(AuditEvent {
+            ts: now_ts(),
+            trace_id: "regression-detached".into(),
+            agent_id: "tray-local".into(),
+            session_id: None,
+            event_type: AuditEventType::AuthFail,
+            detail: "regression-detached".into(),
         });
-        assert!(handle.await.is_err(), "spawned task should panic");
+
+        // 留出窗口让旧实现的后台任务/同步调用把请求发到假服务器。
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(
-            INFLIGHT_DETACHED_AUDIT.load(Ordering::SeqCst),
+            calls.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "任务 panic 后名额必须归还"
+            "审计事件不得再发送 memory_observe 请求"
         );
+        assert_eq!(
+            logger.recent_events(None, Some("auth_fail"), 10).len(),
+            2,
+            "本地环形缓冲应保留两条事件"
+        );
+        assert_eq!(
+            logger.recent_from_db(10).len(),
+            2,
+            "本地耐久库应落盘两条事件"
+        );
+        drop(logger);
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]
     fn ring_buffer_query_by_trace() {
-        // 单测不触发网络写入（recent_events 只读本地缓冲），mcp 用占位构造
-        let logger = AuditLogger {
-            mcp: McpClient::new("http://127.0.0.1:9", "test", "x"),
-            events: Mutex::new(VecDeque::new()),
-            db: Mutex::new(None),
-        };
-        // 直接验证 recent_events 过滤逻辑（不触发 record_event 的网络写入）
+        // recent_events 只读本地缓冲，不涉及网络
+        let logger = AuditLogger::new();
+        // 直接验证 recent_events 过滤逻辑
         let tid = "trace-001";
         logger.events.lock().unwrap().push_back(AuditEvent {
             ts: now_ts(),

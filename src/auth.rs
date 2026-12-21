@@ -2035,13 +2035,11 @@ mod tray_bootstrap_tests {
         );
     }
 
-    /// 有预算（候选路径）的明确拒绝审计走 detached：慢 memoria（延迟 800ms）下
-    /// `audit_auth_fail` 必须立即返回且本地环形缓冲已有 auth_fail 事件。
+    /// 有预算（候选路径）的明确拒绝审计走 detached：`audit_auth_fail`
+    /// 必须立即返回且本地环形缓冲已有 auth_fail 事件。
     #[tokio::test]
     async fn candidate_denied_audit_returns_without_waiting_remote_observe() {
-        let fake = FakeMemoria::spawn();
-        fake.set_delay(Duration::from_millis(800));
-        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+        let logger = AuditLogger::new();
         let t0 = std::time::Instant::now();
         audit_auth_fail(
             &logger,
@@ -2060,12 +2058,10 @@ mod tray_bootstrap_tests {
         assert_eq!(events.len(), 1, "本地环形缓冲应立即有 auth_fail 事件");
     }
 
-    /// 无预算（非候选路径）的明确拒绝审计保持同步等待远程上报（行为零变化）。
+    /// 无预算（非候选路径）的明确拒绝审计：审计只落本地，不等远程上报。
     #[tokio::test]
-    async fn non_candidate_denied_audit_still_waits_remote_observe() {
-        let fake = FakeMemoria::spawn();
-        fake.set_delay(Duration::from_millis(150));
-        let logger = AuditLogger::new(McpClient::new(&fake.addr, "audit-test", "x"));
+    async fn non_candidate_denied_audit_records_locally() {
+        let logger = AuditLogger::new();
         let t0 = std::time::Instant::now();
         audit_auth_fail(
             &logger,
@@ -2077,8 +2073,8 @@ mod tray_bootstrap_tests {
         .await;
         let elapsed = t0.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(150),
-            "无预算 Denied 审计应保持同步等待远程上报，实际耗时 {elapsed:?}"
+            elapsed < Duration::from_millis(300),
+            "审计只落本地，不得等待远程上报，实际耗时 {elapsed:?}"
         );
         assert_eq!(logger.recent_events(None, Some("auth_fail"), 10).len(), 1);
     }

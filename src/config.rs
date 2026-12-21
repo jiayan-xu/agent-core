@@ -274,15 +274,6 @@ pub(crate) fn memoria_proxy_client(server: &str, admin_fallback: &str) -> McpCli
     McpClient::new(server, "admin", &admin_key)
 }
 
-/// 审计 / observe 写入客户端：`admin` 身份只接受 `MEMORIA_ADMIN_KEY`。
-pub(crate) fn memoria_audit_client(server: &str, admin_fallback: &str) -> McpClient {
-    let admin_key = env_memoria_admin_key(admin_fallback);
-    if !admin_key.is_empty() {
-        return McpClient::new(server, "admin", &admin_key);
-    }
-    memoria_proxy_client(server, admin_fallback)
-}
-
 /// 从 Memoria `register_agent` 响应提取 badge_token（兼容对象 / 字符串两种格式）。
 pub(crate) fn extract_register_badge(text: &serde_json::Value) -> Option<String> {
     text.get("badge").and_then(|x| {

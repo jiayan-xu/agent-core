@@ -1738,8 +1738,6 @@ impl AgentCore {
             Err(_) => tracing::error!("PermissionChain Mutex 中毒，跳过注册"),
         }
 
-        let mcp_for_audit = mcp.clone();
-
         // PR5: 审批闸门 + 元进化引擎（机制账本落 agent-core 本地 rusqlite）
         let approval_gate = crate::meta_evolve::ApprovalGate::from_safety(
             &config.safety,
@@ -1893,7 +1891,7 @@ impl AgentCore {
             history_summary_cache: tokio::sync::Mutex::new(HashMap::new()),
             mutation_snapshot: tokio::sync::Mutex::new(HashMap::new()),
             snapshot_seq: std::sync::atomic::AtomicU64::new(1),
-            audit_logger: AuditLogger::new(mcp_for_audit),
+            audit_logger: AuditLogger::new(),
             tool_route_cache: tokio::sync::Mutex::new(HashMap::new()),
             bg_interests: tokio::sync::Mutex::new(HashMap::new()),
             namespace_registry: std::sync::Mutex::new(NamespaceRegistry::new()),
