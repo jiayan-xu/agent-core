@@ -14515,9 +14515,13 @@ let content = format!(
     }
 
     /// 构造洞见写入 memoria 的 `memory_remember` 载荷。
+    /// 写入目标固定为主记忆区 `memoria_main_ns()`：不能取 `allowed_ns.first()`——
+    /// 生产 identity ns（`agent/user`）在 `write_deny_ns` 封存名单内，memoria
+    /// `check_ns_write` 先于 admin 放行，写入会 100% 被拒。
     /// `category = "insight"`：memoria 的 LLM 整合只吃 observation/NULL，
     /// `memory_profile` 动态清单也排除带 insight 标签的行，故洞见既不进整合也不进动态清单。
-    fn insight_memory_payload(ns: &str, content: String, tags: Vec<String>) -> serde_json::Value {
+    fn insight_memory_payload(content: String, tags: Vec<String>) -> serde_json::Value {
+        let ns = Self::memoria_main_ns();
         serde_json::json!({
             "content": content,
             "category": "insight",
@@ -14615,17 +14619,32 @@ let content = format!(
         if let Some(n) = n_entrance {
             tags.push(format!("records:{}", n));
         }
-        let Some(ns) = allowed_ns.first() else {
-            tracing::warn!("洞见未写入 memoria：allowed_ns 为空");
-            return format!("洞见: {}", reply);
-        };
-        let payload = Self::insight_memory_payload(ns, content, tags);
+        let payload = Self::insight_memory_payload(content, tags);
+        let ns = payload["namespace"].as_str().unwrap_or("").to_string();
         match self.mcp.call("memory_remember", &payload).await {
-            Ok(_) => tracing::debug!(ns = %ns, "洞见已写入 memoria"),
+            Ok(text) => {
+                // 与 consolidate 写 pattern 同一成功口径：memoria 的 JSON-RPC 成功响应里
+                // 仍可能带业务失败（如 {"status":"error",...}）；只认 remembered 或回传 id。
+                let stored = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .map(|v| {
+                        v.get("status").and_then(|x| x.as_str()) == Some("remembered")
+                            || v.get("id").and_then(|x| x.as_str()).is_some()
+                    })
+                    .unwrap_or(false);
+                if stored {
+                    tracing::debug!(ns = %ns, "洞见已写入 memoria");
+                } else {
+                    let body: String = text.chars().take(200).collect();
+                    let safe = crate::audit::redact(&body);
+                    tracing::warn!(ns = %ns, body = %safe, "洞见写入 memoria 未获成功回执（业务拒绝/未知格式）");
+                }
+            }
             Err(e) => {
-                // 错误文本可能带远端错误对象，截断后再记日志，避免整段载荷进日志
+                // 错误文本可能带远端错误对象（不可信输入）：截断 200 字符后再脱敏
                 let err: String = e.chars().take(200).collect();
-                tracing::warn!(ns = %ns, err = %err, "洞见写入 memoria 失败");
+                let safe = crate::audit::redact(&err);
+                tracing::warn!(ns = %ns, err = %safe, "洞见写入 memoria 失败");
             }
         }
         format!("洞见: {}", reply)
@@ -18603,11 +18622,13 @@ mod insight_payload_tests {
     #[test]
     fn insight_payload_carries_namespace_category_and_preserves_content_tags() {
         let payload = AgentCore::insight_memory_payload(
-            "agent/system",
             "[洞见] 内容".to_string(),
             vec!["insight".to_string(), "auto_discovered".to_string()],
         );
-        assert_eq!(payload["namespace"], "agent/system");
+        assert_eq!(
+            payload["namespace"].as_str(),
+            Some(AgentCore::memoria_main_ns().as_str())
+        );
         assert_eq!(payload["category"], "insight");
         assert_eq!(payload["content"], "[洞见] 内容");
         assert_eq!(
@@ -18627,10 +18648,10 @@ mod insight_payload_tests {
             ns_cfg.is_write_denied(identity_ns),
             "前提：生产 write_deny_ns 含身份命名空间"
         );
-        let allowed_ns = vec![identity_ns.to_string()];
         // 修复前 run_insights 取 allowed_ns.first() 作为写入目标。
+        let allowed_ns = vec![identity_ns.to_string()];
+        assert_eq!(allowed_ns.first().map(String::as_str), Some(identity_ns));
         let payload = AgentCore::insight_memory_payload(
-            allowed_ns.first().expect("allowed_ns non-empty"),
             "[洞见] 内容".to_string(),
             vec!["insight".to_string(), "auto_discovered".to_string()],
         );
