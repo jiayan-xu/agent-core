@@ -804,6 +804,51 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 
+    /// 回归（#117 后续）：任意来源的 detail（如 /api/register 未鉴权输入）经
+    /// `record_event` 落盘前必须按字符截断，环形缓冲与耐久库都不能存入超长正文。
+    #[tokio::test]
+    async fn record_event_caps_detail_length_in_ring_and_db() {
+        let logger = AuditLogger::new();
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-core-audit-detail-cap-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        logger.attach_db(&db_path.to_string_lossy());
+        // 'z' 非 hex：避免被 redact 的连续 hex 规则折叠，确保确实走到长度上限
+        let huge = "z".repeat(1024 * 1024);
+        logger
+            .record_event(AuditEvent {
+                ts: now_ts(),
+                trace_id: "detail-cap".into(),
+                agent_id: "anon".into(),
+                session_id: None,
+                event_type: AuditEventType::IdentityChange,
+                detail: huge,
+            })
+            .await;
+        let ring = logger.recent_events(None, Some("identity_change"), 10);
+        assert_eq!(ring.len(), 1);
+        let ring_len = ring[0].detail.chars().count();
+        assert!(
+            ring_len <= 2048,
+            "环形缓冲 detail 应截断到 2048 字符以内，实际 {ring_len}"
+        );
+        assert!(ring[0].detail.ends_with('…'), "截断后应以省略号结尾");
+        let db = logger.recent_from_db(10);
+        assert_eq!(db.len(), 1);
+        let db_len = db[0].detail.chars().count();
+        assert!(
+            db_len <= 2048,
+            "耐久库 detail 应截断到 2048 字符以内，实际 {db_len}"
+        );
+        drop(logger);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
     #[test]
     fn ring_buffer_query_by_trace() {
         // recent_events 只读本地缓冲，不涉及网络
