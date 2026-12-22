@@ -13853,7 +13853,8 @@ let content = format!(
     fn memoria_main_ns() -> String {
         std::env::var("MEMORIA_MAIN_NS")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "agent/xujiayan".to_string())
     }
 
@@ -14636,15 +14637,14 @@ let content = format!(
                 if stored {
                     tracing::debug!(ns = %ns, "洞见已写入 memoria");
                 } else {
-                    let body: String = text.chars().take(200).collect();
-                    let safe = crate::audit::redact(&body);
+                    // 先脱敏再截断 200 字符：先截断会让落在上限之后的闭合引号丢失，导致 redact 漏脱敏
+                    let safe: String = crate::audit::redact(&text).chars().take(200).collect();
                     tracing::warn!(ns = %ns, body = %safe, "洞见写入 memoria 未获成功回执（业务拒绝/未知格式）");
                 }
             }
             Err(e) => {
-                // 错误文本可能带远端错误对象（不可信输入）：截断 200 字符后再脱敏
-                let err: String = e.chars().take(200).collect();
-                let safe = crate::audit::redact(&err);
+                // 错误文本可能带远端错误对象（不可信输入）：先脱敏再截断 200 字符
+                let safe: String = crate::audit::redact(&e).chars().take(200).collect();
                 tracing::warn!(ns = %ns, err = %safe, "洞见写入 memoria 失败");
             }
         }

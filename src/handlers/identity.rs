@@ -29,6 +29,8 @@ use crate::state::AppState;
 pub(crate) struct RegisterRequest {
     name: String,
     department: String,
+    /// 请求兼容字段：保留反序列化但不再写入注册审计 detail。
+    #[allow(dead_code)]
     company: String,
     #[serde(default)]
     project: String,
@@ -753,8 +755,8 @@ pub(crate) async fn handle_register(
             &agent_id,
             "register",
             &format!(
-                "name={}, department={}, company={}, div={}, project={}",
-                req.name, req.department, req.company, req.div, req.project
+                "name={}, department={}, div={}, project={}",
+                req.name, req.department, req.div, req.project
             ),
         )
         .await;

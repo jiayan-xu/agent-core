@@ -722,6 +722,7 @@ fn test_agent(memoria_url: &str) -> AgentCore {
         cp,
         local_resources,
         Arc::new(agent_core::metrics::MetricsRegistry::default()),
+        Arc::new(agent_core::audit::AuditLogger::new()),
     )
 }
 

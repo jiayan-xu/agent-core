@@ -61,6 +61,7 @@ fn test_agent() -> AgentCore {
         cp,
         local_resources,
         Arc::new(agent_core::metrics::MetricsRegistry::default()),
+        Arc::new(agent_core::audit::AuditLogger::new()),
     )
 }
 
@@ -188,6 +189,7 @@ async fn eval_e07_mcp_down_degrade() {
         cp,
         local_resources,
         Arc::new(agent_core::metrics::MetricsRegistry::default()),
+        Arc::new(agent_core::audit::AuditLogger::new()),
     );
 
     // 连续 3 次拉取工具（触发 UNHEALTHY_THRESHOLD）
