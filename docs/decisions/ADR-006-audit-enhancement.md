@@ -17,7 +17,7 @@ P0/P1 阶段已零散埋点（鉴权失败、边界拒绝、审批），但事�
 5. **脱敏**：`redact()` 对 `admin_key` / `api_key` / `token` / `password` / `secret` / `authorization` 等值的敏感字段替换为 `***`，默认不落明文凭证。
 
 ## Design
-- `AuditLogger { mcp: Option<MemoriaClient>, events: Mutex<VecDeque<AuditEvent>> }`；`record_event` 先脱敏 → 入环 → 写 Memoria。
+- `AuditLogger { events: Mutex<VecDeque<AuditEvent>>, db: Mutex<Option<Connection>> }`；`record_event` 先脱敏 → 截断（详情最多 2048 字符）→ 入环 → 写本地 `audit_events.db`。
 - 类型化便捷方法：`auth_fail` / `boundary_deny` / `approval_event` / `mcp_retry` / `checkpoint_resume` / `harness_hit`；保留旧 `log_decision` / `log_identity` / `log_tool_call` 兼容。
 - 埋点位置：`chat()` 生成 `trace_id`；`llm_loop` 边界拒绝改 `boundary_deny(trace_id, session_id)`、审批创建 `approval_event("created", ...)`；`call_tool_routed` 实际执行 `mcp_retry`；`restore_checkpoint` `CheckpointResume`；`try_harness_match` 命中 `HarnessHit`；鉴权中间件失败 `auth_fail`。
 
@@ -28,7 +28,7 @@ P0/P1 阶段已零散埋点（鉴权失败、边界拒绝、审批），但事�
 ## Consequences
 - **正面**：任意一次 chat 可凭 `trace_id` 全链还原；本地即时查询，无网络依赖。
 - **代价**：每条事件多一次本地锁写入（2000 容量有界，O(1) 入队）。
-- **风险**：环形缓冲被大量事件撑满 → 旧事件自然淘汰（仅影响本地即时查询，Memoria 远端仍耐久）。
+- **风险**：环形缓冲被大量事件撑满 → 旧事件自然淘汰（仅影响本地即时查询；本地耐久库 `audit_events.db` 不受环形缓冲淘汰影响）。
 
 ## Future Work
 - 可选导出 OTLP，与 tracing span 对齐同一 `trace_id`。

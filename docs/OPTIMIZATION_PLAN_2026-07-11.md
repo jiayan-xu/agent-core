@@ -311,7 +311,7 @@ CI：`cargo test` + 可选 `eval` feature（可 mock MCP）。
 
 - 统一事件（9 类，`audit.rs` `AuditEventType`）：`AuthFail` / `BoundaryDeny` / `ApprovalCreated|Approved|Rejected` / `McpRetry` / `CheckpointResume` / `HarnessHit` / `ToolInvocation` / `IdentityChange`；serde `snake_case` 稳定字符串。
 - 每条事件带 `trace_id`（纳秒时间戳 + `AtomicU64` 自增序号，免 uuid 依赖）+ 可选 `session_id` + 已脱敏 `detail`；同一次请求链路（chat→llm_loop→call_tool_routed→边界/MCP）共享 `trace_id`。
-- 双写：异步写 Memoria `memory_observe`（耐久，失败忽略）+ 本地有界环形缓冲（2000 条，`Mutex<VecDeque>`），`/api/admin/audit`（GET，需鉴权）即时返回，支持 `trace_id` / `event` / `limit` 过滤。（2026-12-21 起审计仅本地落盘，见 ADR-006。）
+- 落盘：本地有界环形缓冲（2000 条，`Mutex<VecDeque>`）+ 本地耐久库 `audit_events.db`（best-effort），`detail` 脱敏后按字符截断到 2048；`/api/admin/audit`（GET，需鉴权）即时返回，支持 `trace_id` / `event` / `limit` 过滤。（2026-12-21 移除 Memoria `memory_observe` 远程上报，见 ADR-006。）
 - 埋点：`chat()` 生成 `trace_id`；`llm_loop` 边界拒绝改 `boundary_deny(trace_id, session_id)`、审批创建 `approval_event("created", ...)`、日 token 预算检查；`call_tool_routed` 实际执行 `mcp_retry`；`restore_checkpoint` `CheckpointResume`；`try_harness_match` 命中 `HarnessHit`；鉴权中间件失败 `auth_fail`。
 - 敏感字段脱敏（`redact`：admin_key/api_key/token/password/secret/authorization 等值替换为 `***`），单测 `redact_masks_api_key_value` 覆盖。
 - 联调验证：无身份访问受保护端点返回 401 并写入 `auth_fail`，`/api/admin/audit` 可查回（含 `trace_id`/`ts`/`event_type`/`detail`）。
