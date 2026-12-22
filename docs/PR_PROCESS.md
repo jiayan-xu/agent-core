@@ -1,7 +1,7 @@
 # PR 流程规定（Pull Request Workflow）
 
 > 适用仓库：GitHub `jiayan-xu/agent-core`（本地 canonical 见 AGENTS.md）
-> 更新日期：2026-08-13
+> 更新日期：2026-12-22
 > 状态：**强制执行**（pre-push hook 已机械拦截直推默认分支）
 
 ---
@@ -11,7 +11,7 @@
 **背景**：GitHub 的 `required status checks` 只对 **PR 合并**强制，**不拦截直接 push 到 master**——
 直接 `git push origin master` 永远放行（仅提示 `Bypassed rule violations`），CI 红代码照样进主分支。
 
-**目的**：让 `ocr-review` + `gitleaks` 门禁在代码进入 master **之前**拦截，而不是事后检查。
+**目的**：让 `ocr-review` + `gitleaks` + `test` 门禁在代码进入 master **之前**拦截，而不是事后检查。
 
 ---
 
@@ -19,7 +19,7 @@
 
 1. **禁止直接 push 到 `master`**（pre-push hook 已拦截，`--no-verify` 绕过被记录为违规）。
 2. **所有改动必须走 PR**：feature 分支 → push → 开 PR → CI 通过 → 合入 master。
-3. **PR 合入时 required checks 必须全绿**（ocr-review + gitleaks），否则合并按钮灰掉。
+3. **PR 合入时 required checks 必须全绿**（ocr-review + gitleaks + test），否则合并按钮灰掉。
 4. **禁止 force push 到 master / 删除分支**（分支保护已开，hook 也拦）。
 5. **开 PR 后必须前台轮询进展**（`gh pr checks --watch`）。禁止开完 PR 就结束对话、把「等 CI」甩给用户。绿了立刻汇报；红了立刻进入修复闭环。
 
@@ -61,11 +61,12 @@ gh pr create --base master --title "..." --body "..."
 gh pr checks --watch
 ```
 
-预估：ocr-review + gitleaks 约 1–3 分钟。watch 结束前不要结束对话。
+预估：ocr-review + gitleaks 约 1–3 分钟；test（Windows 上 `cargo check --all-targets` + 全量测试编译 + lib/bin/collab_inbox_ns 运行）约 10–25 分钟（首次无缓存较慢，命中 rust-cache 后较快）。watch 结束前不要结束对话。
 
 PR 页面确认：
 - `ocr-review` ✅ 绿
 - `gitleaks` ✅ 绿
+- `test` ✅ 绿
 - 有红灯 → 立刻提取意见 → 修 → push 同一 feat 分支（PR 自动刷新）→ **再前台 watch**，直到全绿
 
 ### 3.5 合并

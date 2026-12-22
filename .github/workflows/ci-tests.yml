@@ -1,0 +1,73 @@
+name: ci-tests
+
+# Rust 编译/测试门禁（2026-12-22 加）
+# - 背景：PR #116/#117/#118 的缺陷本可由测试拦截（16 用例变红、tests/ 下集成测试编译不过）
+# - 跑的命令是 master 5c32b69 上人工验证过的集合：check --all-targets + no-run + lib + bin + collab_inbox_ns
+# - tests/eval*.rs 里依赖真实服务 / LLM key / officecli 的用例已标 #[ignore]，不传 --ignored，不纳入
+# - 不设置任何 MEMORIA_* / AGENT_* / TRAY_* 环境变量：测试安全闸见到 MEMORIA_ADMIN_KEY 会 panic
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+# statuses: write 用于把 check-run 结果显式同步成 legacy commit status
+# （否则分支保护 required_status_checks 匹配不到 context，合并永远 BLOCKED）
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  # job 名即 check context 名，必须与分支保护 required_status_checks 的
+  # context "test" 完全一致，否则门禁永不生效（BLOCKED 但检查全绿）
+  test:
+    name: test
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check --all-targets
+        run: cargo check --all-targets --locked -j 2
+
+      - name: cargo test --no-run
+        run: cargo test --no-run --locked -j 2
+
+      - name: cargo test --lib
+        run: cargo test --lib --locked -j 2
+
+      - name: cargo test --bin agent-core
+        run: cargo test --bin agent-core --locked -j 2
+
+      - name: cargo test --test collab_inbox_ns
+        run: cargo test --test collab_inbox_ns --locked -j 2
+
+      # 把 check-run 结果显式同步成 legacy commit status。
+      # 分支保护 required_status_checks 匹配的是 legacy status context（/statuses/{sha}），
+      # 而 Actions check-run 从不自动生成它 → 不写这步则合并永远 BLOCKED（检查全绿也 BLOCKED）。
+      # context 名必须与分支保护完全一致("test")。
+      # windows runner 默认 shell 是 pwsh，这里显式指定 bash。
+      - name: Sync check result to commit status
+        if: always()
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            STATE="success"; DESC="test passed"
+          else
+            STATE="failure"; DESC="test failed"
+          fi
+          SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/$SHA" \
+            -d "{\"state\":\"$STATE\",\"context\":\"test\",\"description\":\"$DESC\"}"
