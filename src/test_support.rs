@@ -99,6 +99,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
         collab_seen: tokio::sync::Mutex::new(HashMap::new()),
         consolidate_last_ymd: tokio::sync::Mutex::new(String::new()),
         consolidate_last: tokio::sync::Mutex::new(serde_json::json!({"status":"never"})),
+        health_cache: tokio::sync::Mutex::new(None),
         consciousness: tokio::sync::Mutex::new(None),
         local_resources: Default::default(),
         consolidate_cursor: tokio::sync::Mutex::new(0),
