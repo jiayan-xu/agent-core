@@ -39,7 +39,7 @@ pub(crate) struct NsCacheEntry {
 
 /// `/api/register` 的固定窗口限流（P2-2，2026-12-14）。
 ///
-/// 局域网注册入口无鉴权，每请求都触发 Memoria `agent_list` 全表扫，故按对端 IP
+/// 回环注册入口（非回环对端自 2026-12-24 起在 `lan_guard` 处被拒）无鉴权，每请求都触发 Memoria `agent_list` 全表扫，故按对端 IP
 /// 计数：60 秒窗口内最多 10 次，另有全局 60 秒 120 次兜底。取不到对端地址时
 /// （未配 ConnectInfo 或单测直调 handler）统一落进 `None` 桶，同样计数，绝不放行。
 /// 固定窗口：跨窗口即清零重计。条目按最近活动清理，超过 10 分钟无活动的 IP
@@ -225,7 +225,7 @@ pub(crate) struct AppState {
     pub(crate) assistant_tool_quota:
         tokio::sync::Mutex<std::collections::HashMap<String, (String, usize)>>,
     /// /api/register 固定窗口限流（每 IP 10 次/60s + 全局 120 次/60s；未知来源共桶）。
-    /// P2-2：未鉴权的局域网注册入口每请求触发 Memoria agent_list 全表扫。
+    /// P2-2：未鉴权的回环注册入口（非回环对端自 2026-12-24 起在 `lan_guard` 处被拒）每请求触发 Memoria agent_list 全表扫。
     pub(crate) register_limiter: tokio::sync::Mutex<RegisterLimiter>,
     /// 凭据轮换端点的并发互斥（P2-7）。
     ///

@@ -29,6 +29,12 @@ use crate::state::AppState;
 
 /// 组装完整应用路由（公开 + 受保护 + CORS + trace）。
 /// `state` 在最后 `.with_state` 被消费；auth_middleware 在组装前 clone。
+/// 主路由是否只绑回环取决于配置；`lan_guard` 保证不论监听地址怎么配，管理接口
+/// 只接受对端地址为回环的请求（经本机端口转发或本机其他进程发出的请求同样是
+/// 回环对端，守卫不是身份认证），非回环对端只能访问放行清单里的只读路径，
+/// 导航注册表对非回环对端只下发导航所需的字段，其余 403（浏览器预检由 CORS
+/// 层先答，到不了守卫）；取不到对端地址按非回环处理。局域网注册自 2026-12-24
+/// 起关闭，入网改走 office_proxy 会话引导加管理员批准。
 pub(crate) fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
     let public = Router::new()
         .route("/", get(handle_index))
@@ -188,6 +194,7 @@ pub(crate) fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
 
     public
         .merge(protected)
+        .layer(axum::middleware::from_fn(crate::lan_guard::lan_guard))
         .layer(cors)
         .layer(axum::middleware::from_fn(trace_middleware))
         .with_state(state)
@@ -195,18 +202,22 @@ pub(crate) fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
 
 /// 局域网 PFAiX 更新通道专用最小路由（2026-09-10）。
 ///
-/// 背景：安全加固后主服务只绑 127.0.0.1，但 PFAiX 客户端（lan.rs / shell-dist）
-/// 内置回退列表敲的是局域网地址（192.168.1.171:9753 等）——同事检查更新全部失败。
-/// 本路由只暴露更新清单与安装包（本身即全员分发的产物，无敏感数据）+ 公开注册 +
-/// 活页 /pages（数据页镜像，与 dashboard:8000 同为 LAN 明文运行数据），
-/// 其余路径一律 403；管理 API 仍仅回环可达（见 main.rs 绑定校验）。
+/// 主路由是否只绑回环取决于配置；生产监听可能是通配地址，同事机经局域网地址
+/// 访问本端口。本函数自己没挂 `lan_guard`：只挂更新清单与安装包（全员分发的
+/// 产物，无敏感数据）、活页 /pages（数据页镜像）与注册拒绝，其余路径走本函数
+/// 自己的 fallback 403；它的放行集合与主路由守卫的只读放行清单不是同一套。
+/// 主路由的管理接口只接受对端地址为回环的请求（经本机端口转发或本机其他进程
+/// 发出的请求同样是回环对端，守卫不是身份认证），这条限制由主路由的
+/// `lan_guard` 负责，不在本路由上；浏览器预检（`OPTIONS`）由外层 CORS 层先答，
+/// 到不了守卫。
+/// 局域网注册自 2026-12-24 起关闭：`/api/register` 返回升级指引（旧客户端
+/// 需要 200 与 `RegisterResponse` 形状），入网改走 office_proxy 会话引导加
+/// 管理员批准。
 /// 绑定地址清单由 bootstrap 从 PFAIX_LAN_UPDATE_BINDS 读取（默认与客户端回退列表一致）。
 pub(crate) fn build_updates_only_router(state: std::sync::Arc<crate::state::AppState>) -> Router {
     Router::new()
-        // NS 注册是同事入职唯一入口且本为公开端点：局域网分发场景必须可注册，
-        // 否则 WiFi/局域网同事永远建不了协作身份（2026-09-14 张三案：LAN 门禁挡注册）。
-        // 其余业务 API 仍仅本机 127.0.0.1 全量开放。
-        .route("/api/register", post(handle_register))
+        // 2026-12-24：局域网注册关闭，改挂拒绝处理函数返回升级指引。
+        .route("/api/register", post(handle_register_rejected))
         .route(
             "/updates/pfaix/latest.json",
             get(handle_updates_latest),
@@ -263,6 +274,102 @@ mod auth_verify_route_tests {
         assert!(
             source[public_at..protected_at].find(ROUTE).is_none(),
             "auth/verify must not be registered on the public router"
+        );
+    }
+}
+
+/// 2026-12-24：主路由对端地址守卫接线与局域网注册关闭的源码静态护栏。
+/// 锚点用 concat! 分段拼接，避免测试模块自身字面量自匹配。
+#[cfg(test)]
+mod lan_guard_route_tests {
+    const SOURCE: &str = include_str!("routes.rs");
+
+    const MERGE_ANCHOR: &str = concat!(".merge(", "protected)");
+    const GUARD_ANCHOR: &str = concat!(
+        ".layer(axum::middleware::from_fn(",
+        "crate::lan_guard::lan_guard))"
+    );
+    const CORS_ANCHOR: &str = concat!(".layer(", "cors)");
+    const UPDATES_FN_ANCHOR: &str = concat!("pub(crate) fn ", "build_updates_only_router(");
+    const TEST_CFG_ANCHOR: &str = concat!("#[cfg(", "test)]");
+
+    #[test]
+    fn lan_guard_layer_sits_between_merge_and_cors() {
+        assert_eq!(
+            SOURCE.matches(MERGE_ANCHOR).count(),
+            1,
+            "锚点失效：public merge 语句缺失或被改写"
+        );
+        assert_eq!(
+            SOURCE.matches(GUARD_ANCHOR).count(),
+            1,
+            "主路由必须且只能挂一层 lan_guard"
+        );
+        assert_eq!(
+            SOURCE.matches(CORS_ANCHOR).count(),
+            1,
+            "锚点失效：CORS 层缺失或被改写"
+        );
+        let merge_at = SOURCE.find(MERGE_ANCHOR).expect("merge anchor");
+        let guard_at = SOURCE.find(GUARD_ANCHOR).expect("lan_guard layer");
+        let cors_at = SOURCE.find(CORS_ANCHOR).expect("cors layer");
+        assert!(
+            merge_at < guard_at && guard_at < cors_at,
+            "lan_guard 必须接在 merge 之后、CORS 层之前 (merge={merge_at}, guard={guard_at}, cors={cors_at})"
+        );
+    }
+
+    fn updates_only_router_body() -> String {
+        assert_eq!(
+            SOURCE.matches(UPDATES_FN_ANCHOR).count(),
+            1,
+            "护栏锚点失效：build_updates_only_router 定义缺失或被改名"
+        );
+        let start = SOURCE.find(UPDATES_FN_ANCHOR).expect("updates-only router");
+        let rest = &SOURCE[start..];
+        let end = rest.find(TEST_CFG_ANCHOR).expect("test module anchor");
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn updates_only_router_rejects_register_with_guidance_handler() {
+        let body = updates_only_router_body();
+        let rejected = concat!("post(", "handle_register_rejected", ")");
+        let legacy = concat!("post(", "handle_register", ")");
+        let route = concat!(".route(\"/api/register\", post(", "handle_register_rejected))");
+        assert!(
+            body.contains(rejected),
+            "局域网受限路由的 /api/register 必须改挂 handle_register_rejected"
+        );
+        assert!(
+            body.contains(route),
+            "受限路由函数体里必须出现完整的 /api/register 挂载语句"
+        );
+        assert!(
+            !body.contains(legacy),
+            "局域网受限路由不得再挂 handle_register"
+        );
+    }
+
+    const BOOTSTRAP: &str = include_str!("bootstrap.rs");
+
+    /// 守卫取不到对端地址时拒绝，主监听若不挂对端地址，所有请求都会 403。
+    #[test]
+    fn main_listener_attaches_peer_address_for_the_guard() {
+        let assemble = concat!("build_router(state.clone(), ", "cors)");
+        let serve = concat!(
+            "app.into_make_service_with_connect_info",
+            "::<std::net::SocketAddr>()"
+        );
+        assert_eq!(
+            BOOTSTRAP.matches(assemble).count(),
+            1,
+            "护栏锚点失效：主路由装配语句缺失或被改写"
+        );
+        assert_eq!(
+            BOOTSTRAP.matches(serve).count(),
+            1,
+            "主路由必须经 into_make_service_with_connect_info 提供对端地址，否则守卫拒绝所有请求"
         );
     }
 }

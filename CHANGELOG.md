@@ -1,5 +1,12 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-24
+
+### 主路由对端地址守卫与局域网注册关闭（feat/loopback-guard）
+- **改动**：新增 `src/lan_guard.rs`：`lan_decision` 纯判定（回环对端放行全部；取不到对端地址按非回环处理；非回环只放行 `GET`/`HEAD` 的 `/health`、`/api/registry`、`/updates/pfaix/`、`/v1/updates/pfaix/`、`/pages/`；`/api/register` 归为拒绝；其余 403）与 `lan_guard` 中间件。被拒请求的告警按对端每分钟限频（同一对端窗口内只记第一行，其余计数，窗口结束后的下一行带上上一窗口被抑制的条数；路径进日志前截断到 200 个字符；取不到对端地址时逐条记；注册拒绝同口径；表满后新对端并入溢出桶，同样每窗口一行）。`src/handlers/platform.rs` 的导航注册表对非回环对端只下发导航所需的七个字段（`id`、`name`、`type`、`url`、`port`、`nav`、`appearance`）。`src/routes.rs` 的 `build_router` 在 `public.merge(protected)` 之后、CORS 层之前挂守卫，`build_updates_only_router` 的 `/api/register` 改挂 `handle_register_rejected`；`src/handlers/identity.rs` 新增该处理函数（200 + `RegisterResponse`，`ok=false`，`error` 为含 2.2.97 的升级指引）；`src/bootstrap.rs` 启动打印去掉「(+NS注册)」，主监听 `ConnectInfo` 注释与两处路由注释按生产事实改写。
+- **效果**：不论监听地址怎么配，管理接口只接受对端地址为回环的请求（经本机端口转发或本机其他进程发出的请求同样是回环对端，守卫不是身份认证）；非回环对端只能访问放行清单里的只读路径，其余 403（浏览器预检由 CORS 层先答）纯文本 `loopback-only endpoint`，`auth` 目标 warn 按对端每分钟限频；导航注册表对非回环对端只下发导航所需的七个字段（`id`、`name`、`type`、`url`、`port`、`nav`、`appearance`）；局域网注册自 2026-12-24 起关闭，旧版客户端仍收到 200 与可读 `error`，入网改走 office_proxy 会话引导加管理员批准。本机回环注册行为不变。
+- **动机**：生产监听地址是通配地址，主路由在本机所有网卡地址上可达；`POST /api/register` 不鉴权，任何能连到主端口的人可自助取得正式徽章，进而通过 `auth_middleware` 调到保存配置与启停服务；注册接口在业务上已无局域网用途。被拒请求若条条记告警，局域网上的机器可借此把日志刷大，故按对端限频；导航注册表条目里有平台凭据、端点清单与责任人姓名，非回环对端只需要导航字段，故裁剪后下发。
+
 ## 2026-12-17
 
 - 二轮审查修正（r16 v3）：

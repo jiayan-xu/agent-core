@@ -465,8 +465,9 @@ pub(crate) fn spawn_server(
             let app = build_router(state.clone(), cors);
 
             // ── 局域网 PFAiX 更新通道（2026-09-10）──
-            // 主 API 加固后只绑 127.0.0.1，但客户端回退列表敲的是局域网地址。
-            // 在局域网地址上单独挂「仅更新路径」的最小路由（其余 403），
+            // 主路由的监听地址取决于配置（生产是通配地址），而客户端回退列表敲的是这几个局域网地址。
+            // 在这些地址上单独挂「仅更新路径」的最小路由（其余 403），
+            // 主路由上另有 lan_guard 按「对端非回环」把管理接口限定在本机。
             // 默认与客户端内置回退列表一致，可用 PFAIX_LAN_UPDATE_BINDS 覆盖。
             // 单地址绑定失败只告警不退出（DHCP 换址/网卡缺席不拖垮主服务）。
             {
@@ -482,8 +483,8 @@ pub(crate) fn spawn_server(
                     tokio::spawn(async move {
                         match tokio::net::TcpListener::bind(&b).await {
                             Ok(l) => {
-                                println!("✓ PFAiX 局域网更新通道(+NS注册): http://{}/updates/pfaix/", &b);
-                                // 带 ConnectInfo：注册限流需要对端 IP 分桶。
+                                println!("✓ PFAiX 局域网更新通道: http://{}/updates/pfaix/", &b);
+                                // 带 ConnectInfo：与主路由同一装配方式。这条路由上的注册只回升级指引，不再按对端限流。
                                 let maker = crate::routes::build_updates_only_router(lan_state)
                                     .into_make_service_with_connect_info::<std::net::SocketAddr>();
                                 if let Err(e) = axum::serve(l, maker).await
@@ -514,7 +515,7 @@ pub(crate) fn spawn_server(
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
             };
-            // 带 ConnectInfo：注册限流需要对端 IP 分桶。
+            // 带 ConnectInfo：供注册限流与 lan_guard 取对端地址；不挂的话守卫会拒绝所有请求。
             let maker = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             if let Err(e) = axum::serve(listener, maker)
                 .with_graceful_shutdown(shutdown)

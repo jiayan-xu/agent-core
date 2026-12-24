@@ -746,6 +746,7 @@ pub(crate) async fn handle_register(
         // 且挂在局域网监听上，姓名属公开信息，任意局域网用户可自助获得 admin badge。
         // 提权唯一入口收敛到 handle_agent_repair（admin 鉴权）与 Memoria 控制台；
         // 下方 regression 测试护栏防止该逻辑回归。
+        // 2026-12-24 起主路由挂了 lan_guard，非回环对端的注册在守卫处即被拒，这里只剩回环对端。
     }
 
     // 审计日志：记录身份注册（admin + ADMIN_KEY，禁止 admin + jarvis badge）
@@ -781,6 +782,25 @@ pub(crate) async fn handle_register(
         namespace,
         error: None,
     }).into_response()
+}
+
+/// 2026-12-24：入网入口已迁移到「会话引导 + 管理员批准」（PFAiX 2.2.97 起），
+/// 局域网免鉴权自助注册等于任何人可自助取得正式徽章；非回环对端的注册请求
+/// 由 `lan_guard` 改派到本函数，返回升级指引。HTTP 状态保持 200 且复用
+/// `RegisterResponse` 形状：旧版客户端会读 `error` 字段并原样显示给用户，
+/// 非 200 或非 JSON 它只会显示解析失败。
+pub(crate) async fn handle_register_rejected() -> axum::response::Response {
+    Json(RegisterResponse {
+        ok: false,
+        agent_id: String::new(),
+        badge_token: String::new(),
+        namespace: String::new(),
+        error: Some(
+            "入网登记方式已变更：请安装 PFAiX 2.2.97 或更高版本后重新登记，安装包请向管理员获取"
+                .to_string(),
+        ),
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3339,5 +3359,80 @@ mod rotate_badge_tests {
             identity_audit_reason_seen(&env.st, "agent_badge_rotate_failed", "revoke_status_not_revoked"),
             "审计必须带 reason=revoke_status_not_revoked"
         );
+    }
+}
+
+/// 2026-12-24：局域网注册关闭后的拒绝响应护栏。
+/// 源码锚点用 concat! 分段拼接，避免测试模块自身字面量自匹配；
+/// 锚点命中次数必须校验，定义被改名时以护栏自身失效响亮失败。
+#[cfg(test)]
+mod lan_guard_register_rejected_tests {
+    use super::handle_register_rejected;
+    use super::RegisterResponse;
+
+    const SOURCE: &str = include_str!("identity.rs");
+
+    #[tokio::test]
+    async fn rejected_register_returns_200_with_upgrade_guidance() {
+        let resp = handle_register_rejected().await;
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "旧版客户端需要 200 才能读到 error 字段"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("rejected register response body");
+        let body: RegisterResponse =
+            serde_json::from_slice(&bytes).expect("rejected register response JSON");
+        assert!(!body.ok, "拒绝响应 ok 必须为 false");
+        assert!(body.agent_id.is_empty(), "拒绝响应不得带 agent_id");
+        assert!(body.badge_token.is_empty(), "拒绝响应不得带 badge_token");
+        assert!(body.namespace.is_empty(), "拒绝响应不得带 namespace");
+        let err = body.error.expect("拒绝响应必须带 error 指引");
+        assert!(
+            err.contains("2.2.97"),
+            "error 应含升级版本号 2.2.97，实际为 {err}"
+        );
+    }
+
+    fn handler_body() -> String {
+        const START_ANCHOR: &str = concat!("pub(crate) async fn ", "handle_register_rejected(");
+        const END_ANCHOR: &str = concat!("struct Agent", "RepairRequest");
+        assert_eq!(
+            SOURCE.matches(START_ANCHOR).count(),
+            1,
+            "护栏锚点失效：handle_register_rejected 定义缺失或被改名，请同步更新锚点字符串"
+        );
+        assert!(
+            SOURCE.matches(END_ANCHOR).count() >= 1,
+            "护栏锚点失效：{} 在文件中不存在（定义与旧测试里本来至少各有一处）",
+            END_ANCHOR
+        );
+        SOURCE
+            .split(START_ANCHOR)
+            .nth(1)
+            .and_then(|s| s.split(END_ANCHOR).next())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn rejected_register_does_not_touch_registration_backend() {
+        let body = handler_body();
+        assert!(
+            !body.is_empty(),
+            "未能定位 handle_register_rejected 函数体（测试护栏自身失效，请检查锚点字符串）"
+        );
+        for needle in [
+            concat!("register", "_agent"),
+            concat!("agent", "_list"),
+            concat!("admin", "_key"),
+        ] {
+            assert!(
+                !body.contains(needle),
+                "handle_register_rejected 不应出现 {needle}：拒绝响应不得触达注册后端或管理密钥"
+            );
+        }
     }
 }
