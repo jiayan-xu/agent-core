@@ -12,7 +12,7 @@
 
 ## 2. 轮换端点
 
-`POST /api/admin/agent/rotate_badge`（admin 鉴权，仅回环路由）
+`POST /api/admin/agent/rotate_badge`（admin 鉴权，只接受回环对端，见 2.2 节）
 
 请求：
 
@@ -36,11 +36,14 @@
 
 ### 2.1 注册入口限流（`POST /api/register`，与轮换无关，写在这里便于对账）
 
-未鉴权的局域网注册入口按对端 IP 固定窗口限流：单 IP **10 次/60 秒**，
+范围说明：自 2026-12-24 起非回环对端的注册在 `lan_guard` 守卫处即被拒（见 2.2 节），
+到不了这里的限流；下面的限流与审计只对回环注册生效。
+
+未鉴权的注册入口按对端 IP 固定窗口限流（自 2026-12-24 起只有回环对端能到这里）：单 IP **10 次/60 秒**，
 另有全局 **120 次/60 秒** 兜底（`src/state.rs` 的 `REGISTER_PER_IP_LIMIT` /
 `REGISTER_GLOBAL_LIMIT` / `REGISTER_WINDOW`）。全局窗口只统计通过 per-IP 闸的
 请求，单台主机刷不动全局配额。取不到对端地址（未配 ConnectInfo）落进统一的
-「未知来源」桶，同样计数、绝不放行。两个监听器共用同一进程内计数器。
+「未知来源」桶，同样计数、绝不放行。局域网受限监听上的注册只回升级指引，不进这里的计数。
 
 被拒审计按来源**每窗口一条**：同一来源在同一个 60 秒窗口内无论被拒多少次，
 只写一条 `register_rate_limited` 审计，明细带 `source=<IP>`（取不到地址时
@@ -52,7 +55,28 @@
 每窗口一条，按 source 聚合只能得到各来源被拒的窗口数与起止时间，看不到
 窗口内被拒了多少次）；`source=unknown` 指向未带
 ConnectInfo 的入口，需要先查监听器是否挂了 `into_make_service_with_connect_info`。
-阈值硬编码，调整需改码重编，属有意为之——这是未鉴权入口的唯一护栏。
+阈值硬编码，调整需改码重编，属有意为之——这是回环注册入口的限流护栏。
+
+### 2.2 局域网注册已关闭（2026-12-24）
+
+主路由在 CORS 层之内挂了 `lan_guard` 对端地址守卫（`src/lan_guard.rs`），
+不论监听地址怎么配，管理接口只接受对端地址为回环的请求（经本机端口转发或
+本机其他进程发出的请求同样是回环对端，守卫不是身份认证）：非回环对端只能
+`GET`/`HEAD` 放行清单里的只读路径（`/health`、`/api/registry`、`/updates/pfaix/`、
+`/v1/updates/pfaix/`、`/pages/`），其余一律 403 `loopback-only endpoint`
+（浏览器预检由外层 CORS 层先答，到不了守卫）。被拒请求的告警在 `auth` 目标下
+按对端每分钟限频记一行（同一对端窗口内只记第一行，窗口结束后的下一行带上
+上一窗口被抑制的条数；路径进日志前截断到 200 个字符；取不到对端地址时逐条记；
+表满后新对端并入溢出桶，同样每窗口一行）。
+导航注册表 `/api/registry` 对非回环对端只下发导航所需的七个字段（`id`、`name`、
+`type`、`url`、`port`、`nav`、`appearance`），条目里的平台凭据、责任人姓名与
+端点清单不下发；回环对端原样返回。取不到对端地址按非回环处理（拒绝且裁剪）。
+`/api/register` 自 2026-12-24 起关闭局域网自助注册：非回环对端收到 200 与
+`RegisterResponse` 形状的升级指引（`error` 提示安装 PFAiX 2.2.97 或更高版本
+后重新登记），局域网受限路由的 `/api/register` 同样改挂拒绝处理函数；入网
+改走 office_proxy 会话引导加管理员批准。生产监听地址是通配地址（并非只绑
+回环），管理接口的边界靠守卫而不是绑定地址。本机回环注册不受影响，第 2.1
+节的限流与第 4 节恢复归档身份后必须立刻轮换徽章的注意事项仍然有效。
 
 ## 3. 失败口径与退化处理
 
@@ -66,7 +90,7 @@ ConnectInfo 的入口，需要先查监听器是否挂了 `into_make_service_wit
 | 503（`agent_badge_rotate_failed` / `admin_key_unconfigured`） | agent-core 未加载 MEMORIA_ADMIN_KEY，端点整体不可用 | 按托盘 `Load-Env` 口径注入管理密钥后重启 agent-core；未做任何上游调用，行未动 |
 | 502 | agent_list / agent_revoke 不可用 | 重试；行未删，无破坏 |
 | 502 | agent_revoke 返回 `deleted:0` | 删除未生效，端点**未做任何替换**；旧凭据状态未知，排查上游（memoria DELETE 失败被吞成 0）后重试 |
-| 500（`agent_badge_rotate_failed`） | 重建连续 3 次失败且 register 从未成功 | **身份已删**，让本人直接走 `/api/register` 重新注册（预检此时看不到该行） |
+| 500（`agent_badge_rotate_failed`） | 重建连续 3 次失败且 register 从未成功 | **身份已删**，让本人重新入网（预检此时看不到该行）。PFAiX 2.2.97 起走 office_proxy 会话引导加管理员批准；`/api/register` 自 2026-12-24 起只接受回环对端（见 2.2 节） |
 | 500（`agent_badge_rotate_partial`） | register 成功但权限回补（agent_update）连续失败 | **行已重建、新凭据未签发**：不要让本人重走注册（预检会以「该身份已注册」拒绝）。再调本端点一次即可；旧凭据已随 revoke 失效。审计事件 `agent_badge_rotate_partial` 含 operator |
 
 ## 4. 归档与恢复规程
@@ -78,7 +102,7 @@ Memoria 无归档/恢复工具，两者都是运维直写 `agent_registry.status
 3. **恢复后必须紧接着调本端点轮换徽章。**
 
 第 3 步不可省：`agent_list` 固定排除归档行，注册预检看不到归档身份，
-`/api/register` 会继续调 `register_agent`，后者 `INSERT OR IGNORE` 后
+`/api/register`（现只接受回环对端）会继续调 `register_agent`，后者 `INSERT OR IGNORE` 后
 无条件回读库内旧值。旧值是持久化的真实凭据，归档期间被 authenticate 以
 `agent archived` 拒绝，但身份一旦恢复 active 即可直接使用、无需再取——
 这是延迟生效的凭据交出，不是「当前不可用」。轮换后旧值对应的行为已不存在，
