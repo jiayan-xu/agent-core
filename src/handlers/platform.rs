@@ -157,12 +157,46 @@ fn set_entry_field(data: &mut Value, id: &str, key: &str, value: Value) -> Resul
 
 // ═══ Phase 1: 只读 ═══
 
-pub(crate) async fn handle_registry_list() -> impl IntoResponse {
+/// 非回环对端可见的条目字段。客户端扩展导航只读这些；`url` 与 `port` 是客户端打开应用要用的
+/// 地址，原样下发，其中可能含本机地址。
+const LAN_ENTRY_FIELDS: &[&str] = &["id", "name", "type", "url", "port", "nav", "appearance"];
+
+/// 非回环对端只保留下发导航所需的字段。条目里的平台凭据、责任人姓名与端点清单不下发。
+/// 拿不到对象形态的条目时按空表处理：裁剪不了的内容一律不下发。
+fn project_entries_for_lan(entries: &mut serde_json::Value) {
+    let Some(list) = entries.as_array_mut() else {
+        *entries = serde_json::Value::Array(Vec::new());
+        return;
+    };
+    // 非对象元素说不上保留哪些字段，直接丢弃。
+    list.retain(serde_json::Value::is_object);
+    for entry in list.iter_mut() {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.retain(|key, _| LAN_ENTRY_FIELDS.contains(&key.as_str()));
+        }
+    }
+}
+
+/// 按对端决定下发范围：回环对端原样返回，其余（含取不到对端地址）只留导航字段。
+fn entries_for_peer(
+    mut entries: serde_json::Value,
+    peer: Option<std::net::IpAddr>,
+) -> serde_json::Value {
+    if !crate::lan_guard::is_loopback_peer(peer) {
+        project_entries_for_lan(&mut entries);
+    }
+    entries
+}
+
+pub(crate) async fn handle_registry_list(
+    connect: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+) -> impl IntoResponse {
     match read_full() {
         Ok(data) => {
             let entries = data.get("entries").or_else(|| data.get("apps"))
                 .cloned().unwrap_or(json!([]));
-            Json(json!({"entries": entries})).into_response()
+            let peer = connect.map(|c| c.0.0.ip());
+            Json(json!({"entries": entries_for_peer(entries, peer)})).into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e}))).into_response(),
     }
@@ -365,4 +399,201 @@ pub(crate) async fn handle_audit_log(
     let entries: Vec<Value> = content.lines().rev().take(50)
         .filter_map(|l| serde_json::from_str(l).ok()).collect();
     Json(json!({"entries": entries})).into_response()
+}
+
+#[cfg(test)]
+mod lan_registry_projection_tests {
+    use super::{entries_for_peer, project_entries_for_lan, LAN_ENTRY_FIELDS};
+    use serde_json::json;
+
+    #[test]
+    fn project_entries_for_lan_keeps_only_nav_fields() {
+        let mut entries = json!([
+            {
+                "id": "u_aaaaaaaaaaaa",
+                "name": "示例同事甲",
+                "type": "app",
+                "url": "https://example.invalid/app",
+                "port": 8599,
+                "nav": [{"label": "示例导航", "href": "/pages/model.html"}],
+                "appearance": {"icon": "example.png", "color": "#101010"},
+                "authz": {"badge": "not-a-real-badge"},
+                "owner": "示例同事甲",
+                "endpoints": ["http://example.invalid:9753"],
+                "note": "synthetic fixture"
+            },
+            {
+                "id": "u_bbbbbbbbbbbb",
+                "authz": {"badge": "not-a-real-badge"}
+            },
+            "not-an-object"
+        ]);
+        project_entries_for_lan(&mut entries);
+        let list = entries.as_array().expect("entries array");
+        let first = list[0].as_object().expect("first entry object");
+        assert_eq!(
+            first.len(),
+            LAN_ENTRY_FIELDS.len(),
+            "非回环对端只应看到导航七个字段，实际键：{:?}",
+            first.keys().collect::<Vec<_>>()
+        );
+        for field in LAN_ENTRY_FIELDS {
+            assert!(first.contains_key(*field), "缺少导航字段 {field}");
+        }
+        assert_eq!(
+            first.get("port").and_then(|v| v.as_u64()),
+            Some(8599),
+            "客户端打开应用要用的 port 应保留"
+        );
+        for dropped in ["authz", "owner", "endpoints", "note"] {
+            assert!(!first.contains_key(dropped), "不得下发字段 {dropped}");
+        }
+        let second = list[1].as_object().expect("second entry object");
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second.get("id").and_then(|v| v.as_str()),
+            Some("u_bbbbbbbbbbbb")
+        );
+        assert!(!second.contains_key("authz"));
+        assert_eq!(list.len(), 2, "非对象元素应被丢弃，实际长度：{}", list.len());
+    }
+
+    #[test]
+    fn project_entries_for_lan_treats_non_array_entries_as_empty() {
+        let mut as_object = json!({
+            "a": {
+                "id": "u_aaaaaaaaaaaa",
+                "authz": {"badge": "not-a-real-badge"}
+            }
+        });
+        project_entries_for_lan(&mut as_object);
+        assert_eq!(
+            as_object,
+            json!([]),
+            "对象形态的条目裁剪不了，应整份不下发"
+        );
+
+        let mut as_string = json!("x");
+        project_entries_for_lan(&mut as_string);
+        assert_eq!(as_string, json!([]));
+
+        let mut as_null = json!(null);
+        project_entries_for_lan(&mut as_null);
+        assert_eq!(as_null, json!([]));
+    }
+
+    #[test]
+    fn project_entries_for_lan_drops_non_object_array_items() {
+        let mut entries = json!([
+            {"id": "u_aaaaaaaaaaaa", "authz": {"badge": "not-a-real-badge"}},
+            42,
+            [{"id": "u_bbbbbbbbbbbb", "authz": {"badge": "not-a-real-badge"}}],
+            {"id": "u_cccccccccccc", "name": "示例同事甲", "owner": "示例同事甲"}
+        ]);
+        project_entries_for_lan(&mut entries);
+        let list = entries.as_array().expect("entries array");
+        assert_eq!(list.len(), 2, "数字与嵌套数组都应被丢弃，实际：{list:?}");
+        assert!(list.iter().all(|entry| entry.is_object()));
+        let first = list[0].as_object().expect("first entry object");
+        assert_eq!(
+            first.get("id").and_then(|v| v.as_str()),
+            Some("u_aaaaaaaaaaaa")
+        );
+        assert!(!first.contains_key("authz"));
+        let second = list[1].as_object().expect("second entry object");
+        assert_eq!(
+            second.get("id").and_then(|v| v.as_str()),
+            Some("u_cccccccccccc")
+        );
+        assert_eq!(
+            second.len(),
+            2,
+            "只应保留 id 与 name，实际键：{:?}",
+            second.keys().collect::<Vec<_>>()
+        );
+        assert!(!second.contains_key("owner"));
+    }
+
+    #[test]
+    fn lan_entry_field_allowlist_is_exact() {
+        assert_eq!(
+            LAN_ENTRY_FIELDS,
+            &["id", "name", "type", "url", "port", "nav", "appearance"][..]
+        );
+    }
+
+    #[test]
+    fn project_entries_for_lan_keeps_port_on_app_entry() {
+        let mut entries = json!([
+            {
+                "id": "u_aaaaaaaaaaaa",
+                "name": "示例同事甲",
+                "type": "app",
+                "url": "https://example.invalid/app",
+                "port": 8599,
+                "nav": [{"label": "示例导航", "href": "/pages/model.html"}],
+                "appearance": {"icon": "example.png", "color": "#101010"},
+                "authz": {"badge": "not-a-real-badge"},
+                "owner": "示例同事甲"
+            }
+        ]);
+        project_entries_for_lan(&mut entries);
+        let first = entries[0].as_object().expect("first entry object");
+        assert_eq!(
+            first.get("port").and_then(|v| v.as_u64()),
+            Some(8599),
+            "应用条目的 port 裁剪后应保留"
+        );
+        assert!(!first.contains_key("authz"));
+        assert!(!first.contains_key("owner"));
+    }
+
+    fn entries_with_sensitive_fields() -> serde_json::Value {
+        json!([
+            {
+                "id": "u_aaaaaaaaaaaa",
+                "name": "示例同事甲",
+                "type": "app",
+                "url": "https://example.invalid/app",
+                "port": 8599,
+                "nav": [{"label": "示例导航", "href": "/pages/model.html"}],
+                "appearance": {"icon": "example.png", "color": "#101010"},
+                "authz": {"badge": "not-a-real-badge"},
+                "owner": "示例同事甲"
+            }
+        ])
+    }
+
+    #[test]
+    fn entries_for_peer_passes_loopback_entries_through() {
+        let entries = entries_with_sensitive_fields();
+        let out = entries_for_peer(entries.clone(), Some("127.0.0.1".parse().expect("ip")));
+        assert_eq!(out, entries);
+        let first = out[0].as_object().expect("first entry object");
+        assert!(first.contains_key("authz"));
+        assert!(first.contains_key("owner"));
+    }
+
+    #[test]
+    fn entries_for_peer_projects_non_loopback_entries() {
+        let out = entries_for_peer(
+            entries_with_sensitive_fields(),
+            Some("192.0.2.10".parse().expect("ip")),
+        );
+        let first = out[0].as_object().expect("first entry object");
+        assert_eq!(first.len(), LAN_ENTRY_FIELDS.len());
+        assert!(!first.contains_key("authz"));
+        assert!(!first.contains_key("owner"));
+        assert_eq!(first.get("port").and_then(|v| v.as_u64()), Some(8599));
+    }
+
+    #[test]
+    fn entries_for_peer_projects_missing_peer_entries() {
+        let out = entries_for_peer(entries_with_sensitive_fields(), None);
+        let first = out[0].as_object().expect("first entry object");
+        assert_eq!(first.len(), LAN_ENTRY_FIELDS.len());
+        assert!(!first.contains_key("authz"));
+        assert!(!first.contains_key("owner"));
+        assert_eq!(first.get("port").and_then(|v| v.as_u64()), Some(8599));
+    }
 }
