@@ -2,6 +2,11 @@
 
 ## 2026-12-24
 
+### 管理接口加管理员校验与 /health 瘦身（feat/admin-gate-health）
+- **改动**：`src/auth.rs` 从托盘本地引导通道抽出 `is_tray_identity`（`x-agent-id` 为 `tray-local` 且 `x-agent-key` 与 `TRAY_AGENT_KEY` 常量时间相等）；`src/handlers/approval.rs` 新增 `is_admin_or_tray`；`/api/save-config` 与 `/api/services/detail|tick|{key}/start|stop|restart` 在既有鉴权之后加管理员校验（admin 密钥或托盘本地身份，普通徽章 403）；`/health` 改用共享 HTTP 客户端并把上游 memoria 探测结果缓存 5 秒，对非回环对端（含取不到对端地址）只回 `service`/`status`/`version`；插件 `plugins/agentcore-mcp/mcp_server.py` 的 `agentcore_save_config` 改用 admin 身份头（`admin=True`，描述标注仅 admin）。
+- **效果**：上述管理接口现在只放行 admin 密钥（`x-agent-key` 等于管理密钥）或托盘本地身份，托盘脚本调用不受影响，`/api/save-config` 未配置时的首次保存仍免鉴权（仅回环可达），`/api/services` 公开摘要不变；`/health` 对回环对端响应字段不变（上游探测结果最多滞后 5 秒），非回环对端拿不到 `memoria` 与 `dream` 细节，连续请求不再每次外呼 memoria。
+- **动机**：回环上这些管理接口此前只挂任意有效徽章即可调用，缺一层管理员校验；`/health` 每次请求都新建客户端外呼上游并回内部细节。
+
 ### 主路由对端地址守卫与局域网注册关闭（feat/loopback-guard）
 - **改动**：新增 `src/lan_guard.rs`：`lan_decision` 纯判定（回环对端放行全部；取不到对端地址按非回环处理；非回环只放行 `GET`/`HEAD` 的 `/health`、`/api/registry`、`/updates/pfaix/`、`/v1/updates/pfaix/`、`/pages/`；`/api/register` 归为拒绝；其余 403）与 `lan_guard` 中间件。被拒请求的告警按对端每分钟限频（同一对端窗口内只记第一行，其余计数，窗口结束后的下一行带上上一窗口被抑制的条数；路径进日志前截断到 200 个字符；取不到对端地址时逐条记；注册拒绝同口径；表满后新对端并入溢出桶，同样每窗口一行）。`src/handlers/platform.rs` 的导航注册表对非回环对端只下发导航所需的七个字段（`id`、`name`、`type`、`url`、`port`、`nav`、`appearance`）。`src/routes.rs` 的 `build_router` 在 `public.merge(protected)` 之后、CORS 层之前挂守卫，`build_updates_only_router` 的 `/api/register` 改挂 `handle_register_rejected`；`src/handlers/identity.rs` 新增该处理函数（200 + `RegisterResponse`，`ok=false`，`error` 为含 2.2.97 的升级指引）；`src/bootstrap.rs` 启动打印去掉「(+NS注册)」，主监听 `ConnectInfo` 注释与两处路由注释按生产事实改写。
 - **效果**：不论监听地址怎么配，管理接口只接受对端地址为回环的请求（经本机端口转发或本机其他进程发出的请求同样是回环对端，守卫不是身份认证）；非回环对端只能访问放行清单里的只读路径，其余 403（浏览器预检由 CORS 层先答）纯文本 `loopback-only endpoint`，`auth` 目标 warn 按对端每分钟限频；导航注册表对非回环对端只下发导航所需的七个字段（`id`、`name`、`type`、`url`、`port`、`nav`、`appearance`）；局域网注册自 2026-12-24 起关闭，旧版客户端仍收到 200 与可读 `error`，入网改走 office_proxy 会话引导加管理员批准。本机回环注册行为不变。
