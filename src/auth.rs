@@ -483,6 +483,34 @@ fn is_tray_service_route(path: &str) -> bool {
     !key.is_empty() && matches!(action, "start" | "stop" | "restart")
 }
 
+/// 托盘本地身份判定（只比头与环境变量，不查 memoria 也不看对端）：
+/// `x-agent-id` 严格为 `tray-local`，`x-agent-key` 常量时间等于环境变量 `TRAY_AGENT_KEY`。
+/// 环境变量未配置、为空，或头缺失都按不匹配处理（fail-closed）。
+pub(crate) fn is_tray_identity(headers: &axum::http::HeaderMap) -> bool {
+    let header_id = headers
+        .get("x-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_id != TRAY_BOOTSTRAP_AGENT_ID {
+        return false;
+    }
+    let Ok(expected) = std::env::var("TRAY_AGENT_KEY") else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let header_key = headers
+        .get("x-agent-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if header_key.is_empty() {
+        return false;
+    }
+    constant_time_eq(header_key, expected)
+}
+
 /// 托盘本地引导通道条件（全部满足才为真；`TRAY_AGENT_KEY` 未配置或为空 → 停用 fail-closed）：
 /// 身份来自 HTTP 头（非 query 注入）+ 对端回环 + `x-agent-id` 严格等于 `tray-local` +
 /// `x-agent-key` 常量时间等于 `TRAY_AGENT_KEY` + 路径属于服务编排受保护路由。
@@ -508,28 +536,7 @@ fn tray_bootstrap_allowed(
     if !is_tray_service_route(path) {
         return false;
     }
-    let header_id = headers
-        .get("x-agent-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if header_id != TRAY_BOOTSTRAP_AGENT_ID {
-        return false;
-    }
-    let Ok(expected) = std::env::var("TRAY_AGENT_KEY") else {
-        return false;
-    };
-    let expected = expected.trim();
-    if expected.is_empty() {
-        return false;
-    }
-    let header_key = headers
-        .get("x-agent-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if header_key.is_empty() {
-        return false;
-    }
-    constant_time_eq(header_key, expected)
+    is_tray_identity(headers)
 }
 
 /// 统一鉴权中间件。成功时把身份写入 extension；失败直接返回 401。
@@ -1392,6 +1399,24 @@ mod tray_bootstrap_tests {
         }
     }
 
+    /// 托盘本地身份直接通过服务 handler 的 is_admin_or_tray 门禁（不经 authenticate 引导）。
+    #[tokio::test]
+    async fn tray_identity_passes_services_list_handler_gate() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let resp = crate::handlers::services::handle_services_list(
+            axum::extract::State(env.st.clone()),
+            tray_headers("tray-local", Some(TRAY_KEY)),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::OK,
+            "托盘本地身份应通过 handler 门禁"
+        );
+    }
+
     #[test]
     fn constant_time_eq_basic() {
         assert!(constant_time_eq("abc", "abc"));
@@ -2128,5 +2153,78 @@ mod tray_bootstrap_tests {
             Ok(_) => panic!("畸形响应是 memoria 明确答复（Rpc），预算内必须 401"),
             Err(resp) => assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED),
         }
+    }
+
+    /// is_tray_identity：正确 id 与正确 key 才为真（复用本模块的 TRAY_AGENT_KEY 夹具）。
+    #[test]
+    fn is_tray_identity_accepts_matching_id_and_key() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        assert!(
+            is_tray_identity(&tray_headers("tray-local", Some(TRAY_KEY))),
+            "托盘 id 与正确 key 应为真"
+        );
+    }
+
+    #[test]
+    fn is_tray_identity_rejects_wrong_key_or_other_id() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        assert!(
+            !is_tray_identity(&tray_headers("tray-local", Some("wrong-tray-key"))),
+            "tray-local 加错 key 应为假"
+        );
+        assert!(
+            !is_tray_identity(&tray_headers("tray-local", None)),
+            "缺 key 应为假"
+        );
+        assert!(
+            !is_tray_identity(&tray_headers("office-agent", Some(TRAY_KEY))),
+            "普通 id 加正确 key 应为假"
+        );
+    }
+
+    #[test]
+    fn is_tray_identity_rejects_when_env_unset_or_blank() {
+        {
+            let _tray = TrayEnv::new(None);
+            assert!(
+                !is_tray_identity(&tray_headers("tray-local", Some(TRAY_KEY))),
+                "环境变量未设应为假"
+            );
+        }
+        {
+            let _tray = TrayEnv::new(Some("   "));
+            assert!(
+                !is_tray_identity(&tray_headers("tray-local", Some(TRAY_KEY))),
+                "环境变量为空白应为假"
+            );
+        }
+    }
+
+    /// is_admin_or_tray 的托盘分支：需要 TRAY_AGENT_KEY 环境夹具，故放本模块。
+    #[tokio::test]
+    async fn is_admin_or_tray_accepts_tray_identity_only_with_matching_key() {
+        let _tray = TrayEnv::new(Some(TRAY_KEY));
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let good = tray_headers("tray-local", Some(TRAY_KEY));
+        assert!(
+            crate::handlers::approval::is_admin_or_tray(&good, &env.st).await,
+            "托盘本地身份应放行"
+        );
+        let wrong = tray_headers("tray-local", Some("wrong-tray-key"));
+        assert!(
+            !crate::handlers::approval::is_admin_or_tray(&wrong, &env.st).await,
+            "tray-local 加错 key 应拒绝"
+        );
+        let missing = tray_headers("tray-local", None);
+        assert!(
+            !crate::handlers::approval::is_admin_or_tray(&missing, &env.st).await,
+            "tray-local 缺 key 应拒绝"
+        );
+        let other = tray_headers("other-agent", Some(TRAY_KEY));
+        assert!(
+            !crate::handlers::approval::is_admin_or_tray(&other, &env.st).await,
+            "普通 id 加托盘 key 应拒绝"
+        );
     }
 }

@@ -77,6 +77,11 @@ ConnectInfo 的入口，需要先查监听器是否挂了 `into_make_service_wit
 改走 office_proxy 会话引导加管理员批准。生产监听地址是通配地址（并非只绑
 回环），管理接口的边界靠守卫而不是绑定地址。本机回环注册不受影响，第 2.1
 节的限流与第 4 节恢复归档身份后必须立刻轮换徽章的注意事项仍然有效。
+另：`/api/save-config` 与 `/api/services/detail|tick|{key}/start|stop|restart`
+在有效身份之外另需管理员密钥（`x-agent-key` 等于 admin 密钥）或托盘本地身份
+（`x-agent-id` 为 `tray-local` 且 `x-agent-key` 等于 `TRAY_AGENT_KEY`），
+普通徽章 403；`/api/save-config` 未配置时的首次保存仍免鉴权（仅回环可达）；`/health` 对非回环对端只回 `service`/`status`/`version`
+三个字段（回环响应不变，上游探测结果缓存 5 秒）。
 
 ## 3. 失败口径与退化处理
 

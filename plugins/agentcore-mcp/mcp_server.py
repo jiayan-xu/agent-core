@@ -1093,7 +1093,7 @@ TOOL_SPECS = [
              "since": P("integer", "事件 id 游标，默认 0"),
              "limit": P("integer", "条数 1-200，默认 50"),
          })),
-    dict(name="agentcore_save_config", description="保存 agent-core 基础配置（agent_id/api_key/server）。破坏性写配置：需 confirm=\"SAVE\"；api_key 为敏感输入；服务端已配置后要求鉴权。", handler=_json_handler("POST", "/api/save-config", body_fields=[("agent_id", "agent_id"), ("api_key", "api_key"), ("server", "server")], confirm_word="SAVE"),
+    dict(name="agentcore_save_config", description="保存 agent-core 基础配置（agent_id/api_key/server）（仅 admin）。破坏性写配置：需 confirm=\"SAVE\"；api_key 为敏感输入；服务端已配置后要求鉴权。", handler=_json_handler("POST", "/api/save-config", admin=True, body_fields=[("agent_id", "agent_id"), ("api_key", "api_key"), ("server", "server")], confirm_word="SAVE"),
          schema=schema({
              "agent_id": P("string", "agent 标识（必填）"),
              "api_key": P("string", "LLM API key（必填，敏感）"),

@@ -192,6 +192,8 @@ pub(crate) struct AppState {
     pub(crate) consolidate_last_ymd: tokio::sync::Mutex<String>,
     /// Dream 巩固：最近一次结果摘要（供 /health、/api/admin/consolidate）
     pub(crate) consolidate_last: tokio::sync::Mutex<serde_json::Value>,
+    /// `/health` 上游 memoria 探测结果的短缓存：(取到结果的时刻, memoria 可达, embed 子对象)。
+    pub(crate) health_cache: tokio::sync::Mutex<Option<(std::time::Instant, bool, serde_json::Value)>>,
     /// 白龙马 A2 TICK 心跳句柄（用户消息到达时 interrupt 抢占在途 tick）
     pub(crate) consciousness: tokio::sync::Mutex<Option<Arc<Consciousness>>>,
     /// 白龙马 Phase B A4: consolidation round-robin 游标（内存态，v1 不持久化，对齐白龙马游标）

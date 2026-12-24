@@ -93,6 +93,13 @@ pub(crate) async fn is_admin(headers: &axum::http::HeaderMap, st: &Arc<AppState>
     !admin_key.is_empty() && key == admin_key
 }
 
+/// 管理接口判定：admin 密钥（`x-agent-key` 等于 MEMORIA_ADMIN_KEY），或托盘本地身份
+/// （`x-agent-id` 为 tray-local 且 `x-agent-key` 等于 TRAY_AGENT_KEY）。普通徽章不够。
+/// 只用于主路由 `lan_guard` 之后的处理函数：非回环对端已在守卫处被拒，到不了这里。
+pub(crate) async fn is_admin_or_tray(headers: &axum::http::HeaderMap, st: &Arc<AppState>) -> bool {
+    is_admin(headers, st).await || crate::auth::is_tray_identity(headers)
+}
+
 /// admin 判定（独立头 x-admin-key）：避免把 admin_key 塞进 x-agent-key 破坏 a2a 的 badge 鉴权。
 /// 协作收件箱注入 L2 审批、以及 L2 审批响应回退均用此标识，与日常 a2a badge 鉴权解耦。
 pub(crate) async fn is_admin_by_admin_key(headers: &axum::http::HeaderMap, st: &Arc<AppState>) -> bool {
@@ -899,5 +906,49 @@ mod tests {
             !super::should_resume_gateway_approval(&plain),
             "既无 execution_id 又无 gateway/ 前缀的普通审批单不恢复执行"
         );
+    }
+}
+
+#[cfg(test)]
+mod admin_gate_tests {
+    use super::is_admin_or_tray;
+    use crate::test_support::{assert_safe_server, build_state, FAKE_ADMIN_KEY};
+
+    fn headers(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).expect("header name"),
+                axum::http::HeaderValue::from_str(v).expect("header value"),
+            );
+        }
+        h
+    }
+
+    #[tokio::test]
+    async fn is_admin_or_tray_accepts_admin_key() {
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let h = headers(&[("x-agent-key", FAKE_ADMIN_KEY)]);
+        assert!(
+            is_admin_or_tray(&h, &env.st).await,
+            "admin 密钥应放行"
+        );
+    }
+
+    #[tokio::test]
+    async fn is_admin_or_tray_rejects_plain_badge_and_missing_headers() {
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let badge = headers(&[
+            ("x-agent-id", "office-agent"),
+            ("x-agent-key", "test-badge-ok"),
+        ]);
+        assert!(
+            !is_admin_or_tray(&badge, &env.st).await,
+            "普通徽章值应拒绝"
+        );
+        let empty = headers(&[]);
+        assert!(!is_admin_or_tray(&empty, &env.st).await, "无头应拒绝");
     }
 }
