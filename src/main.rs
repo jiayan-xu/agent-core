@@ -34,6 +34,7 @@ mod auth;
 mod bootstrap;
 mod config;
 mod handlers;
+mod lan_guard;
 mod routes;
 mod state;
 mod windows_service; // P2 阶段3：SCM 托管（install/uninstall/dispatcher）
