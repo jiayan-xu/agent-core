@@ -646,6 +646,25 @@ mod tests {
         let _ = (FireReason::Remind, FireReason::Catchup, FireReason::Overdue);
     }
 
+    #[test]
+    fn broken_rules_json_does_not_fail_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "plan_broken_rules_repro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp plan dir");
+        let rules_path = dir.join("plan_rules.json");
+        std::fs::write(&rules_path, "{\"version\": 1, \"rules\": [}").expect("write broken rules");
+        let rt = PlanRuntime::open(&dir).expect("启动不得因坏规则文件失败");
+        let seed: RulesFile = serde_json::from_str(DEFAULT_RULES_JSON).expect("seed rules");
+        assert_eq!(rt.rules_snapshot().rules, seed.rules);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_runtime(at: HashMap<String, String>) -> PlanRuntime {
         PlanRuntime {
             store: PlanStore::open(Path::new(":memory:")).expect("memory store"),

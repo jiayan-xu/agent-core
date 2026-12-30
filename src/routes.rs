@@ -450,4 +450,21 @@ mod plan_route_tests {
         let loop_at = bootstrap.find(spawn).expect("spawn plan loop");
         assert!(loop_at > agent_ready, "调度循环须在 agent 就绪后启动");
     }
+
+    #[test]
+    fn plan_init_never_exits_process() {
+        let bootstrap = include_str!("bootstrap.rs");
+        let start = bootstrap.find(concat!("let ", "plan_base =")).expect("plan init start");
+        let tail = &bootstrap[start..];
+        let end = tail.find("rt.block_on(").expect("runtime block after plan init");
+        let init = &tail[..end];
+        assert_eq!(
+            init.matches(concat!("PlanRuntime::", "open(&plan_base)")).count(),
+            1
+        );
+        assert!(
+            !init.contains(concat!("process::", "exit")),
+            "plan 初始化失败不得终止 agent-core 进程"
+        );
+    }
 }
