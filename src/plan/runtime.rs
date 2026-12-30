@@ -27,6 +27,13 @@ const INBOX_TIMEOUT: Duration = Duration::from_secs(10);
 
 static INBOX_SEM: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
 
+/// 规则保存结果：`Conflict` 由 HTTP 层映射为 409，不变文件。
+#[derive(Debug)]
+pub(crate) enum SaveRulesError {
+    Conflict { current: i64 },
+    Failed(String),
+}
+
 /// 存储可用态/禁用态二选一：禁用时不存在 `PlanStore`，无法在类型上误用。
 pub(crate) enum PlanStoreState {
     Enabled(PlanStore),
@@ -156,35 +163,44 @@ impl PlanRuntime {
         self.rules.lock().expect("plan rules lock").clone()
     }
 
-    /// 整表替换并原子落盘，返回新版本号。
-    pub(crate) fn save_rules(&self, rules: Vec<Rule>) -> Result<i64, String> {
-        validate_rules(&rules).map_err(|e| e.to_string())?;
+    /// 整表替换并原子落盘，返回新版本号；带 `base_version` 时做乐观锁校验。
+    pub(crate) fn save_rules(
+        &self,
+        rules: Vec<Rule>,
+        base_version: Option<i64>,
+    ) -> Result<i64, SaveRulesError> {
+        validate_rules(&rules).map_err(|e| SaveRulesError::Failed(e.to_string()))?;
         let mut guard = self.rules.lock().expect("plan rules lock");
+        if let Some(base) = base_version {
+            if base != guard.version {
+                return Err(SaveRulesError::Conflict {
+                    current: guard.version,
+                });
+            }
+        }
         let version = guard.version + 1;
         let file = RulesFile { version, rules };
-        let text = serde_json::to_string_pretty(&file).map_err(|e| format!("serialize: {e}"))?;
-        atomic_write(&self.rules_path, text.as_bytes())?;
-        let mtime = std::fs::metadata(&self.rules_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        *guard = file;
-        *self.rules_mtime.lock().expect("plan mtime lock") = mtime;
+        self.write_rules(&mut guard, file)
+            .map_err(SaveRulesError::Failed)?;
         Ok(version)
     }
 
-    /// 追加一条规则（PUT rules 与 adhoc 共用落盘路径）。
+    /// 追加一条规则（与 PUT rules 共用 `write_rules` 落盘路径与版本递增）。
     pub(crate) fn append_rule(&self, rule: Rule) -> Result<(i64, Rule), String> {
         validate_rule(&rule, "").map_err(|e| e.to_string())?;
         let mut guard = self.rules.lock().expect("plan rules lock");
         if guard.rules.iter().any(|r| r.id == rule.id) {
             return Err("规则 id 已存在".into());
         }
+        let mut rules = guard.rules.clone();
+        rules.push(rule.clone());
         let version = guard.version + 1;
-        guard.rules.push(rule.clone());
-        let file = RulesFile {
-            version,
-            rules: guard.rules.clone(),
-        };
+        let file = RulesFile { version, rules };
+        self.write_rules(&mut guard, file)?;
+        Ok((version, rule))
+    }
+
+    fn write_rules(&self, guard: &mut RulesFile, file: RulesFile) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&file).map_err(|e| format!("serialize: {e}"))?;
         atomic_write(&self.rules_path, text.as_bytes())?;
         let mtime = std::fs::metadata(&self.rules_path)
@@ -192,7 +208,7 @@ impl PlanRuntime {
             .and_then(|m| m.modified().ok());
         *guard = file;
         *self.rules_mtime.lock().expect("plan mtime lock") = mtime;
-        Ok((version, rule))
+        Ok(())
     }
 
     /// 生成当期实例并让已有实例跟随规则；返回最新实例表。

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::plan::runtime::{
-    caller_display_names, is_editor, next_adhoc_id, status_from_str, PlanRuntime,
+    caller_display_names, is_editor, next_adhoc_id, status_from_str, PlanRuntime, SaveRulesError,
 };
 use crate::plan::store::PlanStore;
 use crate::plan::{parse_date, validate_rule, validate_rules, Due, Rule, Status};
@@ -342,6 +342,8 @@ pub(crate) async fn handle_plan_rules_get(
 #[derive(Deserialize)]
 pub(crate) struct RulesPutBody {
     rules: Vec<Rule>,
+    #[serde(default)]
+    base_version: Option<i64>,
 }
 
 /// PUT /api/plan/rules（整表替换）
@@ -360,9 +362,15 @@ pub(crate) async fn handle_plan_rules_put(
     if let Err(e) = validate_rules(&body.rules) {
         return err_json(StatusCode::BAD_REQUEST, json!({"error": e.error, "path": e.path}));
     }
-    let version = match st.plan.save_rules(body.rules) {
+    let version = match st.plan.save_rules(body.rules, body.base_version) {
         Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(SaveRulesError::Conflict { current }) => {
+            return err(
+                StatusCode::CONFLICT,
+                format!("规则已被他人修改（当前版本 {current}），请刷新后重试"),
+            )
+        }
+        Err(SaveRulesError::Failed(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let now = Local::now();
     if let Err(e) = st.plan.sync_instances(now.date_naive(), &now.to_rfc3339()) {
@@ -650,7 +658,7 @@ mod tests {
         let forbidden = handle_plan_rules_put(
             Extension(ctx("jarvis_xu", false)),
             State(env.st.clone()),
-            Json(RulesPutBody { rules: vec![] }),
+            Json(RulesPutBody { rules: vec![], base_version: None }),
         )
         .await;
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -676,6 +684,7 @@ mod tests {
             State(env.st.clone()),
             Json(RulesPutBody {
                 rules: vec![invalid.clone()],
+                base_version: None,
             }),
         )
         .await;
@@ -686,7 +695,7 @@ mod tests {
         let valid_put = handle_plan_rules_put(
             Extension(ctx("admin", true)),
             State(env.st.clone()),
-            Json(RulesPutBody { rules: vec![] }),
+            Json(RulesPutBody { rules: vec![], base_version: None }),
         )
         .await;
         assert_eq!(valid_put.status(), StatusCode::OK);
@@ -728,6 +737,100 @@ mod tests {
         assert_eq!(av["rule"]["basis"], "上级临时要求");
         assert_eq!(av["rule"]["cycle"], "once");
         assert_eq!(av["rule"]["date"], "2027-01-10");
+    }
+
+    #[tokio::test]
+    async fn rules_put_optimistic_lock_guards_version_and_adhoc_bumps_it() {
+        let env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        seed_registry(&env.st).await;
+        let rules_path = std::path::Path::new(&env.st.config_path)
+            .parent()
+            .expect("config parent")
+            .join("plan_rules.json");
+        let version_of_disk = || -> i64 {
+            let s = std::fs::read_to_string(&rules_path).expect("rules file");
+            serde_json::from_str::<crate::plan::RulesFile>(&s)
+                .expect("rules json")
+                .version
+        };
+
+        let stale = handle_plan_rules_put(
+            Extension(ctx("admin", true)),
+            State(env.st.clone()),
+            Json(RulesPutBody {
+                rules: vec![],
+                base_version: Some(0),
+            }),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            stale.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            json_of(stale).await,
+            json!({"error": "规则已被他人修改（当前版本 1），请刷新后重试"})
+        );
+        assert_eq!(version_of_disk(), 1);
+        assert_eq!(
+            json_of(
+                handle_plan_rules_get(Extension(ctx("admin", true)), State(env.st.clone())).await
+            )
+            .await["version"],
+            1
+        );
+
+        let matched = handle_plan_rules_put(
+            Extension(ctx("admin", true)),
+            State(env.st.clone()),
+            Json(RulesPutBody {
+                rules: vec![],
+                base_version: Some(1),
+            }),
+        )
+        .await;
+        assert_eq!(matched.status(), StatusCode::OK);
+        assert_eq!(json_of(matched).await["version"], 2);
+        assert_eq!(version_of_disk(), 2);
+
+        let legacy = handle_plan_rules_put(
+            Extension(ctx("admin", true)),
+            State(env.st.clone()),
+            Json(RulesPutBody {
+                rules: vec![],
+                base_version: None,
+            }),
+        )
+        .await;
+        assert_eq!(legacy.status(), StatusCode::OK);
+        assert_eq!(json_of(legacy).await["version"], 3);
+        assert_eq!(version_of_disk(), 3);
+
+        let adhoc = handle_plan_adhoc(
+            Extension(ctx("admin", true)),
+            State(env.st.clone()),
+            Json(AdhocBody {
+                title: "临时事项".into(),
+                owners: None,
+                date: "2027-01-10".into(),
+                remind_days: None,
+                steps: None,
+                source: None,
+                channels: None,
+            }),
+        )
+        .await;
+        assert_eq!(adhoc.status(), StatusCode::OK);
+        assert_eq!(
+            json_of(
+                handle_plan_rules_get(Extension(ctx("admin", true)), State(env.st.clone())).await
+            )
+            .await["version"],
+            4
+        );
+        assert_eq!(version_of_disk(), 4);
     }
 
     async fn disabled_plan_env() -> (crate::test_support::TestEnv, String) {
@@ -777,7 +880,7 @@ mod tests {
             handle_plan_rules_put(
                 Extension(ctx("admin", true)),
                 State(env.st.clone()),
-                Json(RulesPutBody { rules: vec![] }),
+                Json(RulesPutBody { rules: vec![], base_version: None }),
             )
             .await,
             handle_plan_adhoc(
