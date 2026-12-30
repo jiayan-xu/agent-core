@@ -177,6 +177,15 @@ mod tests {
     }
 
     #[test]
+    fn sign_matches_dingtalk_official_vector() {
+        let url = "https://oapi.dingtalk.com/robot/send?access_token=tok";
+        let signed = signed_webhook_url(url, "sec", 1700000000000);
+        assert!(signed.ends_with(
+            "&timestamp=1700000000000&sign=2Bn%2B1b9JMbAnwLtaHqn8F5V8vOWoUG9M7qcsi2p%2Bu90%3D"
+        ), "got {signed}");
+    }
+
+    #[test]
     fn approval_uses_shared_signing_and_sending() {
         // 拼接锚点，避免测试自身字面量自匹配
         let src = include_str!("handlers/approval.rs");
