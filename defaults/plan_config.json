@@ -1,0 +1,10 @@
+{
+  "tick_secs": 600,
+  "channels": ["inbox", "dingtalk"],
+  "quiet_hours": [22, 7],
+  "dingtalk": {
+    "webhook_env": "PLAN_DINGTALK_WEBHOOK_URL",
+    "secret_env": "PLAN_DINGTALK_WEBHOOK_SECRET",
+    "at": { "徐佳琰": "" }
+  }
+}

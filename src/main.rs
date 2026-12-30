@@ -35,6 +35,7 @@ mod bootstrap;
 mod config;
 mod handlers;
 mod lan_guard;
+mod plan; // PFAiX 月度/季度计划提醒（规则、实例、调度纯逻辑与持久化）
 mod routes;
 mod state;
 mod windows_service; // P2 阶段3：SCM 托管（install/uninstall/dispatcher）
