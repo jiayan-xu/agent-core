@@ -33,8 +33,10 @@ mod assistant_platform;
 mod auth;
 mod bootstrap;
 mod config;
+mod dingtalk; // 钉钉机器人加签与发送（审批与计划提醒共享）
 mod handlers;
 mod lan_guard;
+mod plan; // PFAiX 月度/季度计划提醒（规则、实例、调度纯逻辑与持久化）
 mod routes;
 mod state;
 mod windows_service; // P2 阶段3：SCM 托管（install/uninstall/dispatcher）

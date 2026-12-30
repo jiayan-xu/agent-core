@@ -236,6 +236,8 @@ pub(crate) struct AppState {
     /// 这是低频管理操作，全局锁足够，且不需要维护「哪些身份在轮换」的集合并
     /// 保证每条返回路径都清理。守卫在 handler 作用域结束时自动释放。
     pub(crate) rotate_lock: Mutex<()>,
+    /// PFAiX 计划提醒：规则/配置/实例库/注册表缓存（与 agent.toml 同目录）。
+    pub(crate) plan: Arc<crate::plan::runtime::PlanRuntime>,
 }
 
 /// 白龙马 Phase B：多端唤醒 —— 后台活动事件（心跳自主产生的活动，供 PFAiX 拉取"唤醒"）

@@ -87,6 +87,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
     );
     let config: crate::config::Config = toml::from_str(&cfg_toml).expect("minimal test Config");
     let services = agent_core::service_manager::ServiceManager::new(config.services.clone());
+    let plan = Arc::new(crate::plan::runtime::PlanRuntime::open(&dir));
 
     let st = Arc::new(AppState {
         config: tokio::sync::Mutex::new(config),
@@ -114,6 +115,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
         assistant_tool_quota: tokio::sync::Mutex::new(HashMap::new()),
         register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
         rotate_lock: tokio::sync::Mutex::new(()),
+        plan,
     });
     TestEnv { st, _guard: TempDbGuard { dir } }
 }

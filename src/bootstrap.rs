@@ -179,6 +179,12 @@ pub(crate) fn spawn_server(
                     );
                     std::process::exit(1);
                 });
+        // PFAiX 计划提醒：规则/配置/实例库跟随 agent.toml 同目录；首次启动拷种子。
+        let plan_base = std::path::Path::new(&path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let plan = Arc::new(crate::plan::runtime::PlanRuntime::open(&plan_base));
         rt.block_on(async move {
             let state = Arc::new(AppState {
                 config: Mutex::new(config.clone()),
@@ -211,6 +217,7 @@ pub(crate) fn spawn_server(
                 register_limiter: tokio::sync::Mutex::new(crate::state::RegisterLimiter::new()),
                 // P2-7：轮换端点并发互斥（低频管理操作，一把全局锁足够）。
                 rotate_lock: tokio::sync::Mutex::new(()),
+                plan,
             });
 
             // P2 服务保活（2026-10-22）：配置空表则完全不启动循环 → 零行为变化。
@@ -260,6 +267,8 @@ pub(crate) fn spawn_server(
                                 reg_config.agent_id, reg_config.server
                             );
                             *reg_state.agent.lock().await = Some(Arc::new(agent));
+                            // PFAiX 计划提醒：agent 就绪后启动周期调度（首轮跳过立即执行）
+                            crate::handlers::plan::spawn_plan_loop(reg_state.clone());
                             // Phase 5：从 agent.toml [[personas]] 配置表加载并联分身（default 已在 AgentCore::new 注册）
                             {
                                 let g = reg_state.agent.lock().await;

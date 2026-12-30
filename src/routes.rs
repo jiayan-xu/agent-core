@@ -22,6 +22,7 @@ use crate::handlers::gateway::{handle_auto_write_undo, handle_auto_writes_list, 
 use crate::handlers::identity::*;
 use crate::handlers::meetings::*;
 use crate::handlers::meetings_group::{handle_meeting_ask, handle_meeting_invite, handle_meetings_create};
+use crate::handlers::plan::*;
 use crate::handlers::platform::*;
 use crate::handlers::services::*;
 use crate::handlers::system::*;
@@ -190,6 +191,12 @@ pub(crate) fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
         .route("/api/evolve", post(handle_code_evolve))
         .route("/api/meta-evolution/run", post(handle_meta_evolution_run))
         .route("/api/meta-evolution/status", get(handle_meta_evolution_status))
+        // ── PFAiX 计划提醒（月度/季度提醒，protected 组，office_proxy /agent/plan/* 转发）──
+        .route("/api/plan/items", get(handle_plan_items))
+        .route("/api/plan/summary", get(handle_plan_summary))
+        .route("/api/plan/items/{id}/status", post(handle_plan_status))
+        .route("/api/plan/rules", get(handle_plan_rules_get).put(handle_plan_rules_put))
+        .route("/api/plan/adhoc", post(handle_plan_adhoc))
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 
     public
@@ -370,6 +377,94 @@ mod lan_guard_route_tests {
             BOOTSTRAP.matches(serve).count(),
             1,
             "主路由必须经 into_make_service_with_connect_info 提供对端地址，否则守卫拒绝所有请求"
+        );
+    }
+}
+
+/// PFAiX 计划提醒六条路由的源码锚点护栏（照 auth_verify_route_tests 范式）。
+/// 锚点用 concat! 分段拼接，避免测试自身字面量自匹配。
+#[cfg(test)]
+mod plan_route_tests {
+    const SOURCE: &str = include_str!("routes.rs");
+
+    const ANCHORS: &[(&str, &str)] = &[
+        (
+            "items",
+            concat!(".route(", "\"/api/plan/items\"", ", get(handle_plan_items))"),
+        ),
+        (
+            "summary",
+            concat!(".route(", "\"/api/plan/summary\"", ", get(handle_plan_summary))"),
+        ),
+        (
+            "status",
+            concat!(".route(", "\"/api/plan/items/{id}/status\"", ", post(handle_plan_status))"),
+        ),
+        (
+            "rules",
+            concat!(
+                ".route(",
+                "\"/api/plan/rules\"",
+                ", get(handle_plan_rules_get).put(handle_plan_rules_put))"
+            ),
+        ),
+        (
+            "adhoc",
+            concat!(".route(", "\"/api/plan/adhoc\"", ", post(handle_plan_adhoc))"),
+        ),
+    ];
+
+    #[test]
+    fn plan_routes_are_registered_once_behind_auth_middleware() {
+        let public_at = SOURCE
+            .find("let public = Router::new()")
+            .expect("public router");
+        let protected_at = SOURCE
+            .find("let protected = Router::new()")
+            .expect("protected router");
+        let middleware_at = SOURCE
+            .find(".layer(from_fn_with_state(state.clone(), auth_middleware))")
+            .expect("auth middleware on protected router");
+        for (name, anchor) in ANCHORS {
+            assert_eq!(SOURCE.matches(anchor).count(), 1, "plan route {name} 须恰好挂一次");
+            let at = SOURCE.find(anchor).expect("plan route position");
+            assert!(
+                at > protected_at && at < middleware_at,
+                "plan route {name} 必须挂在 protected 组内"
+            );
+            assert!(
+                SOURCE[public_at..protected_at].find(anchor).is_none(),
+                "plan route {name} 不得出现在 public 组"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_spawns_plan_loop_after_agent_ready() {
+        let bootstrap = include_str!("bootstrap.rs");
+        let spawn = concat!("handlers::plan::", "spawn_plan_loop(reg_state.clone())");
+        assert_eq!(bootstrap.matches(spawn).count(), 1);
+        let agent_ready = bootstrap
+            .find("*reg_state.agent.lock().await = Some(Arc::new(agent));")
+            .expect("agent ready anchor");
+        let loop_at = bootstrap.find(spawn).expect("spawn plan loop");
+        assert!(loop_at > agent_ready, "调度循环须在 agent 就绪后启动");
+    }
+
+    #[test]
+    fn plan_init_never_exits_process() {
+        let bootstrap = include_str!("bootstrap.rs");
+        let start = bootstrap.find(concat!("let ", "plan_base =")).expect("plan init start");
+        let tail = &bootstrap[start..];
+        let end = tail.find("rt.block_on(").expect("runtime block after plan init");
+        let init = &tail[..end];
+        assert_eq!(
+            init.matches(concat!("PlanRuntime::", "open(&plan_base)")).count(),
+            1
+        );
+        assert!(
+            !init.contains(concat!("process::", "exit")),
+            "plan 初始化失败不得终止 agent-core 进程"
         );
     }
 }
