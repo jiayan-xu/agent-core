@@ -184,12 +184,7 @@ pub(crate) fn spawn_server(
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
-        let plan = Arc::new(
-            crate::plan::runtime::PlanRuntime::open(&plan_base).unwrap_or_else(|e| {
-                eprintln!("✗ 计划提醒存储初始化失败（{}）：{e}", plan_base.display());
-                std::process::exit(1);
-            }),
-        );
+        let plan = Arc::new(crate::plan::runtime::PlanRuntime::open(&plan_base));
         rt.block_on(async move {
             let state = Arc::new(AppState {
                 config: Mutex::new(config.clone()),

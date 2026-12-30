@@ -87,9 +87,7 @@ pub(crate) async fn build_state_with_admin_key(server: &str, admin_key: &str) ->
     );
     let config: crate::config::Config = toml::from_str(&cfg_toml).expect("minimal test Config");
     let services = agent_core::service_manager::ServiceManager::new(config.services.clone());
-    let plan = Arc::new(
-        crate::plan::runtime::PlanRuntime::open(&dir).unwrap_or_else(|e| panic!("plan open: {e}")),
-    );
+    let plan = Arc::new(crate::plan::runtime::PlanRuntime::open(&dir));
 
     let st = Arc::new(AppState {
         config: tokio::sync::Mutex::new(config),

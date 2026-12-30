@@ -17,8 +17,17 @@ use crate::auth::AuthContext;
 use crate::plan::runtime::{
     caller_display_names, is_editor, next_adhoc_id, status_from_str, PlanRuntime,
 };
+use crate::plan::store::PlanStore;
 use crate::plan::{parse_date, validate_rule, validate_rules, Due, Rule, Status};
 use crate::state::AppState;
+
+/// 禁用态统一门禁：6 个 handler 在鉴权/读库前一致返回 503。
+fn store_or_503(st: &Arc<AppState>) -> Result<&PlanStore, Response> {
+    st.plan
+        .store
+        .store()
+        .map_err(|reason| err(StatusCode::SERVICE_UNAVAILABLE, format!("计划提醒模块未启用：{reason}")))
+}
 
 fn ok(v: Value) -> Response {
     (
@@ -110,6 +119,11 @@ pub(crate) async fn handle_plan_items(
     State(st): State<Arc<AppState>>,
     Query(q): Query<ItemsQuery>,
 ) -> Response {
+    let store = match store_or_503(&st) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
     let today = Local::now().date_naive();
     let from = match q.from.as_deref() {
         Some(s) => match parse_date(s) {
@@ -138,7 +152,7 @@ pub(crate) async fn handle_plan_items(
     }
     let rows = registry_rows(&st).await;
     let names = caller_display_names(&rows, &ctx.agent_id, &raw_ns(&st, &ctx.agent_id));
-    let instances = match st.plan.store.list_instances() {
+    let instances = match store.list_instances() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -164,6 +178,11 @@ pub(crate) async fn handle_plan_summary(
     Extension(ctx): Extension<AuthContext>,
     State(st): State<Arc<AppState>>,
 ) -> Response {
+    let store = match store_or_503(&st) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
     let now = Local::now();
     let today = now.date_naive();
     let wk = today.iso_week();
@@ -173,7 +192,7 @@ pub(crate) async fn handle_plan_summary(
     let editor = is_editor(&st, &ctx.agent_id, &ctx.allowed_ns).await;
     let rows = registry_rows(&st).await;
     let names = caller_display_names(&rows, &ctx.agent_id, &raw_ns(&st, &ctx.agent_id));
-    let instances = match st.plan.store.list_instances() {
+    let instances = match store.list_instances() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -234,6 +253,11 @@ pub(crate) async fn handle_plan_status(
     Path(id): Path<String>,
     Json(body): Json<StatusBody>,
 ) -> Response {
+    let store = match store_or_503(&st) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
     let Some(status) = status_from_str(&body.status) else {
         return err(StatusCode::BAD_REQUEST, "非法 status");
     };
@@ -250,7 +274,7 @@ pub(crate) async fn handle_plan_status(
     } else {
         None
     };
-    let instances = match st.plan.store.list_instances() {
+    let instances = match store.list_instances() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -274,7 +298,7 @@ pub(crate) async fn handle_plan_status(
     } else {
         None
     };
-    if let Err(e) = st.plan.store.update_status(
+    if let Err(e) = store.update_status(
         &id,
         status,
         snooze_until.as_deref(),
@@ -299,6 +323,10 @@ pub(crate) async fn handle_plan_rules_get(
     Extension(ctx): Extension<AuthContext>,
     State(st): State<Arc<AppState>>,
 ) -> Response {
+    if let Err(resp) = store_or_503(&st) {
+        return resp;
+    }
+
     st.plan.refresh_rules_if_changed();
     let rules = st.plan.rules_snapshot();
     let editor = is_editor(&st, &ctx.agent_id, &ctx.allowed_ns).await;
@@ -322,6 +350,10 @@ pub(crate) async fn handle_plan_rules_put(
     State(st): State<Arc<AppState>>,
     Json(body): Json<RulesPutBody>,
 ) -> Response {
+    if let Err(resp) = store_or_503(&st) {
+        return resp;
+    }
+
     if !is_editor(&st, &ctx.agent_id, &ctx.allowed_ns).await {
         return err(StatusCode::FORBIDDEN, "仅部门经理/管理员可修改规则");
     }
@@ -356,6 +388,10 @@ pub(crate) async fn handle_plan_adhoc(
     State(st): State<Arc<AppState>>,
     Json(body): Json<AdhocBody>,
 ) -> Response {
+    if let Err(resp) = store_or_503(&st) {
+        return resp;
+    }
+
     let date = match parse_date(&body.date) {
         Some(d) => d,
         None => return err(StatusCode::BAD_REQUEST, "invalid date"),
@@ -408,8 +444,16 @@ pub(crate) async fn handle_plan_adhoc(
 mod tests {
     use super::*;
     use crate::auth::AuthContext;
+    use crate::plan::runtime::PlanStoreState;
     use crate::plan::{Due, Instance};
     use crate::test_support::{assert_safe_server, build_state};
+
+    fn enabled_store(st: &Arc<AppState>) -> &PlanStore {
+        match &st.plan.store {
+            PlanStoreState::Enabled(s) => s,
+            PlanStoreState::Disabled(reason) => panic!("plan store disabled: {reason}"),
+        }
+    }
 
     fn ctx(id: &str, admin: bool) -> AuthContext {
         AuthContext {
@@ -471,9 +515,7 @@ mod tests {
         let env = build_state("http://127.0.0.1:1").await;
         assert_safe_server(&env.st).await;
         seed_registry(&env.st).await;
-        env.st
-            .plan
-            .store
+        enabled_store(&env.st)
             .upsert_instances(&[
                 sample_inst("m@2027-01", "徐佳琰"),
                 sample_inst("x@2027-01", "李四"),
@@ -529,9 +571,7 @@ mod tests {
         let env = build_state("http://127.0.0.1:1").await;
         assert_safe_server(&env.st).await;
         seed_registry(&env.st).await;
-        env.st
-            .plan
-            .store
+        enabled_store(&env.st)
             .upsert_instances(&[
                 sample_inst("m@2027-01", "徐佳琰"),
                 sample_inst("x@2027-01", "李四"),
@@ -689,10 +729,101 @@ mod tests {
         assert_eq!(av["rule"]["cycle"], "once");
         assert_eq!(av["rule"]["date"], "2027-01-10");
     }
+
+    async fn disabled_plan_env() -> (crate::test_support::TestEnv, String) {
+        let mut env = build_state("http://127.0.0.1:1").await;
+        assert_safe_server(&env.st).await;
+        let dir = std::env::temp_dir().join(format!(
+            "plan_disabled_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("plan_reminder.db")).expect("block db path with directory");
+        let rt = PlanRuntime::open(&dir);
+        let reason = rt.store.disabled_reason().expect("禁用态原因").to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        Arc::get_mut(&mut env.st).expect("unique AppState").plan = Arc::new(rt);
+        seed_registry(&env.st).await;
+        (env, reason)
+    }
+
+    #[tokio::test]
+    async fn disabled_plan_runtime_returns_503_on_all_six_handlers() {
+        let (env, reason) = disabled_plan_env().await;
+        let expected = json!({"error": format!("计划提醒模块未启用：{reason}")});
+        let responses = vec![
+            handle_plan_items(
+                Extension(ctx("admin", true)),
+                State(env.st.clone()),
+                Query(ItemsQuery { from: None, to: None, scope: None }),
+            )
+            .await,
+            handle_plan_summary(Extension(ctx("admin", true)), State(env.st.clone())).await,
+            handle_plan_status(
+                Extension(ctx("admin", true)),
+                State(env.st.clone()),
+                Path("m@2027-01".into()),
+                Json(StatusBody {
+                    status: "done".into(),
+                    snooze_until: None,
+                    note: None,
+                }),
+            )
+            .await,
+            handle_plan_rules_get(Extension(ctx("admin", true)), State(env.st.clone())).await,
+            handle_plan_rules_put(
+                Extension(ctx("admin", true)),
+                State(env.st.clone()),
+                Json(RulesPutBody { rules: vec![] }),
+            )
+            .await,
+            handle_plan_adhoc(
+                Extension(ctx("admin", true)),
+                State(env.st.clone()),
+                Json(AdhocBody {
+                    title: "临时事项".into(),
+                    owners: None,
+                    date: "2027-01-10".into(),
+                    remind_days: None,
+                    steps: None,
+                    source: None,
+                    channels: None,
+                }),
+            )
+            .await,
+        ];
+        assert_eq!(responses.len(), 6);
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(json_of(resp).await, expected);
+        }
+        spawn_plan_loop(env.st.clone());
+    }
+
+    #[test]
+    fn spawn_plan_loop_returns_before_spawning_when_disabled() {
+        let src = include_str!("plan.rs");
+        let body = src
+            .rsplit("pub(crate) fn spawn_plan_loop")
+            .next()
+            .expect("spawn loop fn")
+            .split_once('{')
+            .expect("spawn loop body")
+            .1;
+        let guard = body.find(concat!("disabled_", "reason()")).expect("disabled guard");
+        let spawn = body.find(concat!("tokio::", "spawn(")).expect("tokio spawn");
+        assert!(guard < spawn, "禁用态须在 tokio::spawn 之前返回");
+    }
 }
 
 /// 调度循环：在 agent 就绪后由 bootstrap spawn；首轮跳过立即执行（bootstrap.rs:303-308 范式）。
 pub(crate) fn spawn_plan_loop(st: Arc<AppState>) {
+    if st.plan.store.disabled_reason().is_some() {
+        return; // 禁用态不起调度循环
+    }
     let secs = st.plan.tick_secs().clamp(10, 86_400);
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(secs));

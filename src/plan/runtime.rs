@@ -27,8 +27,30 @@ const INBOX_TIMEOUT: Duration = Duration::from_secs(10);
 
 static INBOX_SEM: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
 
+/// 存储可用态/禁用态二选一：禁用时不存在 `PlanStore`，无法在类型上误用。
+pub(crate) enum PlanStoreState {
+    Enabled(PlanStore),
+    Disabled(String),
+}
+
+impl PlanStoreState {
+    pub(crate) fn store(&self) -> Result<&PlanStore, &str> {
+        match self {
+            Self::Enabled(s) => Ok(s),
+            Self::Disabled(reason) => Err(reason.as_str()),
+        }
+    }
+
+    pub(crate) fn disabled_reason(&self) -> Option<&str> {
+        match self {
+            Self::Enabled(_) => None,
+            Self::Disabled(reason) => Some(reason.as_str()),
+        }
+    }
+}
+
 pub(crate) struct PlanRuntime {
-    pub(crate) store: PlanStore,
+    pub(crate) store: PlanStoreState,
     pub(crate) rules: Mutex<RulesFile>,
     pub(crate) config: PlanConfig,
     rules_path: PathBuf,
@@ -37,26 +59,42 @@ pub(crate) struct PlanRuntime {
 }
 
 impl PlanRuntime {
-    pub(crate) fn open(base_dir: &Path) -> Result<Self, String> {
+    /// 启动永不失败：坏配置改名保留并回退默认种子，存储打不开则进入禁用态。
+    pub(crate) fn open(base_dir: &Path) -> Self {
         let rules_path = base_dir.join("plan_rules.json");
         let config_path = base_dir.join("plan_config.json");
         if !rules_path.exists() {
-            atomic_write(&rules_path, DEFAULT_RULES_JSON.as_bytes())?;
+            if let Err(e) = atomic_write(&rules_path, DEFAULT_RULES_JSON.as_bytes()) {
+                tracing::error!(
+                    target: "agent.plan",
+                    "写入计划规则默认种子失败（{}）：{e}",
+                    rules_path.display()
+                );
+            }
         }
         if !config_path.exists() {
-            atomic_write(&config_path, DEFAULT_CONFIG_JSON.as_bytes())?;
+            if let Err(e) = atomic_write(&config_path, DEFAULT_CONFIG_JSON.as_bytes()) {
+                tracing::error!(
+                    target: "agent.plan",
+                    "写入计划配置默认种子失败（{}）：{e}",
+                    config_path.display()
+                );
+            }
         }
-        let config_s = std::fs::read_to_string(&config_path)
-            .map_err(|e| format!("read plan_config.json: {e}"))?;
-        let config: PlanConfig = serde_json::from_str(&config_s)
-            .map_err(|e| format!("parse plan_config.json: {e}"))?;
-        validate_config(&config).map_err(|e| e.to_string())?;
-        let rules_s = std::fs::read_to_string(&rules_path)
-            .map_err(|e| format!("read plan_rules.json: {e}"))?;
-        let rules: RulesFile =
-            serde_json::from_str(&rules_s).map_err(|e| format!("parse plan_rules.json: {e}"))?;
-        validate_rules(&rules.rules).map_err(|e| e.to_string())?;
-        let store = PlanStore::open(&base_dir.join("plan_reminder.db"))?;
+        let config = load_config(&config_path);
+        let rules = load_rules(&rules_path);
+        let db_path = base_dir.join("plan_reminder.db");
+        let store = match PlanStore::open(&db_path) {
+            Ok(s) => PlanStoreState::Enabled(s),
+            Err(e) => {
+                tracing::error!(
+                    target: "agent.plan",
+                    "计划提醒 SQLite 存储打开失败（{}），模块已禁用：{e}",
+                    db_path.display()
+                );
+                PlanStoreState::Disabled(format!("存储初始化失败：{e}"))
+            }
+        };
         let mtime = std::fs::metadata(&rules_path)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -73,14 +111,14 @@ impl PlanRuntime {
                 config.dingtalk.secret_env
             );
         }
-        Ok(Self {
+        Self {
             store,
             rules: Mutex::new(rules),
             config,
             rules_path,
             rules_mtime: Mutex::new(mtime),
             registry_cache: Mutex::new(None),
-        })
+        }
     }
 
     pub(crate) fn tick_secs(&self) -> u64 {
@@ -164,9 +202,10 @@ impl PlanRuntime {
         now_iso: &str,
     ) -> Result<Vec<Instance>, String> {
         let rules = self.rules_snapshot();
-        let existing = self.store.list_instances()?;
+        let store = self.store.store().map_err(|r| r.to_string())?;
+        let existing = store.list_instances()?;
         let out = reconcile_instances(&rules.rules, &existing, today, now_iso);
-        self.store.upsert_instances(&out)?;
+        store.upsert_instances(&out)?;
         Ok(out)
     }
 
@@ -258,8 +297,10 @@ impl PlanRuntime {
                         "计划提醒投递失败"
                     );
                 }
-                if let Err(e) = self.store.record_fire(&inst.id, &fire) {
-                    tracing::warn!(target: "agent.plan", instance = %inst.id, "写入 fires 失败: {e}");
+                if let Ok(store) = self.store.store() {
+                    if let Err(e) = store.record_fire(&inst.id, &fire) {
+                        tracing::warn!(target: "agent.plan", instance = %inst.id, "写入 fires 失败: {e}");
+                    }
                 }
             }
         }
@@ -401,6 +442,82 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+/// 坏配置原子改名为 `<文件名>.broken-<yyyymmdd-HHMMSS>` 保留给用户修，并把默认种子写回原路径。
+fn quarantine_bad_file(path: &Path, seed: &str) -> String {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plan.json".into());
+    let mut backup = path.with_file_name(format!("{name}.broken-{stamp}"));
+    for seq in 1..100 {
+        if !backup.exists() {
+            break;
+        }
+        backup = path.with_file_name(format!("{name}.broken-{stamp}_{seq}"));
+    }
+    let label = backup.display().to_string();
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            if let Err(e) = atomic_write(path, seed.as_bytes()) {
+                tracing::error!(
+                    target: "agent.plan",
+                    "回写默认种子失败（{}）：{e}",
+                    path.display()
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(target: "agent.plan", "改名坏文件 {} 失败：{e}", label);
+        }
+    }
+    label
+}
+
+fn load_config(path: &Path) -> PlanConfig {
+    match std::fs::read_to_string(path)
+        .map_err(|e| format!("read: {e}"))
+        .and_then(|s| {
+            serde_json::from_str::<PlanConfig>(&s).map_err(|e| format!("parse: {e}"))
+        })
+        .and_then(|c| {
+            validate_config(&c)
+                .map(|_| c)
+                .map_err(|e| format!("validate: {}", e.error))
+        }) {
+        Ok(c) => c,
+        Err(e) => {
+            let backup = quarantine_bad_file(path, DEFAULT_CONFIG_JSON);
+            tracing::error!(
+                target: "agent.plan",
+                "plan_config.json 加载失败（{e}），已改名为 {backup}，回退默认种子"
+            );
+            serde_json::from_str(DEFAULT_CONFIG_JSON).expect("seed config parse")
+        }
+    }
+}
+
+fn load_rules(path: &Path) -> RulesFile {
+    match std::fs::read_to_string(path)
+        .map_err(|e| format!("read: {e}"))
+        .and_then(|s| serde_json::from_str::<RulesFile>(&s).map_err(|e| format!("parse: {e}")))
+        .and_then(|f| {
+            validate_rules(&f.rules)
+                .map(|_| f)
+                .map_err(|e| format!("validate: {}", e.error))
+        }) {
+        Ok(f) => f,
+        Err(e) => {
+            let backup = quarantine_bad_file(path, DEFAULT_RULES_JSON);
+            tracing::error!(
+                target: "agent.plan",
+                "plan_rules.json 加载失败（{e}），已改名为 {backup}，回退默认种子"
+            );
+            serde_json::from_str(DEFAULT_RULES_JSON).expect("seed rules parse")
+        }
+    }
 }
 
 /// 精确匹配 display_name → 规范 agent_id；返回 (可达目标, 未匹配姓名)。
@@ -646,10 +763,9 @@ mod tests {
         let _ = (FireReason::Remind, FireReason::Catchup, FireReason::Overdue);
     }
 
-    #[test]
-    fn broken_rules_json_does_not_fail_startup() {
+    fn temp_plan_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "plan_broken_rules_repro_{}_{}",
+            "plan_degrade_{tag}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -657,9 +773,79 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("create temp plan dir");
+        dir
+    }
+
+    fn broken_backup_path(dir: &Path, file_name: &str) -> PathBuf {
+        let prefix = format!("{file_name}.broken-");
+        let backup = std::fs::read_dir(dir)
+            .expect("read temp plan dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with(&prefix))
+                    .unwrap_or(false)
+            })
+            .expect("坏文件须改名保留");
+        let stamp = backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .unwrap()
+            .split('_')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(stamp.len(), 15, "时间戳格式须为 yyyymmdd-HHMMSS");
+        backup
+    }
+
+    #[test]
+    fn broken_rules_json_is_quarantined_and_seed_used() {
+        let dir = temp_plan_dir("rules");
         let rules_path = dir.join("plan_rules.json");
-        std::fs::write(&rules_path, "{\"version\": 1, \"rules\": [}").expect("write broken rules");
-        let rt = PlanRuntime::open(&dir).expect("启动不得因坏规则文件失败");
+        let broken = "{\"version\": 1, \"rules\": [}";
+        std::fs::write(&rules_path, broken).expect("write broken rules");
+
+        let rt = PlanRuntime::open(&dir);
+        assert!(rt.store.disabled_reason().is_none());
+        let seed: RulesFile = serde_json::from_str(DEFAULT_RULES_JSON).expect("seed rules");
+        assert_eq!(rt.rules_snapshot().rules, seed.rules);
+        let backup = broken_backup_path(&dir, "plan_rules.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+        assert_eq!(std::fs::read_to_string(&rules_path).unwrap(), DEFAULT_RULES_JSON);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_config_json_is_quarantined_and_seed_used() {
+        let dir = temp_plan_dir("config");
+        let config_path = dir.join("plan_config.json");
+        let broken = "{\"tick_secs\": 0}";
+        std::fs::write(&config_path, broken).expect("write invalid config");
+
+        let rt = PlanRuntime::open(&dir);
+        assert!(rt.store.disabled_reason().is_none());
+        let seed: PlanConfig = serde_json::from_str(DEFAULT_CONFIG_JSON).expect("seed config");
+        assert_eq!(rt.config.tick_secs, seed.tick_secs);
+        assert_eq!(rt.config.channels, seed.channels);
+        let backup = broken_backup_path(&dir, "plan_config.json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), DEFAULT_CONFIG_JSON);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unopenable_plan_db_enters_disabled_state() {
+        let dir = temp_plan_dir("db");
+        std::fs::create_dir_all(dir.join("plan_reminder.db")).expect("block db path with directory");
+        let rt = PlanRuntime::open(&dir);
+        let reason = rt.store.disabled_reason().expect("存储打不开须进入禁用态");
+        assert!(reason.contains("存储初始化失败"), "reason={reason}");
+        assert!(rt.store.store().is_err());
         let seed: RulesFile = serde_json::from_str(DEFAULT_RULES_JSON).expect("seed rules");
         assert_eq!(rt.rules_snapshot().rules, seed.rules);
         let _ = std::fs::remove_dir_all(&dir);
@@ -667,7 +853,9 @@ mod tests {
 
     fn test_runtime(at: HashMap<String, String>) -> PlanRuntime {
         PlanRuntime {
-            store: PlanStore::open(Path::new(":memory:")).expect("memory store"),
+            store: PlanStoreState::Enabled(
+                PlanStore::open(Path::new(":memory:")).expect("memory store"),
+            ),
             rules: Mutex::new(super::super::RulesFile {
                 version: 1,
                 rules: vec![],
