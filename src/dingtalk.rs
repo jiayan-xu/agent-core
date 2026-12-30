@@ -33,9 +33,9 @@ pub(crate) fn dingtalk_env(key: &str) -> String {
     String::new()
 }
 
-/// URL-safe base64（无填充）——钉钉 webhook 加签要求。
-pub(crate) fn b64url_nopad(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/// 标准 base64（含 `=` 填充）——钉钉 webhook 加签要求。
+pub(crate) fn b64_std(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
         let b = [
@@ -45,22 +45,40 @@ pub(crate) fn b64url_nopad(data: &[u8]) -> String {
         ];
         out.push(T[(b[0] >> 2) as usize] as char);
         out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(T[(b[2] & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// 表单 URL 编码（Python `quote_plus` 语义）：`+`→`%2B`、`/`→`%2F`、`=`→`%3D`。
+fn form_urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
         }
     }
     out
 }
 
-/// 钉钉加签：sign = base64url(hmac_sha256("{ts}\n{secret}", secret))
+/// 钉钉加签：sign = urlencode(base64_std(hmac_sha256(key=secret, msg="{ts}\n{secret}")))
 pub(crate) fn signed_webhook_url(url: &str, secret: &str, ts: u128) -> String {
     let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes())
         .expect("hmac key");
     mac.update(format!("{ts}\n{secret}").as_bytes());
-    let sign = b64url_nopad(&mac.finalize().into_bytes());
+    let sign = form_urlencode(&b64_std(&mac.finalize().into_bytes()));
     format!("{url}&timestamp={ts}&sign={sign}")
 }
 
@@ -165,15 +183,16 @@ mod tests {
     }
 
     #[test]
-    fn b64url_nopad_and_sign_match_hmac() {
-        assert_eq!(b64url_nopad(b"\xfb\xff"), "-_8");
-        assert_eq!(b64url_nopad(b""), "");
+    fn b64_std_and_sign_match_official_vector() {
+        assert_eq!(b64_std(b"\xfb\xff"), "+/8=");
+        assert_eq!(form_urlencode("+/8="), "%2B%2F8%3D");
+        assert_eq!(b64_std(b""), "");
+        // 2026-12-30 实网验证通过的加签向量（覆盖 `+` 与 `=` 的编码）。
         let url = "https://oapi.dingtalk.com/robot/send?access_token=tok";
         let signed = signed_webhook_url(url, "sec", 1700000000000);
-        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(b"sec").unwrap();
-        mac.update(b"1700000000000\nsec");
-        let expected = b64url_nopad(&mac.finalize().into_bytes());
-        assert!(signed.contains(&format!("timestamp=1700000000000&sign={expected}")));
+        assert!(signed.ends_with(
+            "&timestamp=1700000000000&sign=2Bn%2B1b9JMbAnwLtaHqn8F5V8vOWoUG9M7qcsi2p%2Bu90%3D"
+        ), "got {signed}");
     }
 
     #[test]
@@ -186,7 +205,7 @@ mod tests {
         assert!(src.contains(send), "审批推送须复用共享发送函数");
         assert!(src.contains(env), "审批凭据须复用共享读取函数");
         assert!(src.contains(domain), "审批出站域名白名单不得丢失");
-        assert!(!src.contains("b64url_nopad"), "审批不得保留独立加签实现");
+        assert!(!src.contains("b64_std"), "审批不得保留独立加签实现");
     }
 
     #[test]
@@ -222,7 +241,16 @@ mod tests {
         });
         let res = send.await.unwrap();
         let head = handle.join().expect("fake webhook thread");
-        assert!(head.contains("timestamp=") && head.contains("sign="));
+        let sign = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_once("sign=")
+            .map(|(_, s)| s.split_whitespace().next().unwrap_or(""))
+            .unwrap_or("");
+        assert!(head.contains("timestamp=") && !sign.is_empty());
+        assert!(sign.ends_with("%3D"), "sign 须为表单编码的标准 base64: {sign}");
+        assert!(!sign.contains('+') && !sign.contains('/') && !sign.contains('='));
         assert!(res.is_ok());
     }
 
