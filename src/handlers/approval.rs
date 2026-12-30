@@ -447,51 +447,8 @@ pub(crate) async fn handle_approval_respond(
 // 凭据：DINGTALK_WEBHOOK_URL / DINGTALK_WEBHOOK_SECRET——进程环境优先，
 // 缺失时回退读固定常量路径的密钥文件（与 platform.rs load_platform_key 同模式）。
 
-/// 固定路径常量（部署机固定；文件 ACL 仅 user/SYSTEM/Admins，条例 10）。
-const DINGTALK_KEY_FILE: &str = r"C:\Users\user\.svc-secrets\agent-core.env";
-
-fn dingtalk_env(key: &str) -> String {
-    if let Ok(v) = std::env::var(key) {
-        let v = v.trim().to_string();
-        if !v.is_empty() {
-            return v;
-        }
-    }
-    if let Ok(content) = std::fs::read_to_string(DINGTALK_KEY_FILE) {
-        let prefix = format!("{key}=");
-        for line in content.lines() {
-            if let Some(v) = line.strip_prefix(&prefix) {
-                let v = v.trim().trim_matches('"').to_string();
-                if !v.is_empty() {
-                    return v;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-/// URL-safe base64（无填充）——钉钉 webhook 加签要求。
-fn b64url_nopad(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        out.push(T[(b[0] >> 2) as usize] as char);
-        out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(T[(b[2] & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
+/// 钉钉凭据与加签/发送统一走 `crate::dingtalk`（审批行为不变）。
+use crate::dingtalk::{dingtalk_env, send_markdown};
 
 pub(crate) async fn handle_approval_dingtalk_notify(
     State(st): State<Arc<AppState>>,
@@ -558,31 +515,8 @@ pub(crate) async fn handle_approval_dingtalk_notify(
         p.tool_name, p.approval_id, p.requester_id, p.approver_id, created, p.operation_hash
     );
 
-    // 钉钉加签：sign = base64url(hmac_sha256("{ts}\n{secret}", secret))
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    use hmac::Mac;
-    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(secret.as_bytes())
-        .expect("hmac key");
-    mac.update(format!("{ts}\n{secret}").as_bytes());
-    let sign = b64url_nopad(&mac.finalize().into_bytes());
-    let hook = format!("{url}&timestamp={ts}&sign={sign}");
-
-    let body = serde_json::json!({
-        "msgtype": "markdown",
-        "markdown": { "title": "PFAiX 审批提醒", "text": md },
-    });
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(&hook)
-        .timeout(std::time::Duration::from_secs(10))
-        .json(&body)
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => {
+    match send_markdown(&url, &secret, "PFAiX 审批提醒", &md, &[]).await {
+        Ok(()) => {
             // 审计（治理侧；审批未变状态）
             agent
                 .audit_logger
@@ -599,14 +533,9 @@ pub(crate) async fn handle_approval_dingtalk_notify(
                 .await;
             Json(serde_json::json!({"ok": true, "notified": id})).into_response()
         }
-        Ok(r) => (
+        Err(err) => (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("钉钉返回 {}", r.status())})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("推送失败: {e}")})),
+            Json(serde_json::json!({"error": err})),
         )
             .into_response(),
     }
