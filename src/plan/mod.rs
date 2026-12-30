@@ -3,6 +3,7 @@
 //! 这里不碰 SQLite、网络与时钟：所有时间以调用方传入的 `NaiveDate` / `DateTime<Local>`
 //! 为准，便于逐条枚举月末、ISO 跨年周、补发与幂等边界。
 
+pub(crate) mod runtime;
 pub(crate) mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -20,17 +21,6 @@ pub(crate) enum Cycle {
     Monthly,
     Quarterly,
     Once,
-}
-
-impl Cycle {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Cycle::Weekly => "weekly",
-            Cycle::Monthly => "monthly",
-            Cycle::Quarterly => "quarterly",
-            Cycle::Once => "once",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

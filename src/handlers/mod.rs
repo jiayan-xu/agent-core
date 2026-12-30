@@ -14,6 +14,7 @@ pub mod gateway;
 pub mod identity;
 pub mod meetings;
 pub mod meetings_group;
+pub mod plan; // PFAiX 月度/季度计划提醒接口
 pub mod platform;
 pub mod services; // P2：服务编排端点（启停/保活/状态）
 pub mod system;

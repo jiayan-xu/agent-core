@@ -231,6 +231,7 @@ impl PlanStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_successful_fire(
         &self,
         instance_id: &str,
