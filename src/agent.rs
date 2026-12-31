@@ -6428,8 +6428,8 @@ impl AgentCore {
             .unwrap_or(&[]);
         crate::self_evolution::append_to_knowledge(&mut knowledge, message, ledger);
 
-        // 2026-12-31：知识库有条目且为制度类问法时，跳过 4.5 数据快速通道，
-        // 交 LLM 依据知识库条款作答（避免含「固废」等数据名词的制度提问被统计表直答）。
+        // 2026-12-31：知识库有条目且问法不是明确取数时，跳过 4.5 数据快速通道，
+        // 交 LLM 依据知识库条款作答（含「固废」等数据名词的制度提问会被统计表直答）。
         let kb_overrides_fast =
             crate::rag_kb::knowledge_overrides_fast_answer(message, &knowledge);
 
@@ -6533,7 +6533,7 @@ impl AgentCore {
         // ——数据注入首轮减少 llm_loop 轮数；直答门禁（长文本/多公司/排除词）仍拦截，保 LLM 理解
         let fast_path_wanted = is_easy_query || Self::is_analysis_query(message);
         if fast_path_wanted && kb_overrides_fast {
-            tracing::info!(target: "agent.fastpath", "知识库有条目且为制度类问法，放弃数据快速通道，交 LLM 依据知识库作答");
+            tracing::info!(target: "agent.fastpath", "知识库有条目且问法非明确取数，放弃数据快速通道，交 LLM 依据知识库作答");
         }
         if fast_path_wanted && !kb_overrides_fast {
             let fast_intent = Self::classify_intent(message);
