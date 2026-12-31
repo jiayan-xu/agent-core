@@ -76,25 +76,31 @@ pub fn dept_toolkit_enrich_enabled() -> bool {
 /// 为调用者补齐本部门工具包 ns，使 dashboard 固废技能必可见。
 /// 已有 `*` 超管不改；可用 `DEPT_TOOLKIT_ENRICH=0` 关闭。
 pub fn enrich_allowed_ns(allowed: &mut Vec<String>) {
-    if !domain_mode().is_solid_waste() {
-        return; // 非固废模式不自动注入部门工具包 ns
-    }
-    if !dept_toolkit_enrich_enabled() {
-        return;
-    }
     if allowed.iter().any(|n| n == "*") {
         return;
     }
-    let org_ns = org_ns();
-    let dept_ns = dept_toolkit_ns();
-    if !allowed.iter().any(|n| n == &org_ns || n.starts_with(&format!("{org_ns}/"))) {
-        allowed.push(org_ns);
+    // 非固废模式或关闭部门工具包时不自动注入部门工具包 ns
+    if domain_mode().is_solid_waste() && dept_toolkit_enrich_enabled() {
+        let org_ns = org_ns();
+        let dept_ns = dept_toolkit_ns();
+        if !allowed.iter().any(|n| n == &org_ns || n.starts_with(&format!("{org_ns}/"))) {
+            allowed.push(org_ns);
+        }
+        if !allowed
+            .iter()
+            .any(|n| n == &dept_ns || n.starts_with(&format!("{dept_ns}/")))
+        {
+            allowed.push(dept_ns);
+        }
     }
-    if !allowed
-        .iter()
-        .any(|n| n == &dept_ns || n.starts_with(&format!("{dept_ns}/")))
-    {
-        allowed.push(dept_ns);
+    // 知识库 ns 由 AGENT_KB_NAMESPACES 显式指定，不受部门工具包开关限制
+    for kb_ns in crate::rag_kb::kb_namespaces() {
+        if !allowed
+            .iter()
+            .any(|n| n == &kb_ns || n.starts_with(&format!("{kb_ns}/")))
+        {
+            allowed.push(kb_ns);
+        }
     }
 }
 
@@ -340,6 +346,7 @@ mod tests {
 
     #[test]
     fn enrich_adds_org_and_dept() {
+        let _g = crate::rag_kb::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ns = vec!["agent/user".to_string()];
         enrich_allowed_ns(&mut ns);
         assert!(ns.iter().any(|n| n == &org_ns()));
@@ -348,9 +355,29 @@ mod tests {
 
     #[test]
     fn enrich_skips_star() {
+        let _g = crate::rag_kb::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ns = vec!["*".to_string()];
         enrich_allowed_ns(&mut ns);
         assert_eq!(ns, vec!["*"]);
+    }
+
+    #[test]
+    fn enrich_adds_kb_namespaces_without_duplicates() {
+        let _g = crate::rag_kb::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var(
+            "AGENT_KB_NAMESPACES",
+            "org/cs-pufa-2nd-thermal/dept/gufei, org/x/制度",
+        );
+        let mut ns = vec!["agent/user".to_string()];
+        enrich_allowed_ns(&mut ns);
+        assert!(ns.iter().any(|n| n == "org/x/制度"));
+        assert_eq!(
+            ns.iter()
+                .filter(|n| *n == "org/cs-pufa-2nd-thermal/dept/gufei")
+                .count(),
+            1
+        );
+        std::env::remove_var("AGENT_KB_NAMESPACES");
     }
 
     #[test]
