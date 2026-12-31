@@ -853,6 +853,87 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_skips_new_instance_when_due_window_ended() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let r = rule("m_stale", Cycle::Monthly);
+        let out = reconcile_instances(&[r], &[], today, "2027-01-10T00:00:00+08:00");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, Status::Skipped);
+        assert_eq!(out[0].note, "生成时已过到期窗口（2027-01-05），未补发");
+        assert_eq!(out[0].fires.len(), 0);
+        assert_eq!(out[0].done_at, None);
+        assert_eq!(out[0].done_by, None);
+    }
+
+    #[test]
+    fn reconcile_keeps_new_instance_todo_when_in_due_window() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        let r = rule("m_current", Cycle::Monthly);
+        let out = reconcile_instances(&[r], &[], today, "2027-01-03T00:00:00+08:00");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, Status::Todo);
+        assert_eq!(out[0].note, "");
+        assert_eq!(out[0].fires.len(), 0);
+    }
+
+    #[test]
+    fn reconcile_keeps_new_instance_todo_when_window_not_started() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 11).unwrap();
+        let mut r = rule("once_future", Cycle::Once);
+        r.date = Some("2027-02-10".into());
+        let out = reconcile_instances(&[r], &[], today, "2027-01-11T00:00:00+08:00");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, Status::Todo);
+        assert_eq!(out[0].note, "");
+        assert_eq!(out[0].fires.len(), 0);
+    }
+
+    #[test]
+    fn reconcile_preserves_existing_todo_after_due_window() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let r = rule("m_existing", Cycle::Monthly);
+        let mut existing = inst(
+            "m_existing@2027-01",
+            "m_existing",
+            "2027-01",
+            "2027-01-01",
+            "2027-01-05",
+        );
+        existing.fires.push(Fire {
+            channel: "inbox".into(),
+            at: "2027-01-03T08:00:00+08:00".into(),
+            ok: true,
+            detail: String::new(),
+        });
+        let out = reconcile_instances(&[r], &[existing.clone()], today, "2027-01-10T00:00:00+08:00");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, Status::Todo);
+        assert_eq!(out[0].fires, existing.fires);
+        assert_eq!(out[0].note, "");
+    }
+
+    #[test]
+    fn auto_skipped_instance_never_fires() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let r = rule("m_skipped", Cycle::Monthly);
+        let out = reconcile_instances(&[r.clone()], &[], today, "2027-01-10T00:00:00+08:00");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, Status::Skipped);
+        assert_eq!(fire_decision(&out[0], &r, "inbox", today), None);
+        assert_eq!(fire_decision(&out[0], &r, "dingtalk", today), None);
+    }
+
+    #[test]
+    fn reconcile_idempotent_on_auto_skipped_instance() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let r = rule("m_idem", Cycle::Monthly);
+        let first = reconcile_instances(&[r.clone()], &[], today, "2027-01-10T00:00:00+08:00");
+        let second = reconcile_instances(&[r], &first, today, "2027-01-10T00:00:00+08:00");
+        assert_eq!(second, first);
+        assert_eq!(second[0].status, Status::Skipped);
+    }
+
+    #[test]
     fn fire_decision_covers_statuses_idempotency_catchup_and_overdue() {
         let today = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
         let mut r = rule("m", Cycle::Monthly);
