@@ -6428,8 +6428,8 @@ impl AgentCore {
             .unwrap_or(&[]);
         crate::self_evolution::append_to_knowledge(&mut knowledge, message, ledger);
 
-        // 2026-12-31：知识库有条目且为制度类问法时，跳过 4.5 数据快速通道，
-        // 交 LLM 依据知识库条款作答（避免含「固废」等数据名词的制度提问被统计表直答）。
+        // 2026-12-31：知识库有条目且问法不是明确取数时，跳过 4.5 数据快速通道，
+        // 交 LLM 依据知识库条款作答（含「固废」等数据名词的制度提问会被统计表直答）。
         let kb_overrides_fast =
             crate::rag_kb::knowledge_overrides_fast_answer(message, &knowledge);
 
