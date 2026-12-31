@@ -12027,6 +12027,12 @@ let content = format!(
         let mut kb_hits = 0usize;
         if crate::rag_kb::kb_enabled() {
             let max_results = crate::rag_kb::env_usize("AGENT_KB_MAX_RESULTS", 8);
+            // 口语词与制度用语不一致会漏召（如「车漏水」对「滴漏」），仅扩知识库召回，普通记忆不动
+            let kb_expanded = crate::rag_kb::kb_expand_query(&query, &crate::rag_kb::kb_synonyms());
+            let kb_query = kb_expanded.clone().unwrap_or_else(|| query.to_string());
+            if let Some(expanded) = kb_expanded {
+                tracing::info!(target: "rag_kb", expanded = %expanded, "知识库查询同义词扩展");
+            }
             for ns in crate::rag_kb::kb_namespaces() {
                 if kb_hits >= 8 || merged.len() >= 16 {
                     break;
@@ -12036,7 +12042,7 @@ let content = format!(
                     .call_json(
                         "memory_search_v2",
                         &serde_json::json!({
-                            "query": query,
+                            "query": kb_query,
                             "namespace": ns,
                             "max_results": max_results,
                         }),
