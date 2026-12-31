@@ -338,21 +338,28 @@ pub fn kb_synonyms() -> Vec<(String, Vec<String>)> {
     }
 }
 
-/// 命中口语词时在原查询后追加同义词（按表序、去重、已是查询子串的同义词不重复加），否则 None。
-/// 只用于知识库命名空间的召回；普通记忆召回仍用原查询。
-pub fn kb_expand_query(query: &str, synonyms: &[(String, Vec<String>)]) -> Option<String> {
-    let mut extra: Vec<&str> = Vec::new();
+/// 命中口语词时要追加的同义词（按表序、去重、已是查询子串的同义词不重复加）。
+/// 单独成函数是为了日志只记追加的同义词、不记用户原文（车牌/公司名不进日志）。
+pub fn kb_added_synonyms(query: &str, synonyms: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut extra: Vec<String> = Vec::new();
     for (colloquial, syns) in synonyms {
         if !query.contains(colloquial.as_str()) {
             continue;
         }
         for syn in syns {
-            if query.contains(syn.as_str()) || extra.contains(&syn.as_str()) {
+            if query.contains(syn.as_str()) || extra.iter().any(|e| e == syn) {
                 continue;
             }
-            extra.push(syn.as_str());
+            extra.push(syn.clone());
         }
     }
+    extra
+}
+
+/// 命中口语词时在原查询后追加同义词，否则 None。
+/// 只用于知识库命名空间的召回；普通记忆召回仍用原查询。
+pub fn kb_expand_query(query: &str, synonyms: &[(String, Vec<String>)]) -> Option<String> {
+    let extra = kb_added_synonyms(query, synonyms);
     if extra.is_empty() {
         None
     } else {
@@ -621,6 +628,19 @@ mod tests {
         assert_eq!(
             kb_expand_query("车漏水渗漏怎么处理", &table),
             Some("车漏水渗漏怎么处理 滴漏".to_string())
+        );
+    }
+
+    #[test]
+    fn kb_added_synonyms_lists_only_new_terms() {
+        let table = vec![
+            ("漏水".to_string(), vec!["滴漏".to_string(), "渗漏".to_string()]),
+            ("灰大".to_string(), vec!["扬尘".to_string(), "滴漏".to_string()]),
+        ];
+        assert_eq!(kb_added_synonyms("今天进厂几车", &table), Vec::<String>::new());
+        assert_eq!(
+            kb_added_synonyms("车漏水灰大怎么处理", &table),
+            vec!["滴漏".to_string(), "渗漏".to_string(), "扬尘".to_string()]
         );
     }
 
