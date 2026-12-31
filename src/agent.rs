@@ -6428,6 +6428,11 @@ impl AgentCore {
             .unwrap_or(&[]);
         crate::self_evolution::append_to_knowledge(&mut knowledge, message, ledger);
 
+        // 2026-12-31：知识库有条目且为制度类问法时，跳过 4.5 数据快速通道，
+        // 交 LLM 依据知识库条款作答（避免含「固废」等数据名词的制度提问被统计表直答）。
+        let kb_overrides_fast =
+            crate::rag_kb::knowledge_overrides_fast_answer(message, &knowledge);
+
         // ── 3. 加载历史对话 ──
         let ns = self.caller_ns(session_id);
         let db_path = self.harness.lock().await.db_path();
@@ -6526,7 +6531,11 @@ impl AgentCore {
         let mut fast_query_result: Option<String> = None;
         // 2026-08-06：分析型问法（非工作占比类/长文本数据查询）即使难度分类非 Easy 也预取
         // ——数据注入首轮减少 llm_loop 轮数；直答门禁（长文本/多公司/排除词）仍拦截，保 LLM 理解
-        if is_easy_query || Self::is_analysis_query(message) {
+        let fast_path_wanted = is_easy_query || Self::is_analysis_query(message);
+        if fast_path_wanted && kb_overrides_fast {
+            tracing::info!(target: "agent.fastpath", "知识库有条目且为制度类问法，放弃数据快速通道，交 LLM 依据知识库作答");
+        }
+        if fast_path_wanted && !kb_overrides_fast {
             let fast_intent = Self::classify_intent(message);
             if fast_intent.data_query && !fast_intent.attachment {
                 let direct = Self::direct_fast_tool(
@@ -6689,6 +6698,7 @@ impl AgentCore {
         // 内部细节/跑题）。answer 不含「查询结果：」内部标记 = 模板直答可用 → 直接返回，
         // 跳过 LLM 总结：更快（省一次 LLM 调用）+ 100% 数字准确。stream 场景由 main.rs
         // pushed==0 伪流式补推全文（30 字内 200ms 推完，感知无差别）。
+        // 2026-12-31：知识库压过快速通道的门禁已在 4.5 上游跳过（fast_query_result 恒 None），此处无需再判。
         if let Some(qr) = &fast_query_result {
             if let Some(answer) =
                 Self::extract_final_answer(qr, message, &self.config.direct_fast_tool.companies)

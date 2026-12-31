@@ -196,6 +196,82 @@ pub fn kb_rules_prompt() -> String {
         .to_string()
 }
 
+/// 制度类问法识别（2026-12-31）：知识库有条目时压过数据快速通道直答。
+/// 先按数据聚合/数量词排除纯统计问法（「多少车」「按固废种类统计」等），
+/// 这些必须由数据工具取数；再按制度/规定类词判定知识问答。
+/// 裸「多少」刻意不列入排除词——「罚款多少」问的是条款金额，属知识问题。
+pub fn is_knowledge_question(message: &str) -> bool {
+    const DATA_AGG_WORDS: &[&str] = &[
+        "多少车",
+        "多少吨",
+        "多少辆",
+        "多少家",
+        "多少次",
+        "几车",
+        "几吨",
+        "几辆",
+        "几批次",
+        "车次",
+        "统计",
+        "汇总",
+        "对比",
+        "排名",
+        "排行",
+        "报表",
+        "占比",
+        "比例",
+        "趋势",
+        "每天",
+        "每日",
+        "按日",
+        "按月",
+        "月度",
+        "总量",
+        "合计",
+    ];
+    const KNOWLEDGE_WORDS: &[&str] = &[
+        "规定",
+        "要求",
+        "制度",
+        "流程",
+        "办法",
+        "细则",
+        "程序",
+        "罚",
+        "考核",
+        "标准",
+        "职责",
+        "分工",
+        "原则",
+        "定义",
+        "什么叫",
+        "什么是",
+        "怎么办",
+        "怎么处理",
+        "如何处理",
+        "是否允许",
+        "能不能",
+        "可以吗",
+        "必须",
+        "禁止",
+        "不得",
+        "依据",
+        "前置",
+        "审批",
+        "手续",
+        "违规",
+    ];
+    if DATA_AGG_WORDS.iter().any(|w| message.contains(w)) {
+        return false;
+    }
+    KNOWLEDGE_WORDS.iter().any(|w| message.contains(w))
+}
+
+/// 知识库命中且为制度类问法时，禁止数据快速通道直答（2026-12-31）。
+pub fn knowledge_overrides_fast_answer(message: &str, knowledge: &[String]) -> bool {
+    knowledge.iter().any(|k| k.starts_with("【知识库")) && is_knowledge_question(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +447,54 @@ mod tests {
         let rules = kb_rules_prompt();
         assert!(!rules.is_empty());
         assert!(rules.contains("【知识库】"));
+    }
+
+    #[test]
+    fn is_knowledge_question_positives() {
+        let questions = [
+            "《入厂固体废物全流程监管程序》对固废存储环节有哪些规定？",
+            "固废违规罚款多少？",
+            "入厂台账需要什么手续？",
+            "企业固废审批流程是什么？",
+            "固废入厂必须提供联单吗？",
+            "什么是一般工业固废？",
+            "这块考核标准是什么？",
+        ];
+        for q in questions {
+            assert!(is_knowledge_question(q), "应判为知识问法: {q}");
+        }
+    }
+
+    #[test]
+    fn is_knowledge_question_negatives() {
+        let questions = [
+            "固废入厂多少车",
+            "按固废种类统计",
+            "昨天进厂几吨？",
+            "7月企业进厂多少辆",
+            "每天车次总量",
+            "白名单现在有几家",
+            "按月汇总占比排名",
+            "这个月固废趋势对比",
+        ];
+        for q in questions {
+            assert!(!is_knowledge_question(q), "应判为数据问法: {q}");
+        }
+    }
+
+    #[test]
+    fn knowledge_overrides_fast_answer_requires_kb_and_regulation_question() {
+        let plain = vec!["普通记忆条目内容一".to_string()];
+        let kb = vec!["【知识库 gufei · 相关度 0.91】第三条存储规定".to_string()];
+        assert!(!knowledge_overrides_fast_answer(
+            "《入厂固体废物全流程监管程序》对固废存储环节有哪些规定？",
+            &plain
+        ));
+        assert!(!knowledge_overrides_fast_answer("固废入厂多少车", &kb));
+        assert!(!knowledge_overrides_fast_answer("按固废种类统计", &kb));
+        assert!(knowledge_overrides_fast_answer(
+            "《入厂固体废物全流程监管程序》对固废存储环节有哪些规定？",
+            &kb
+        ));
     }
 }
