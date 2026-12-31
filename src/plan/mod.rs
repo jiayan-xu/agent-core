@@ -413,7 +413,7 @@ pub(crate) fn once_in_window(today: NaiveDate, once_date: &str) -> bool {
     today >= target - Duration::days(30) && today <= target + Duration::days(7)
 }
 
-fn parse_period(period_key: &str) -> Option<(Cycle, i32, u32)> {
+pub(crate) fn parse_period(period_key: &str) -> Option<(Cycle, i32, u32)> {
     if let Some((y, m)) = period_key.split_once('-') {
         if let (Ok(y), Ok(m)) = (y.parse::<i32>(), m.parse::<u32>()) {
             if (1..=12).contains(&m) {
