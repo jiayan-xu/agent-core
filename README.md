@@ -215,3 +215,21 @@ MIT
 ## Related
 
 - [Memoria](https://github.com/jiayan-xu/memoria) — Persistent memory and knowledge sharing
+
+## RAG 检索评测
+
+`scripts/eval_rag_e2e.py` 用 12 题制度金标（`eval/rag_golden.jsonl`）对活体 memoria 引擎做可重复的检索回归，测量 hit@1/3/5、MRR、fragment@5，以及命中/未命中 top-1 结果的 `rrf_score` 分布（用于标定阈值）。
+
+每周跑一次并存档：
+
+```bash
+python scripts/eval_rag_e2e.py --json eval/runs/$(date +%F).json
+```
+
+改动 prompt、检索权重或分块策略前后都要跑并留档，用 `--baseline` 输出前后百分比点差值；没有前后数字不得判定改动有效：
+
+```bash
+python scripts/eval_rag_e2e.py --baseline eval/runs/2026-12-31.json --json eval/runs/2027-01-01.json
+```
+
+凭据取 `MEMORIA_ADMIN_KEY` 或 `~/.svc-secrets/agent-core.env`，MCP 地址取 `MEMORIA_URL`（默认 `http://127.0.0.1:9003/mcp`）。

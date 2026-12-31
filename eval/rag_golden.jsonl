@@ -1,0 +1,24 @@
+{"id": "R01", "question": "固废卸入垃圾坑有什么存储要求？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§6固废存储要求"], "expect_fragments": ["垃圾坑"], "note": "存储位置与掺烧要求"}
+{"id": "R02", "question": "车辆进厂时初检单证要查什么？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§5.2现场核查流程"], "expect_fragments": ["初检"], "note": "进厂单证初检流程"}
+{"id": "R03", "question": "固废入厂的前置条件有哪些？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§5.1入厂前置条件"], "expect_fragments": ["前置"], "note": "入厂前置条件"}
+{"id": "R04", "question": "入厂固废抽样检查是怎么规定的？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§7抽样检查要求", "核查管理规定-§5.3抽样检查要求"], "expect_fragments": ["取样"], "note": "抽样与取样要求，两个制度块任一命中"}
+{"id": "R05", "question": "不合格的固废怎么处置？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§8不合格固废处置"], "expect_fragments": ["退回"], "note": "不合格固废退回处置"}
+{"id": "R06", "question": "供应商考核是怎么管理的？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§11供应商考核管理", "核查管理规定-§5.6供应商考核"], "expect_fragments": ["考核"], "note": "供应商考核，两个制度块任一命中"}
+{"id": "R07", "question": "固废处置价格调整机制是什么？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§12价格调整机制"], "expect_fragments": ["价格"], "note": "处置价格调整"}
+{"id": "R08", "question": "车辆滴漏或抛洒比较多要怎么考核？罚多少钱？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形3"], "expect_fragments": ["滴漏", "100元"], "note": "滴漏抛洒考核金额"}
+{"id": "R09", "question": "固废里混入常熟市的生活垃圾怎么考核？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形6"], "expect_fragments": ["生活垃圾", "100元"], "note": "混入生活垃圾考核金额"}
+{"id": "R10", "question": "固废里混有铁丝、石块这类不可接收物品怎么处理？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形8"], "expect_fragments": ["不可接收", "300元"], "note": "不可接收物品考核金额"}
+{"id": "R11", "question": "现场核查的考核管理是怎么规定的？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["核查管理规定-§5.4考核管理"], "expect_fragments": ["考核"], "note": "现场核查考核管理"}
+{"id": "R12", "question": "入厂固废各部门的职责分工是什么？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§4分工与职责"], "expect_fragments": ["运行部"], "note": "各部门职责分工"}
+{"id": "H01", "question": "坑里能堆多久，堆放有什么讲究？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§6固废存储要求"], "expect_fragments": ["垃圾坑"], "note": "口语化：坑=垃圾坑，堆放=存储"}
+{"id": "H02", "question": "车漏水漏得厉害怎么处理，要罚钱吗？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形3"], "expect_fragments": ["滴漏", "100元"], "note": "口语化：漏水=滴漏；与情形9（严重500元）易混"}
+{"id": "H03", "question": "拉来的货里夹着建筑垃圾和钢丝怎么办？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形8"], "expect_fragments": ["不可接收", "300元"], "note": "口语化：夹着=含有；钢丝≈钢丝绳"}
+{"id": "H04", "question": "新供应商第一次送货之前要办哪些手续？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§5.1入厂前置条件"], "expect_fragments": ["首次合作"], "note": "换措辞：手续=前置条件"}
+{"id": "H05", "question": "入厂以后取样的比例和频次是怎么定的？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["核查管理规定-§5.2取样要求"], "expect_fragments": ["取样频次"], "note": "两份制度都讲抽样，金标取取样要求块"}
+{"id": "H06", "question": "检查不合格被退回去的货，后续怎么记账、怎么通知废管所？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§8不合格固废处置"], "expect_fragments": ["废管所"], "note": "换措辞：记账=调整称重记录"}
+{"id": "H07", "question": "价格什么时候会调整，由谁决定？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§12价格调整机制"], "expect_fragments": ["价格调整"], "note": "口语化"}
+{"id": "H08", "question": "哪些部门负责固废这块，各管什么？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["监管程序-§4分工与职责"], "expect_fragments": ["运行部"], "note": "口语化：负责=职责分工"}
+{"id": "H09", "question": "车上装的跟联单上写的不一样怎么处理？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形5"], "expect_fragments": ["联单", "200元"], "note": "同命名空间的项目手册块会抢rank 1"}
+{"id": "H10", "question": "倒料的时候灰很大怎么考核？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形7"], "expect_fragments": ["扬尘", "200元"], "note": "口语化：灰很大=扬尘；与情形4（超尺寸）易混"}
+{"id": "H11", "question": "车子超重、篷布没盖好怎么处理？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["考核细则-考核情形2"], "expect_fragments": ["超重", "退回单"], "note": "口语化：篷布没盖好=密闭不严"}
+{"id": "H12", "question": "稽查这块谁监督，出问题谁担责？", "ns": "org/cs-pufa-2nd-thermal/dept/gufei", "expect_title": ["核查管理规定-§5.5监督与责任", "监管程序-§14监督与责任"], "expect_fragments": ["责任"], "note": "口语化：稽查=核查/监督"}
