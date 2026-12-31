@@ -572,6 +572,13 @@ pub(crate) fn reconcile_instances(
                 inst.updated_at = now_iso.to_string();
             }
         } else {
+            // 停机或新增规则后首次生成若已过到期窗口，直接跳过，避免补发历史逾期提醒。
+            let stale = to < today;
+            let note = if stale {
+                format!("生成时已过到期窗口（{to_s}），未补发")
+            } else {
+                String::new()
+            };
             map.insert(
                 id.clone(),
                 Instance {
@@ -585,11 +592,11 @@ pub(crate) fn reconcile_instances(
                     source: rule.source.clone(),
                     due_from: from_s,
                     due_to: to_s,
-                    status: Status::Todo,
+                    status: if stale { Status::Skipped } else { Status::Todo },
                     snooze_until: None,
                     done_at: None,
                     done_by: None,
-                    note: String::new(),
+                    note,
                     fires: Vec::new(),
                     created_at: now_iso.to_string(),
                     updated_at: now_iso.to_string(),
@@ -905,7 +912,12 @@ mod tests {
             ok: true,
             detail: String::new(),
         });
-        let out = reconcile_instances(&[r], &[existing.clone()], today, "2027-01-10T00:00:00+08:00");
+        let out = reconcile_instances(
+            &[r],
+            &[existing.clone()],
+            today,
+            "2027-01-10T00:00:00+08:00",
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].status, Status::Todo);
         assert_eq!(out[0].fires, existing.fires);
