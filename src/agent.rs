@@ -6533,7 +6533,7 @@ impl AgentCore {
         // ——数据注入首轮减少 llm_loop 轮数；直答门禁（长文本/多公司/排除词）仍拦截，保 LLM 理解
         let fast_path_wanted = is_easy_query || Self::is_analysis_query(message);
         if fast_path_wanted && kb_overrides_fast {
-            tracing::info!(target: "agent.fastpath", "知识库有条目且为制度类问法，放弃数据快速通道，交 LLM 依据知识库作答");
+            tracing::info!(target: "agent.fastpath", "知识库有条目且问法非明确取数，放弃数据快速通道，交 LLM 依据知识库作答");
         }
         if fast_path_wanted && !kb_overrides_fast {
             let fast_intent = Self::classify_intent(message);
