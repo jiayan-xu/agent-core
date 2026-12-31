@@ -290,6 +290,101 @@ pub fn knowledge_overrides_fast_answer(message: &str, knowledge: &[String]) -> b
     knowledge.iter().any(|k| k.starts_with("【知识库")) && !is_clear_data_query(message)
 }
 
+/// 口语词 → 制度用语对照（固废领域默认表）。「漏了」刻意不收：会误伤「漏了一车」这类数据问法。
+const DEFAULT_KB_SYNONYMS: &[(&str, &[&str])] = &[
+    ("漏水", &["滴漏", "渗漏"]),
+    ("滴水", &["滴漏"]),
+    ("漏得", &["滴漏"]),
+    ("撒漏", &["滴漏", "渗漏"]),
+    ("灰很大", &["扬尘"]),
+    ("灰大", &["扬尘"]),
+    ("起灰", &["扬尘", "粉尘"]),
+    ("扬灰", &["扬尘"]),
+    ("灰尘", &["扬尘"]),
+    ("倒料", &["卸料", "倒入"]),
+    ("倒坑", &["垃圾坑", "倒入"]),
+    ("坑里", &["垃圾坑"]),
+    ("卸料坑", &["垃圾坑"]),
+    ("没盖好", &["密闭不严"]),
+    ("没盖严", &["密闭不严"]),
+    ("夹着", &["混装", "含有"]),
+    ("钢丝", &["钢丝绳"]),
+    ("稽查", &["核查", "监督"]),
+    ("罚钱", &["考核", "扣款"]),
+    ("扣钱", &["考核", "扣款"]),
+    ("退回去", &["整车退回", "退回单"]),
+    ("退货", &["退回单"]),
+    ("超载", &["超重"]),
+    ("记账", &["称重记录"]),
+    ("领导", &["负责人"]),
+];
+
+/// 解析 `AGENT_KB_SYNONYMS`：格式 `口语=同义1|同义2;...`，分号分隔多条；
+/// 非法条目（无 `=` 或口语为空）跳过，同义词去空格并丢弃空项。
+pub fn parse_kb_synonyms(spec: &str) -> Vec<(String, Vec<String>)> {
+    spec.split(';')
+        .filter_map(|entry| {
+            let (colloquial, syns) = entry.split_once('=')?;
+            let colloquial = colloquial.trim();
+            if colloquial.is_empty() {
+                return None;
+            }
+            let syns: Vec<String> = syns
+                .split('|')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some((colloquial.to_string(), syns))
+        })
+        .collect()
+}
+
+/// 知识库同义词表：`AGENT_KB_SYNONYMS` 可覆盖（未设置 → 默认表；空串 → 关闭扩展）。
+pub fn kb_synonyms() -> Vec<(String, Vec<String>)> {
+    match std::env::var("AGENT_KB_SYNONYMS") {
+        Ok(spec) if spec.trim().is_empty() => Vec::new(),
+        Ok(spec) => parse_kb_synonyms(&spec),
+        Err(_) => DEFAULT_KB_SYNONYMS
+            .iter()
+            .map(|(k, vs)| {
+                (
+                    (*k).to_string(),
+                    vs.iter().map(|v| (*v).to_string()).collect(),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// 命中口语词时要追加的同义词（按表序、去重、已是查询子串的同义词不重复加）。
+/// 单独成函数是为了日志只记追加的同义词、不记用户原文（车牌/公司名不进日志）。
+pub fn kb_added_synonyms(query: &str, synonyms: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut extra: Vec<String> = Vec::new();
+    for (colloquial, syns) in synonyms {
+        if !query.contains(colloquial.as_str()) {
+            continue;
+        }
+        for syn in syns {
+            if query.contains(syn.as_str()) || extra.iter().any(|e| e == syn) {
+                continue;
+            }
+            extra.push(syn.clone());
+        }
+    }
+    extra
+}
+
+/// 命中口语词时在原查询后追加同义词，否则 None。
+/// 只用于知识库命名空间的召回；普通记忆召回仍用原查询。
+pub fn kb_expand_query(query: &str, synonyms: &[(String, Vec<String>)]) -> Option<String> {
+    let extra = kb_added_synonyms(query, synonyms);
+    if extra.is_empty() {
+        None
+    } else {
+        Some(format!("{} {}", query, extra.join(" ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +810,101 @@ mod tests {
             "扣款的有效期",
         ] {
             assert!(!is_clear_data_query(q), "制度题误送直答: {q}");
+        }
+    }
+
+    #[test]
+    fn parse_kb_synonyms_handles_invalid_entries_and_whitespace() {
+        assert_eq!(parse_kb_synonyms(""), vec![]);
+        assert_eq!(
+            parse_kb_synonyms(" 漏水 = 滴漏 | | 渗漏 ; 无等号 ; = 空口语 ; 灰大 = 扬尘 | ; "),
+            vec![
+                ("漏水".to_string(), vec!["滴漏".to_string(), "渗漏".to_string()]),
+                ("灰大".to_string(), vec!["扬尘".to_string()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn kb_expand_query_appends_in_table_order_without_duplicates() {
+        let table = vec![
+            ("漏水".to_string(), vec!["滴漏".to_string(), "渗漏".to_string()]),
+            ("灰大".to_string(), vec!["扬尘".to_string(), "滴漏".to_string()]),
+        ];
+        assert_eq!(kb_expand_query("今天进厂几车", &table), None);
+        assert_eq!(
+            kb_expand_query("车漏水怎么处理", &table),
+            Some("车漏水怎么处理 滴漏 渗漏".to_string())
+        );
+        assert_eq!(
+            kb_expand_query("车漏水灰大怎么处理", &table),
+            Some("车漏水灰大怎么处理 滴漏 渗漏 扬尘".to_string())
+        );
+        // 同义词已在查询里时不重复追加
+        assert_eq!(
+            kb_expand_query("滴漏怎么处理", &table),
+            None
+        );
+        assert_eq!(
+            kb_expand_query("车漏水渗漏怎么处理", &table),
+            Some("车漏水渗漏怎么处理 滴漏".to_string())
+        );
+    }
+
+    #[test]
+    fn kb_added_synonyms_lists_only_new_terms() {
+        let table = vec![
+            ("漏水".to_string(), vec!["滴漏".to_string(), "渗漏".to_string()]),
+            ("灰大".to_string(), vec!["扬尘".to_string(), "滴漏".to_string()]),
+        ];
+        assert_eq!(kb_added_synonyms("今天进厂几车", &table), Vec::<String>::new());
+        assert_eq!(
+            kb_added_synonyms("车漏水灰大怎么处理", &table),
+            vec!["滴漏".to_string(), "渗漏".to_string(), "扬尘".to_string()]
+        );
+    }
+
+    #[test]
+    fn kb_expand_query_default_table_smoke() {
+        let _g = lock_env();
+        let prev = std::env::var("AGENT_KB_SYNONYMS").ok();
+        std::env::remove_var("AGENT_KB_SYNONYMS");
+        let table = kb_synonyms();
+        assert_eq!(
+            kb_expand_query("车漏水漏得厉害怎么处理，要罚钱吗？", &table),
+            Some("车漏水漏得厉害怎么处理，要罚钱吗？ 滴漏 渗漏 考核 扣款".to_string())
+        );
+        assert_eq!(
+            kb_expand_query("倒料的时候灰很大怎么考核？", &table),
+            Some("倒料的时候灰很大怎么考核？ 扬尘 卸料 倒入".to_string())
+        );
+        // 「漏了」不收，避免误伤「漏了一车」这类数据问法
+        assert_eq!(kb_expand_query("漏了一车", &table), None);
+        match prev {
+            Some(v) => std::env::set_var("AGENT_KB_SYNONYMS", v),
+            None => std::env::remove_var("AGENT_KB_SYNONYMS"),
+        }
+    }
+
+    #[test]
+    fn kb_synonyms_env_override_and_restore() {
+        let _g = lock_env();
+        let prev = std::env::var("AGENT_KB_SYNONYMS").ok();
+        std::env::remove_var("AGENT_KB_SYNONYMS");
+        assert!(kb_synonyms().iter().any(|(k, _)| k == "漏水"));
+        std::env::set_var("AGENT_KB_SYNONYMS", "");
+        assert!(kb_synonyms().is_empty());
+        std::env::set_var("AGENT_KB_SYNONYMS", "漏水=滴漏;灰大=扬尘");
+        assert_eq!(
+            kb_synonyms(),
+            vec![
+                ("漏水".to_string(), vec!["滴漏".to_string()]),
+                ("灰大".to_string(), vec!["扬尘".to_string()]),
+            ]
+        );
+        match prev {
+            Some(v) => std::env::set_var("AGENT_KB_SYNONYMS", v),
+            None => std::env::remove_var("AGENT_KB_SYNONYMS"),
         }
     }
 }
