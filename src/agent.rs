@@ -6418,13 +6418,7 @@ impl AgentCore {
             .unwrap_or(0);
         tracing::info!(recalled_memories = recalled, "prefetch: 记忆召回");
         if let Ok((Some(results), _ledger)) = &mem_result {
-            for item in results.iter().take(3) {
-                if let Some(content) = item.get("content").and_then(|c| c.as_str()) {
-                    if content.len() > 10 {
-                        knowledge.push(content.to_string());
-                    }
-                }
-            }
+            knowledge.extend(crate::rag_kb::select_knowledge(results));
         }
         // O4：Self-Evolution 挂全部 search_memory→knowledge 路径
         let ledger = mem_result
@@ -6780,13 +6774,7 @@ impl AgentCore {
         let mut mem_ledger: Vec<serde_json::Value> = Vec::new();
         if let Ok((Some(results), ledger)) = &mem_result {
             mem_ledger = ledger.clone();
-            for item in results.iter().take(3) {
-                if let Some(content) = item.get("content").and_then(|c| c.as_str()) {
-                    if content.len() > 10 {
-                        knowledge.push(content.to_string());
-                    }
-                }
-            }
+            knowledge.extend(crate::rag_kb::select_knowledge(results));
         }
         // O4：Self-Evolution 挂全部 search_memory→knowledge 路径（复述确认）
         crate::self_evolution::append_to_knowledge(&mut knowledge, message, &mem_ledger);
@@ -12025,6 +12013,44 @@ let content = format!(
             }
         }
 
+        // 知识库预取：制度条款在独立 ns，普通记忆链不会触达；调用失败不影响主链。
+        let mut kb_hits = 0usize;
+        if crate::rag_kb::kb_enabled() {
+            let max_results = crate::rag_kb::env_usize("AGENT_KB_MAX_RESULTS", 8);
+            for ns in crate::rag_kb::kb_namespaces() {
+                if kb_hits >= 8 || merged.len() >= 16 {
+                    break;
+                }
+                let result = self
+                    .mcp
+                    .call_json(
+                        "memory_search_v2",
+                        &serde_json::json!({
+                            "query": query,
+                            "namespace": ns,
+                            "max_results": max_results,
+                        }),
+                    )
+                    .await;
+                if let Ok(val) = &result {
+                    for h in crate::rag_kb::parse_kb_hits(val, &ns) {
+                        if kb_hits >= 8 || merged.len() >= 16 {
+                            break;
+                        }
+                        merged.push(serde_json::json!({
+                            "content": h.content,
+                            "memory_id": h.memory_id,
+                            "score": h.score,
+                            "source": "kb",
+                            "namespace": ns,
+                        }));
+                        kb_hits += 1;
+                    }
+                }
+            }
+            tracing::info!(kb_hits = kb_hits, "prefetch: 知识库召回");
+        }
+
         Ok((
             if merged.is_empty() {
                 None
@@ -14489,6 +14515,9 @@ let content = format!(
                 prompt.push_str(&format!("- {}\n", k));
             }
             prompt.push('\n');
+            if knowledge.iter().any(|k| k.starts_with("【知识库")) {
+                prompt.push_str(&crate::rag_kb::kb_rules_prompt());
+            }
         }
 
         prompt.push_str(
