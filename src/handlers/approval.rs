@@ -286,8 +286,8 @@ pub(crate) async fn handle_approval_respond(
         }
         approver_id = caller;
     }
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         // 取回 pending，校验 operation_hash 与创建时一致（防 LLM/调用方偷换操作）
         let pending = agent.approval_manager.get_pending(&id).await;
         let expected_hash = match &pending {

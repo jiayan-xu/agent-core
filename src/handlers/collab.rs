@@ -695,8 +695,8 @@ pub(crate) async fn handle_collab_send(
     let msg_id = format!("col_{}_{}", chrono::Utc::now().timestamp_millis(), etype);
 
     // 4) 投递
-    let agent_guard = st.agent.lock().await;
-    let sent = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let sent = if let Some(agent) = agent {
         if scope == "agent" {
             // 点对点：必须指定收件人
             let to = match &body.to_agent {
@@ -780,7 +780,6 @@ pub(crate) async fn handle_collab_send(
         )
             .into_response();
     };
-    drop(agent_guard);
     axum::Json(sent).into_response()
 }
 
@@ -846,8 +845,8 @@ pub(crate) async fn handle_collab_approval(
     let agent_key = resolve_caller_memoria_key(&st, &agent_id, &headers).await;
 
     // 在调用者收件箱中定位该 approval_request
-    let agent_guard = st.agent.lock().await;
-    let (requester, approval_id, is_local) = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let (requester, approval_id, is_local) = if let Some(ref agent) = agent {
         match agent
             .collab_find_message(&agent_id, &agent_key, &body.id)
             .await
@@ -907,7 +906,7 @@ pub(crate) async fn handle_collab_approval(
     let decision_ok = matches!(body.decision.trim(), "approve" | "yes" | "通过" | "批准");
 
     // 回写 requester 收件箱（先校验 operation_hash，防 A2A 中转偷换）
-    let send_res = if let Some(ref agent) = *agent_guard {
+    let send_res = if let Some(ref agent) = agent {
         // C1c: 取回 pending 的 operation_hash，校验 A2A 响应回显一致（防 LLM 自批 / 偷换）
         // 本地 L2 待批项（is_local=true，受控写触发未走 A2A）跳过 hash 校验：
         // 已过 admin 判定（allowed_ns 含 * 或 x-admin-key），且 PFAiX 前端不发该字段；
@@ -951,7 +950,6 @@ pub(crate) async fn handle_collab_approval(
     } else {
         Err("agent 尚未就绪".to_string())
     };
-    drop(agent_guard);
 
     match send_res {
         Ok(_) => {
