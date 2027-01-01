@@ -18,12 +18,23 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MCP_URL = "http://127.0.0.1:9003/mcp"
 DEFAULT_GOLDEN = "eval/rag_golden.jsonl"
 ENV_FILES = (".svc-secrets/agent-core.env", ".svc-secrets/memoria.env")
 METRIC_KEYS = ("hit@1", "hit@3", "hit@5", "mrr", "fragment@5")
+TOP_KEYS = (
+    "memory_id",
+    "rrf_score",
+    "kw_bm25",
+    "sem_cos",
+    "primary_channel",
+    "channel_scores",
+    "access_count",
+    "last_recalled",
+)
 
 
 @dataclass
@@ -36,10 +47,25 @@ class CaseResult:
     fragment_hit: bool
     elapsed: float
     top_titles: list[str] = field(default_factory=list)
+    top: list[dict] = field(default_factory=list)
 
 
 def first_line(content: str) -> str:
     return content.splitlines()[0].strip() if content else ""
+
+
+def top_entries(results: Sequence[Mapping[str, object]], k: int) -> list[dict]:
+    """Project the first k hits to the stored channel-diagnostic shape."""
+    entries = []
+    for r in results[:k]:
+        entry: dict[str, object] = {
+            "memory_id": r.get("memory_id"),
+            "title": first_line(str(r.get("content") or "")),
+        }
+        for key in TOP_KEYS[1:]:
+            entry[key] = r.get(key)
+        entries.append(entry)
+    return entries
 
 
 def is_right_block(content: str, expect_title: Sequence[str]) -> bool:
@@ -81,6 +107,7 @@ def score_case(
         fragment_hit=fragment_hit,
         elapsed=elapsed,
         top_titles=titles,
+        top=top_entries(results, k),
     )
 
 
@@ -120,6 +147,59 @@ def compute_deltas(before: Mapping[str, object], after: Mapping[str, object]) ->
         curr = float(after.get(key, 0.0))
         deltas[key] = {"before": prev * 100, "after": curr * 100, "delta_pp": (curr - prev) * 100}
     return deltas
+
+
+def _fmt_score(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.4f}"
+    return str(value)
+
+
+def _first_right(top: object, expect_title: Sequence[str]) -> tuple[int | None, Mapping[str, object]]:
+    if not isinstance(top, list) or not expect_title:
+        return None, {}
+    for rank, entry in enumerate(top, 1):
+        if isinstance(entry, Mapping) and is_right_block(str(entry.get("title") or ""), expect_title):
+            return rank, entry
+    return None, {}
+
+
+def format_baseline_channels(
+    before: Mapping[str, object],
+    after: Mapping[str, object],
+    golden_cases: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """Per-case gold-block channel diff when both sides recorded top."""
+    expect = {str(c["id"]): list(c["expect_title"]) for c in golden_cases}  # type: ignore[arg-type]
+    after_cases = {
+        str(c.get("id")): c for c in after.get("cases", []) if isinstance(c, Mapping)  # type: ignore[union-attr]
+    }
+    before_cases = before.get("cases", [])  # type: ignore[assignment]
+    if not isinstance(before_cases, list):
+        return []
+    lines = []
+    for before_case in before_cases:
+        if not isinstance(before_case, Mapping):
+            continue
+        cid = str(before_case.get("id"))
+        after_case = after_cases.get(cid)
+        if after_case is None or "top" not in before_case or "top" not in after_case:
+            continue
+        rank_b, entry_b = _first_right(before_case.get("top"), expect.get(cid, []))
+        rank_a, entry_a = _first_right(after_case.get("top"), expect.get(cid, []))
+        parts = [f"{cid} gold rank {rank_b if rank_b is not None else '-'}->{rank_a if rank_a is not None else '-'}"]
+        for key in ("kw_bm25", "sem_cos"):
+            parts.append(f"{key} {_fmt_score(entry_b.get(key))}->{_fmt_score(entry_a.get(key))}")
+        ch_b = entry_b.get("channel_scores")
+        ch_a = entry_a.get("channel_scores")
+        ch_b = ch_b if isinstance(ch_b, Mapping) else {}
+        ch_a = ch_a if isinstance(ch_a, Mapping) else {}
+        for channel in sorted(set(ch_b) | set(ch_a), key=str):
+            parts.append(f"{channel} {_fmt_score(ch_b.get(channel))}->{_fmt_score(ch_a.get(channel))}")
+        lines.append("  " + " ".join(parts))
+    return lines
 
 
 def parse_env_key(text: str) -> str | None:
@@ -257,13 +337,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     print_dist("hit top-1 rrf_score", summary["hit_top1_scores"])  # type: ignore[arg-type]
     print_dist("miss top-1 rrf_score", summary["miss_top1_scores"])  # type: ignore[arg-type]
 
+    payload: dict[str, object] = {"summary": summary, "cases": [asdict(r) for r in results]}
+    meta = payload.setdefault("meta", {})  # type: ignore[assignment]
+    for key, value in (
+        ("mcp_url", url),
+        ("k", args.k),
+        ("ns", args.ns),
+        ("golden", args.golden),
+        ("run_at", datetime.now(timezone.utc).isoformat()),
+    ):
+        meta.setdefault(key, value)
+
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps({"summary": summary, "cases": [asdict(r) for r in results]}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
@@ -273,6 +361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{'metric':12s} {'before':>8s} {'after':>8s} {'delta':>8s}")
         for key_name, d in deltas.items():
             print(f"{key_name:12s} {d['before']:7.1f}% {d['after']:7.1f}% {d['delta_pp']:+7.1f}pp")
+        for line in format_baseline_channels(baseline, payload, cases):
+            print(line)
 
     return 2 if failed else 0
 
