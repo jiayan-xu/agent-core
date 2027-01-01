@@ -320,8 +320,11 @@ pub(crate) fn spawn_server(
                 loop {
                     timer.tick().await;
                     insight_cycle += 1;
-                    let agent_guard = patrol_state.agent.lock().await;
-                    if let Some(ref agent) = *agent_guard {
+                    // 2026-12-31：巡检的慢调用（system_ops、NVR 下载、consolidate 等）
+                    // 不得持全局 agent 锁跨 await，否则 /api/admin/audit 等争同一把锁的
+                    // 接口会被阻塞至调用方超时；先克隆 Arc 并立即释放锁。
+                    let agent = patrol_state.agent.lock().await.clone();
+                    if let Some(ref agent) = agent {
                         // 巡检须覆盖 dashboard 部门 ns（system_ops 挂在 dept/gufei）
                         let mut agent_ns = vec![agent.config.identity.ns()];
                         agent_core::dept_ops::enrich_allowed_ns(&mut agent_ns);
@@ -467,7 +470,6 @@ pub(crate) fn spawn_server(
                             }
                         }
                     }
-                    drop(agent_guard);
                 }
             });
 
