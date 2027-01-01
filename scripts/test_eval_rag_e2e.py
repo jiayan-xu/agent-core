@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from dataclasses import asdict
+from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -28,6 +32,23 @@ def case(expect_title=None, expect_fragments=None, cid="T01") -> dict:
         "expect_fragments": expect_fragments or [],
         "note": "",
     }
+
+
+def rich_hit(content: str, memory_id: str = "m1", **overrides) -> dict:
+    item = {
+        "content": content,
+        "memory_id": memory_id,
+        "rrf_score": 0.031,
+        "kw_bm25": 1.2,
+        "sem_cos": 0.7,
+        "primary_channel": "keyword",
+        "channel_scores": {"keyword": 0.0164, "semantic": 0.0159, "temporal": 0.0147},
+        "access_count": 3,
+        "last_recalled": "2026-12-30T10:00:00Z",
+        "source": "kb",
+    }
+    item.update(overrides)
+    return item
 
 
 class TitleMatchingTest(unittest.TestCase):
@@ -144,6 +165,162 @@ class KeyResolutionTest(unittest.TestCase):
         with self.temp_home():
             with self.assertRaises(SystemExit):
                 runner.resolve_key()
+
+
+class TopChannelsTest(unittest.TestCase):
+    def test_top_entries_serialized(self):
+        r = runner.score_case(case(), [rich_hit("doc RIGHT.md\nbody")], k=3)
+        top = asdict(r)["top"]
+        self.assertEqual(len(top), 1)
+        self.assertEqual(top[0], {
+            "title": "doc RIGHT.md",
+            "right": True,
+            "memory_id": "m1",
+            "rrf_score": 0.031,
+            "kw_bm25": 1.2,
+            "sem_cos": 0.7,
+            "primary_channel": "keyword",
+            "channel_scores": {"keyword": 0.0164, "semantic": 0.0159, "temporal": 0.0147},
+            "access_count": 3,
+            "last_recalled": "2026-12-30T10:00:00Z",
+        })
+
+    def test_missing_fields_become_none(self):
+        r = runner.score_case(case(), [{"content": "doc RIGHT.md"}], k=3)
+        top = asdict(r)["top"]
+        self.assertEqual(len(top), 1)
+        self.assertEqual(top[0]["title"], "doc RIGHT.md")
+        for key in ("memory_id", "rrf_score", "kw_bm25", "sem_cos", "primary_channel",
+                    "channel_scores", "access_count", "last_recalled"):
+            self.assertIsNone(top[0][key], key)
+        self.assertNotIn("source", top[0])
+
+    def test_top_capped_by_k(self):
+        results = [rich_hit(f"other {i}", memory_id=f"m{i}") for i in range(4)]
+        r = runner.score_case(case(), results, k=2)
+        self.assertEqual([e["memory_id"] for e in r.top], ["m0", "m1"])
+
+    def test_channel_line_formats_old_to_new(self):
+        before = {"id": "T01", "top": [
+            {"title": "other", "memory_id": "x"},
+            {"title": "other2", "memory_id": "y"},
+            {"title": "doc RIGHT.md", "memory_id": "m1", "kw_bm25": 1.0, "sem_cos": 0.6,
+             "channel_scores": {"keyword": 0.0164, "temporal": 0.0147}},
+        ]}
+        after = {"id": "T01", "top": [
+            {"title": "doc RIGHT.md", "memory_id": "m1", "kw_bm25": 1.2, "sem_cos": 0.7,
+             "channel_scores": {"keyword": 0.0200, "temporal": 0.0130}},
+        ]}
+        line = runner.format_baseline_channels({"cases": [before]}, {"cases": [after]}, [case()])
+        self.assertEqual(len(line), 1)
+        self.assertIn("gold rank 3->1", line[0])
+        self.assertIn("kw_bm25 1.0000->1.2000", line[0])
+        self.assertIn("sem_cos 0.6000->0.7000", line[0])
+        self.assertIn("keyword 0.0164->0.0200", line[0])
+        self.assertIn("temporal 0.0147->0.0130", line[0])
+
+    def test_channel_line_uses_scoring_predicate(self):
+        # A non-gold block mentions the gold title in its body and ranks first;
+        # scoring sees it as the first right block, so diagnosis must agree.
+        c = case()
+        body_mention = rich_hit("other title\nmentions RIGHT in body", memory_id="m0",
+                                kw_bm25=2.5, sem_cos=0.8,
+                                channel_scores={"keyword": 0.0200, "semantic": 0.0100})
+        title_gold = rich_hit("doc RIGHT.md", memory_id="m1",
+                              kw_bm25=1.0, sem_cos=0.6,
+                              channel_scores={"keyword": 0.0164, "temporal": 0.0147})
+        scored = runner.score_case(c, [body_mention, title_gold], k=3)
+        self.assertEqual(scored.rank, 1)
+        self.assertTrue(scored.top[0]["right"])
+        self.assertTrue(scored.top[1]["right"])
+        lines = runner.format_baseline_channels(
+            {"cases": [asdict(scored)]}, {"cases": [asdict(scored)]}, [c]
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gold rank 1->1", lines[0])
+        self.assertIn("kw_bm25 2.5000->2.5000", lines[0])
+        self.assertIn("sem_cos 0.8000->0.8000", lines[0])
+        self.assertIn("keyword 0.0200->0.0200", lines[0])
+        self.assertNotIn("1.0000->1.0000", lines[0])
+
+    def test_channel_line_ignores_title_fallback_when_right_flag_present(self):
+        c = case()
+        scored = runner.score_case(c, [rich_hit("other", memory_id="m0")], k=3)
+        self.assertFalse(scored.top[0]["right"])
+        lines = runner.format_baseline_channels(
+            {"cases": [asdict(scored)]}, {"cases": [asdict(scored)]}, [c]
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gold rank -->-", lines[0])
+
+
+class JsonOutputTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.golden = self.root / "golden.jsonl"
+        self.golden.write_text(json.dumps(case(), ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_main(self, hits, out, baseline=None, extra_args=None):
+        args = ["--golden", str(self.golden), "--k", "3", "--json", str(out)]
+        if baseline is not None:
+            args += ["--baseline", str(baseline)]
+        if extra_args:
+            args += extra_args
+        stdout = StringIO()
+        with mock.patch.object(runner, "resolve_key", return_value="dummy"), \
+                mock.patch.object(runner, "search_memoria", return_value=hits), \
+                redirect_stdout(stdout):
+            code = runner.main(args)
+        return code, stdout.getvalue()
+
+    def test_meta_and_top_in_json(self):
+        out = self.root / "out.json"
+        code, _ = self.run_main([rich_hit("doc RIGHT.md")], out, extra_args=["--ns", "org/override"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        meta = payload["meta"]
+        self.assertEqual(meta["mcp_url"], runner.DEFAULT_MCP_URL)
+        self.assertEqual(meta["k"], 3)
+        self.assertEqual(meta["ns"], "org/override")
+        self.assertEqual(meta["golden"], str(self.golden))
+        datetime.fromisoformat(meta["run_at"])
+        self.assertEqual(payload["cases"][0]["top"][0]["title"], "doc RIGHT.md")
+
+    def test_baseline_without_top_still_compares(self):
+        baseline = self.root / "old.json"
+        baseline.write_text(json.dumps({
+            "summary": {"hit@1": 0.0, "hit@3": 0.0, "hit@5": 0.0, "mrr": 0.0, "fragment@5": 0.0},
+            "cases": [{"id": "T01", "rank": None, "top_titles": ["old"]}],
+        }), encoding="utf-8")
+        code, text = self.run_main([rich_hit("doc RIGHT.md")], self.root / "out.json", baseline=baseline)
+        self.assertEqual(code, 0)
+        self.assertIn("Baseline comparison", text)
+        self.assertNotIn("gold rank", text)
+
+    def test_baseline_with_top_prints_channel_comparison(self):
+        baseline = self.root / "old.json"
+        old_hit = rich_hit("other", memory_id="x", kw_bm25=1.0, sem_cos=0.6,
+                           channel_scores={"keyword": 0.0164, "temporal": 0.0147})
+        gold_hit = rich_hit("doc RIGHT.md", memory_id="m1", kw_bm25=1.0, sem_cos=0.6,
+                            channel_scores={"keyword": 0.0164, "temporal": 0.0147})
+        old_case = runner.score_case(case(), [old_hit, old_hit, gold_hit], k=3)
+        baseline.write_text(json.dumps({
+            "summary": {"hit@1": 0.0, "hit@3": 1.0, "hit@5": 1.0, "mrr": 1 / 3, "fragment@5": 1.0},
+            "cases": [asdict(old_case)],
+        }), encoding="utf-8")
+        new_gold = rich_hit("doc RIGHT.md", memory_id="m1", kw_bm25=1.2, sem_cos=0.7,
+                            channel_scores={"keyword": 0.0200, "temporal": 0.0130})
+        code, text = self.run_main([new_gold], self.root / "out.json", baseline=baseline)
+        self.assertEqual(code, 0)
+        self.assertIn("gold rank 3->1", text)
+        self.assertIn("kw_bm25 1.0000->1.2000", text)
+        self.assertIn("sem_cos 0.6000->0.7000", text)
+        self.assertIn("keyword 0.0164->0.0200", text)
+        self.assertIn("temporal 0.0147->0.0130", text)
 
 
 if __name__ == "__main__":

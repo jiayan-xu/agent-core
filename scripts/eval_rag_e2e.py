@@ -18,12 +18,23 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MCP_URL = "http://127.0.0.1:9003/mcp"
 DEFAULT_GOLDEN = "eval/rag_golden.jsonl"
 ENV_FILES = (".svc-secrets/agent-core.env", ".svc-secrets/memoria.env")
 METRIC_KEYS = ("hit@1", "hit@3", "hit@5", "mrr", "fragment@5")
+TOP_KEYS = (
+    "memory_id",
+    "rrf_score",
+    "kw_bm25",
+    "sem_cos",
+    "primary_channel",
+    "channel_scores",
+    "access_count",
+    "last_recalled",
+)
 
 
 @dataclass
@@ -36,14 +47,38 @@ class CaseResult:
     fragment_hit: bool
     elapsed: float
     top_titles: list[str] = field(default_factory=list)
+    top: list[dict] = field(default_factory=list)
 
 
 def first_line(content: str) -> str:
     return content.splitlines()[0].strip() if content else ""
 
 
+def content_text(item: Mapping[str, object]) -> str:
+    return str(item.get("content") or "")
+
+
 def is_right_block(content: str, expect_title: Sequence[str]) -> bool:
     return any(title in content for title in expect_title)
+
+
+def top_entries(
+    results: Sequence[Mapping[str, object]],
+    k: int,
+    expect_title: Sequence[str],
+) -> list[dict]:
+    """Project the first k hits to the stored channel-diagnostic shape."""
+    entries = []
+    for r in results[:k]:
+        content = content_text(r)
+        entry: dict[str, object] = {
+            "title": first_line(content),
+            "right": is_right_block(content, expect_title),
+        }
+        for key in TOP_KEYS:
+            entry[key] = r.get(key)
+        entries.append(entry)
+    return entries
 
 
 def score_case(
@@ -59,18 +94,18 @@ def score_case(
     titles = (
         list(top_titles)
         if top_titles is not None
-        else [first_line(str(r.get("content", ""))) for r in top[:3]]
+        else [first_line(content_text(r)) for r in top[:3]]
     )
     expect_title = list(case["expect_title"])  # type: ignore[arg-type]
     rank = next(
-        (i for i, r in enumerate(top, 1) if is_right_block(str(r.get("content", "")), expect_title)),
+        (i for i, r in enumerate(top, 1) if is_right_block(content_text(r), expect_title)),
         None,
     )
     first = top[0] if top else {}
     raw_score = first.get("rrf_score")
     top_score = float(raw_score) if raw_score is not None else None
     # Evidence recall: all fragments must appear somewhere in the top-5 contents.
-    corpus = "\n".join(str(r.get("content", "")) for r in top[:5])
+    corpus = "\n".join(content_text(r) for r in top[:5])
     fragment_hit = all(frag in corpus for frag in case.get("expect_fragments", []))  # type: ignore[union-attr]
     return CaseResult(
         id=str(case["id"]),
@@ -81,6 +116,7 @@ def score_case(
         fragment_hit=fragment_hit,
         elapsed=elapsed,
         top_titles=titles,
+        top=top_entries(results, k, expect_title),
     )
 
 
@@ -120,6 +156,74 @@ def compute_deltas(before: Mapping[str, object], after: Mapping[str, object]) ->
         curr = float(after.get(key, 0.0))
         deltas[key] = {"before": prev * 100, "after": curr * 100, "delta_pp": (curr - prev) * 100}
     return deltas
+
+
+def _fmt_score(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{float(value):.4f}"
+    return str(value)
+
+
+def _first_right(top: object, expect_title: Sequence[str]) -> tuple[int | None, Mapping[str, object]]:
+    if not isinstance(top, list):
+        return None, {}
+    for rank, entry in enumerate(top, 1):
+        if isinstance(entry, Mapping) and entry.get("right") is True:
+            return rank, entry
+    if not expect_title:
+        return None, {}
+    # Legacy baseline files predate the right flag; fall back to title matching.
+    for rank, entry in enumerate(top, 1):
+        if (
+            isinstance(entry, Mapping)
+            and "right" not in entry
+            and is_right_block(str(entry.get("title") or ""), expect_title)
+        ):
+            return rank, entry
+    return None, {}
+
+
+def format_baseline_channels(
+    before: Mapping[str, object],
+    after: Mapping[str, object],
+    golden_cases: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """Per-case gold-block channel diff when both sides recorded top."""
+    expect = {
+        str(c["id"]): [str(t) for t in c["expect_title"]]
+        for c in golden_cases
+        if isinstance(c.get("expect_title"), list)
+    }
+    after_list = after.get("cases")
+    after_cases = {
+        str(c.get("id")): c for c in after_list if isinstance(c, Mapping)
+    } if isinstance(after_list, list) else {}
+    before_cases = before.get("cases")
+    if not isinstance(before_cases, list):
+        return []
+    lines = []
+    for before_case in before_cases:
+        if not isinstance(before_case, Mapping):
+            continue
+        cid = str(before_case.get("id"))
+        after_case = after_cases.get(cid)
+        if after_case is None or "top" not in before_case or "top" not in after_case:
+            continue
+        rank_b, entry_b = _first_right(before_case.get("top"), expect.get(cid, []))
+        rank_a, entry_a = _first_right(after_case.get("top"), expect.get(cid, []))
+        parts = [f"{cid} gold rank {rank_b if rank_b is not None else '-'}->{rank_a if rank_a is not None else '-'}"]
+        for key in ("kw_bm25", "sem_cos"):
+            parts.append(f"{key} {_fmt_score(entry_b.get(key))}->{_fmt_score(entry_a.get(key))}")
+        ch_b = entry_b.get("channel_scores")
+        ch_a = entry_a.get("channel_scores")
+        ch_b = ch_b if isinstance(ch_b, Mapping) else {}
+        ch_a = ch_a if isinstance(ch_a, Mapping) else {}
+        for channel in sorted(set(ch_b) | set(ch_a), key=str):
+            parts.append(f"{channel} {_fmt_score(ch_b.get(channel))}->{_fmt_score(ch_a.get(channel))}")
+        lines.append("  " + " ".join(parts))
+    return lines
 
 
 def parse_env_key(text: str) -> str | None:
@@ -254,16 +358,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"cases={summary['cases']}  hit@1={summary['hit@1']*100:.1f}%  "
           f"hit@3={summary['hit@3']*100:.1f}%  hit@5={summary['hit@5']*100:.1f}%  "
           f"MRR={summary['mrr']:.4f}  fragment@5={summary['fragment@5']*100:.1f}%")
-    print_dist("hit top-1 rrf_score", summary["hit_top1_scores"])  # type: ignore[arg-type]
-    print_dist("miss top-1 rrf_score", summary["miss_top1_scores"])  # type: ignore[arg-type]
+    hit_dist = summary["hit_top1_scores"]
+    miss_dist = summary["miss_top1_scores"]
+    print_dist("hit top-1 rrf_score", hit_dist if isinstance(hit_dist, dict) else None)
+    print_dist("miss top-1 rrf_score", miss_dist if isinstance(miss_dist, dict) else None)
+
+    meta: dict[str, object] = {}
+    for meta_key, value in (
+        ("mcp_url", url),
+        ("k", args.k),
+        ("ns", args.ns),
+        ("golden", args.golden),
+        ("run_at", datetime.now(timezone.utc).isoformat()),
+    ):
+        meta[meta_key] = value
+    payload: dict[str, object] = {"summary": summary, "cases": [asdict(r) for r in results]}
+    payload["meta"] = meta
 
     if args.json_out:
         out = Path(args.json_out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps({"summary": summary, "cases": [asdict(r) for r in results]}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if args.baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
@@ -273,6 +388,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{'metric':12s} {'before':>8s} {'after':>8s} {'delta':>8s}")
         for key_name, d in deltas.items():
             print(f"{key_name:12s} {d['before']:7.1f}% {d['after']:7.1f}% {d['delta_pp']:+7.1f}pp")
+        for line in format_baseline_channels(baseline, payload, cases):
+            print(line)
 
     return 2 if failed else 0
 

@@ -218,7 +218,9 @@ MIT
 
 ## RAG 检索评测
 
-`scripts/eval_rag_e2e.py` 用 12 题制度金标（`eval/rag_golden.jsonl`）对活体 memoria 引擎做可重复的检索回归，测量 hit@1/3/5、MRR、fragment@5，以及命中/未命中 top-1 结果的 `rrf_score` 分布（用于标定阈值）。
+`scripts/eval_rag_e2e.py` 用 24 题制度金标（`eval/rag_golden.jsonl`）对活体 memoria 引擎做可重复的检索回归，测量 hit@1/3/5、MRR、fragment@5，以及命中/未命中 top-1 结果的 `rrf_score` 分布（用于标定阈值）。
+
+`--json` 输出顶层 `meta` 记录 `mcp_url`、`k`、`ns`（未覆盖时为 `null`）、`golden`、`run_at`（UTC ISO 时间）；每题 `cases[].top` 保存前 k 条结果的逐通道诊断字段：`memory_id`、`title`（首行）、`right`（是否与评分使用同一 `is_right_block` 判据命中金标题）、`rrf_score`、`kw_bm25`、`sem_cos`、`primary_channel`、`channel_scores`、`access_count`、`last_recalled`，源字段缺失时为 `null`。
 
 每周跑一次并存档：
 
@@ -226,7 +228,7 @@ MIT
 python scripts/eval_rag_e2e.py --json eval/runs/$(date +%F).json
 ```
 
-改动 prompt、检索权重或分块策略前后都要跑并留档，用 `--baseline` 输出前后百分比点差值；没有前后数字不得判定改动有效：
+改动 prompt、检索权重或分块策略前后都要跑并留档，用 `--baseline` 输出前后百分比点差值；两边都有 `top` 时还会按题输出一行金标块逐通道对比（`gold rank`、`kw_bm25`、`sem_cos`、`channel_scores` 各通道，旧值→新值），用于定位名次漂移来自哪一路；旧版无 `top` 的存档只比指标，不报错。没有前后数字不得判定改动有效：
 
 ```bash
 python scripts/eval_rag_e2e.py --baseline eval/runs/2026-12-31.json --json eval/runs/2027-01-01.json
