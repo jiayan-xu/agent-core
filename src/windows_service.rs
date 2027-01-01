@@ -67,6 +67,12 @@ fn wide(s: &str) -> Vec<u16> {
 fn set_status(state: u32, exit_code: u32, wait_hint_ms: u32) {
     let h = STATUS_HANDLE.load(Ordering::SeqCst);
     if h == 0 {
+        tracing::warn!(
+            "[service] set_status 跳过: pid={} state={} exit_code={} reason=STATUS_HANDLE=0",
+            std::process::id(),
+            state,
+            exit_code
+        );
         return;
     }
     let accepted = if state == SERVICE_RUNNING {
@@ -83,8 +89,16 @@ fn set_status(state: u32, exit_code: u32, wait_hint_ms: u32) {
         dwCheckPoint: 0,
         dwWaitHint: wait_hint_ms,
     };
-    unsafe {
-        SetServiceStatus(h as SERVICE_STATUS_HANDLE, &mut st);
+    let ok = unsafe { SetServiceStatus(h as SERVICE_STATUS_HANDLE, &mut st) };
+    if ok == 0 {
+        let last_error = unsafe { GetLastError() };
+        tracing::warn!(
+            "[service] SetServiceStatus 失败: pid={} state={} exit_code={} last_error={}",
+            std::process::id(),
+            state,
+            exit_code,
+            last_error
+        );
     }
 }
 
@@ -97,6 +111,7 @@ unsafe extern "system" fn ctrl_handler(
 ) -> u32 {
     match ctrl {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            tracing::warn!("[service] 收到 SCM 停止控制码: pid={} ctrl={}", std::process::id(), ctrl);
             STOP_REQ.store(true, Ordering::SeqCst);
             // 告诉 SCM：正在停，给 10 秒。随后主循环会优雅关停 axum。
             set_status(SERVICE_STOP_PENDING, 0, 10_000);
@@ -108,6 +123,7 @@ unsafe extern "system" fn ctrl_handler(
 
 /// 服务主体：由 dispatcher 在 SCM 给予的服务线程上调用。
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+    tracing::info!("[service] service_main 进入: pid={}", std::process::id());
     let name = wide(SVC_NAME);
     let h = RegisterServiceCtrlHandlerExW(
         name.as_ptr(),
@@ -115,6 +131,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         std::ptr::null_mut(),
     );
     if h == 0 {
+        let last_error = GetLastError();
+        tracing::error!(
+            "[service] RegisterServiceCtrlHandlerExW 失败: pid={} last_error={}",
+            std::process::id(),
+            last_error
+        );
         return; // 拿不到状态句柄，SCM 会自行判失败
     }
     STATUS_HANDLE.store(h as isize, Ordering::SeqCst);
@@ -171,6 +193,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     // 这里再等一小会让在途请求收尾，然后上报 STOPPED。
     std::thread::sleep(Duration::from_millis(1500));
     set_status(SERVICE_STOPPED, 0, 0);
+    tracing::info!(
+        "[service] 服务主体退出: pid={} reason=STOP_REQ",
+        std::process::id()
+    );
 }
 
 /// 尝试以「服务」方式运行。

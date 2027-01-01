@@ -355,6 +355,37 @@ pub(crate) fn init_tracing() {
             let _ = builder.try_init();
         }
     }
+
+    // 未捕获 panic 也落日志：否则「进程突然消失、日志戛然而止」事后无法定位。
+    // payload 取不到时退到占位文本，避免 hook 自身 panic 造成递归；按字符截断与全文件边界口径一致。
+    // init_tracing 只由 main.rs 调一次，无需 hook 幂等守卫。
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let payload = payload.chars().take(500).collect::<String>();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        tracing::error!(
+            "[panic] pid={} thread={} location={} payload={}",
+            std::process::id(),
+            thread,
+            location,
+            payload
+        );
+        prev(info);
+    }));
 }
 
 pub(crate) async fn trace_middleware(request: Request, next: Next) -> axum::response::Response {
@@ -385,6 +416,7 @@ pub(crate) fn spawn_server(
             Ok(r) => r,
             Err(e) => {
                 eprintln!("✗ Tokio 运行时创建失败: {}", e);
+                tracing::error!("[exit] Tokio 运行时创建失败: pid={} err={}", std::process::id(), e);
                 std::process::exit(1);
             }
         };
@@ -402,6 +434,12 @@ pub(crate) fn spawn_server(
                     eprintln!(
                         "✗ Assistant Platform DB 初始化失败（{}）：{e}",
                         assistant_db_path.display()
+                    );
+                    tracing::error!(
+                        "[exit] Assistant Platform DB 初始化失败: pid={} path={} err={}",
+                        std::process::id(),
+                        assistant_db_path.display(),
+                        e
                     );
                     std::process::exit(1);
                 });
@@ -473,6 +511,12 @@ pub(crate) fn spawn_server(
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("✗ 端口 {} 绑定失败: {}", &addr, e);
+                    tracing::error!(
+                        "[exit] 端口绑定失败: pid={} addr={} err={}",
+                        std::process::id(),
+                        &addr,
+                        e
+                    );
                     std::process::exit(1);
                 }
             };
@@ -723,12 +767,18 @@ pub(crate) fn spawn_server(
             };
             // 带 ConnectInfo：供注册限流与 lan_guard 取对端地址；不挂的话守卫会拒绝所有请求。
             let maker = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            if let Err(e) = axum::serve(listener, maker)
+            let serve_result = axum::serve(listener, maker)
                 .with_graceful_shutdown(shutdown)
-                .await
-            {
+                .await;
+            if let Err(e) = &serve_result {
                 tracing::error!("HTTP 服务异常终止: {}", e);
             }
+            tracing::warn!(
+                "[exit] HTTP 服务已返回: pid={} stop_requested={} result={}",
+                std::process::id(),
+                crate::windows_service::stop_requested(),
+                if serve_result.is_ok() { "ok" } else { "err" }
+            );
         });
     });
 }

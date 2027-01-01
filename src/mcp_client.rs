@@ -512,7 +512,13 @@ pub(crate) fn kill_pid(pid: u32) {
             String::from_utf8_lossy(&out.stderr).chars().take(120).collect::<String>()
         ),
         Err(e) => tracing::warn!(target: "agent.services", "taskkill pid={} 启动失败: {e}", pid),
-        _ => {}
+        Ok(out) => tracing::warn!(
+            target: "agent.services",
+            "[kill] taskkill /T /F 成功: pid={} exit_code={} stdout={}",
+            pid,
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).chars().take(200).collect::<String>()
+        ),
     }
 }
 
