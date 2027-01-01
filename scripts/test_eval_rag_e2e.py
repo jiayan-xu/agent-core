@@ -173,8 +173,9 @@ class TopChannelsTest(unittest.TestCase):
         top = asdict(r)["top"]
         self.assertEqual(len(top), 1)
         self.assertEqual(top[0], {
-            "memory_id": "m1",
             "title": "doc RIGHT.md",
+            "right": True,
+            "memory_id": "m1",
             "rrf_score": 0.031,
             "kw_bm25": 1.2,
             "sem_cos": 0.7,
@@ -217,6 +218,40 @@ class TopChannelsTest(unittest.TestCase):
         self.assertIn("sem_cos 0.6000->0.7000", line[0])
         self.assertIn("keyword 0.0164->0.0200", line[0])
         self.assertIn("temporal 0.0147->0.0130", line[0])
+
+    def test_channel_line_uses_scoring_predicate(self):
+        # A non-gold block mentions the gold title in its body and ranks first;
+        # scoring sees it as the first right block, so diagnosis must agree.
+        c = case()
+        body_mention = rich_hit("other title\nmentions RIGHT in body", memory_id="m0",
+                                kw_bm25=2.5, sem_cos=0.8,
+                                channel_scores={"keyword": 0.0200, "semantic": 0.0100})
+        title_gold = rich_hit("doc RIGHT.md", memory_id="m1",
+                              kw_bm25=1.0, sem_cos=0.6,
+                              channel_scores={"keyword": 0.0164, "temporal": 0.0147})
+        scored = runner.score_case(c, [body_mention, title_gold], k=3)
+        self.assertEqual(scored.rank, 1)
+        self.assertTrue(scored.top[0]["right"])
+        self.assertTrue(scored.top[1]["right"])
+        lines = runner.format_baseline_channels(
+            {"cases": [asdict(scored)]}, {"cases": [asdict(scored)]}, [c]
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gold rank 1->1", lines[0])
+        self.assertIn("kw_bm25 2.5000->2.5000", lines[0])
+        self.assertIn("sem_cos 0.8000->0.8000", lines[0])
+        self.assertIn("keyword 0.0200->0.0200", lines[0])
+        self.assertNotIn("1.0000->1.0000", lines[0])
+
+    def test_channel_line_ignores_title_fallback_when_right_flag_present(self):
+        c = case()
+        scored = runner.score_case(c, [rich_hit("other", memory_id="m0")], k=3)
+        self.assertFalse(scored.top[0]["right"])
+        lines = runner.format_baseline_channels(
+            {"cases": [asdict(scored)]}, {"cases": [asdict(scored)]}, [c]
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("gold rank -->-", lines[0])
 
 
 class JsonOutputTest(unittest.TestCase):

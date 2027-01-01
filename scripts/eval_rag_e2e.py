@@ -54,22 +54,31 @@ def first_line(content: str) -> str:
     return content.splitlines()[0].strip() if content else ""
 
 
-def top_entries(results: Sequence[Mapping[str, object]], k: int) -> list[dict]:
-    """Project the first k hits to the stored channel-diagnostic shape."""
-    entries = []
-    for r in results[:k]:
-        entry: dict[str, object] = {
-            "memory_id": r.get("memory_id"),
-            "title": first_line(str(r.get("content") or "")),
-        }
-        for key in TOP_KEYS[1:]:
-            entry[key] = r.get(key)
-        entries.append(entry)
-    return entries
+def content_text(item: Mapping[str, object]) -> str:
+    return str(item.get("content") or "")
 
 
 def is_right_block(content: str, expect_title: Sequence[str]) -> bool:
     return any(title in content for title in expect_title)
+
+
+def top_entries(
+    results: Sequence[Mapping[str, object]],
+    k: int,
+    expect_title: Sequence[str],
+) -> list[dict]:
+    """Project the first k hits to the stored channel-diagnostic shape."""
+    entries = []
+    for r in results[:k]:
+        content = content_text(r)
+        entry: dict[str, object] = {
+            "title": first_line(content),
+            "right": is_right_block(content, expect_title),
+        }
+        for key in TOP_KEYS:
+            entry[key] = r.get(key)
+        entries.append(entry)
+    return entries
 
 
 def score_case(
@@ -85,18 +94,18 @@ def score_case(
     titles = (
         list(top_titles)
         if top_titles is not None
-        else [first_line(str(r.get("content", ""))) for r in top[:3]]
+        else [first_line(content_text(r)) for r in top[:3]]
     )
     expect_title = list(case["expect_title"])  # type: ignore[arg-type]
     rank = next(
-        (i for i, r in enumerate(top, 1) if is_right_block(str(r.get("content", "")), expect_title)),
+        (i for i, r in enumerate(top, 1) if is_right_block(content_text(r), expect_title)),
         None,
     )
     first = top[0] if top else {}
     raw_score = first.get("rrf_score")
     top_score = float(raw_score) if raw_score is not None else None
     # Evidence recall: all fragments must appear somewhere in the top-5 contents.
-    corpus = "\n".join(str(r.get("content", "")) for r in top[:5])
+    corpus = "\n".join(content_text(r) for r in top[:5])
     fragment_hit = all(frag in corpus for frag in case.get("expect_fragments", []))  # type: ignore[union-attr]
     return CaseResult(
         id=str(case["id"]),
@@ -107,7 +116,7 @@ def score_case(
         fragment_hit=fragment_hit,
         elapsed=elapsed,
         top_titles=titles,
-        top=top_entries(results, k),
+        top=top_entries(results, k, expect_title),
     )
 
 
@@ -158,10 +167,20 @@ def _fmt_score(value: object) -> str:
 
 
 def _first_right(top: object, expect_title: Sequence[str]) -> tuple[int | None, Mapping[str, object]]:
-    if not isinstance(top, list) or not expect_title:
+    if not isinstance(top, list):
         return None, {}
     for rank, entry in enumerate(top, 1):
-        if isinstance(entry, Mapping) and is_right_block(str(entry.get("title") or ""), expect_title):
+        if isinstance(entry, Mapping) and entry.get("right") is True:
+            return rank, entry
+    if not expect_title:
+        return None, {}
+    # Legacy baseline files predate the right flag; fall back to title matching.
+    for rank, entry in enumerate(top, 1):
+        if (
+            isinstance(entry, Mapping)
+            and "right" not in entry
+            and is_right_block(str(entry.get("title") or ""), expect_title)
+        ):
             return rank, entry
     return None, {}
 
@@ -172,11 +191,16 @@ def format_baseline_channels(
     golden_cases: Sequence[Mapping[str, object]],
 ) -> list[str]:
     """Per-case gold-block channel diff when both sides recorded top."""
-    expect = {str(c["id"]): list(c["expect_title"]) for c in golden_cases}  # type: ignore[arg-type]
-    after_cases = {
-        str(c.get("id")): c for c in after.get("cases", []) if isinstance(c, Mapping)  # type: ignore[union-attr]
+    expect = {
+        str(c["id"]): [str(t) for t in c["expect_title"]]
+        for c in golden_cases
+        if isinstance(c.get("expect_title"), list)
     }
-    before_cases = before.get("cases", [])  # type: ignore[assignment]
+    after_list = after.get("cases")
+    after_cases = {
+        str(c.get("id")): c for c in after_list if isinstance(c, Mapping)
+    } if isinstance(after_list, list) else {}
+    before_cases = before.get("cases")
     if not isinstance(before_cases, list):
         return []
     lines = []
@@ -334,19 +358,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"cases={summary['cases']}  hit@1={summary['hit@1']*100:.1f}%  "
           f"hit@3={summary['hit@3']*100:.1f}%  hit@5={summary['hit@5']*100:.1f}%  "
           f"MRR={summary['mrr']:.4f}  fragment@5={summary['fragment@5']*100:.1f}%")
-    print_dist("hit top-1 rrf_score", summary["hit_top1_scores"])  # type: ignore[arg-type]
-    print_dist("miss top-1 rrf_score", summary["miss_top1_scores"])  # type: ignore[arg-type]
+    hit_dist = summary["hit_top1_scores"]
+    miss_dist = summary["miss_top1_scores"]
+    print_dist("hit top-1 rrf_score", hit_dist if isinstance(hit_dist, dict) else None)
+    print_dist("miss top-1 rrf_score", miss_dist if isinstance(miss_dist, dict) else None)
 
-    payload: dict[str, object] = {"summary": summary, "cases": [asdict(r) for r in results]}
-    meta = payload.setdefault("meta", {})  # type: ignore[assignment]
-    for key, value in (
+    meta: dict[str, object] = {}
+    for meta_key, value in (
         ("mcp_url", url),
         ("k", args.k),
         ("ns", args.ns),
         ("golden", args.golden),
         ("run_at", datetime.now(timezone.utc).isoformat()),
     ):
-        meta.setdefault(key, value)
+        meta[meta_key] = value
+    payload: dict[str, object] = {"summary": summary, "cases": [asdict(r) for r in results]}
+    payload["meta"] = meta
 
     if args.json_out:
         out = Path(args.json_out)
