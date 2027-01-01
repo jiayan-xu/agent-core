@@ -146,6 +146,17 @@ impl ApprovalStore {
         Ok(())
     }
 
+    /// 写入/更新审批记录；已消费态（及 AutoApproved）粘住，不被晚到 upsert 降级。
+    ///
+    /// 竞态背景：`ApprovalManager::record_response` 在放 `responses` 锁后于锁外落库，
+    /// 期间执行侧可能 `remove` → `mark_consumed` 已把权威行标为 `Consumed`。
+    /// 若此时无条件写 `status=excluded.status, consumed_at=excluded.consumed_at`，
+    /// 会把已执行的审批盖回 `Approved`/`consumed_at=NULL`，重启 hydrate 后产生二次执行窗口。
+    ///
+    /// 采用「保护列」条件更新而非 `DO UPDATE ... WHERE approvals.status='Pending'`：
+    /// 冲突行始终影响 1 行，因此不存在条件更新命中 0 行的分支；状态单调
+    /// `Pending → Approved/Denied → Consumed`，已消费的 `consumed_at` 由 `COALESCE` 保住。
+    /// 权威库处于更强的已消费态时，晚到决定的细节不覆盖已执行事实，无需另行补偿。
     pub fn upsert(&self, rec: &ApprovalRecord) -> Result<(), String> {
         let allowed_ns_json = rec
             .allowed_ns
@@ -168,12 +179,12 @@ impl ApprovalStore {
                     operation_hash=excluded.operation_hash,
                     approver_id=excluded.approver_id,
                     requester_id=excluded.requester_id,
-                    status=excluded.status,
+                    status=CASE WHEN approvals.status IN ('Consumed','AutoApproved') THEN approvals.status ELSE excluded.status END,
                     created_at=excluded.created_at,
-                    decided_at=excluded.decided_at,
-                    consumed_at=excluded.consumed_at,
-                    decision_reason=excluded.decision_reason,
-                    response_json=excluded.response_json,
+                    decided_at=CASE WHEN approvals.status IN ('Consumed','AutoApproved') THEN approvals.decided_at ELSE excluded.decided_at END,
+                    consumed_at=COALESCE(approvals.consumed_at, excluded.consumed_at),
+                    decision_reason=CASE WHEN approvals.status IN ('Consumed','AutoApproved') THEN approvals.decision_reason ELSE excluded.decision_reason END,
+                    response_json=CASE WHEN approvals.status IN ('Consumed','AutoApproved') THEN approvals.response_json ELSE excluded.response_json END,
                     execution_id=excluded.execution_id,
                     allowed_ns_json=excluded.allowed_ns_json",
                 params![
@@ -792,6 +803,59 @@ mod tests {
             "错误应带函数名: {}",
             err
         );
+    }
+
+    /// P2-2 回归（先红后绿）：消费态必须粘住——晚到的 Approved upsert
+    /// 不得把已 Consumed 的记录降回 Approved，也不得清空已有 consumed_at。
+    /// 对应竞态：`record_response` 放 responses 锁后、锁外 sqlite_upsert 到达前，
+    /// 执行侧 `remove` → `mark_consumed` 已先落盘。
+    #[test]
+    fn consumed_state_stays_sticky_after_late_approved_upsert() {
+        let store = ApprovalStore::open_memory().unwrap();
+        let mut rec = ApprovalRecord {
+            approval_id: "apr_sticky".into(),
+            session_id: "s1".into(),
+            agent_id: "a1".into(),
+            tool_name: "delete_record".into(),
+            arguments_json: "{}".into(),
+            description: "d".into(),
+            operation_hash: "h".into(),
+            approver_id: "admin".into(),
+            requester_id: "a1".into(),
+            status: ApprovalRecordStatus::Pending,
+            created_at: 1.0,
+            decided_at: None,
+            consumed_at: None,
+            decision_reason: None,
+            response_json: None,
+            execution_id: None,
+            allowed_ns: None,
+        };
+        store.upsert(&rec).unwrap();
+
+        rec.status = ApprovalRecordStatus::Approved;
+        rec.decided_at = Some(1.5);
+        store.upsert(&rec).unwrap();
+        store.mark_consumed("apr_sticky", 2.5).unwrap();
+
+        // 模拟锁外晚到的 record_response upsert：决定 Approved、consumed_at=None
+        rec.decided_at = Some(9.0);
+        rec.consumed_at = None;
+        store.upsert(&rec).unwrap();
+
+        let got = store.get("apr_sticky").expect("记录应仍存在");
+        assert_eq!(
+            got.status,
+            ApprovalRecordStatus::Consumed,
+            "已消费记录不得被晚到 upsert 降回 Approved"
+        );
+        assert_eq!(
+            got.consumed_at,
+            Some(2.5),
+            "已消费时间不得被清空或覆盖"
+        );
+        assert!(store.list_active().is_empty(), "已消费项不得重新水合为活跃项");
+        assert_eq!(store.count_by_status(ApprovalRecordStatus::Consumed), 1);
     }
 
     /// mark_undone 仍然原子：第一次成功，重复标记第二次报错。

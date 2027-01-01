@@ -12119,6 +12119,13 @@ let content = format!(
                         );
                     }
                     Err(RecordError::NotFound | RecordError::HashMismatch) => {}
+                    Err(RecordError::SqliteWriteFailed { message }) => {
+                        // 决定已回滚、权威库仍为 Pending：记 warn 并继续轮询，等待审批人重试
+                        tracing::warn!(
+                            "[APPROVAL] check_approval_responses 落库失败，保留待审批项: {}",
+                            message
+                        );
+                    }
                 }
             }
         }
