@@ -1505,10 +1505,13 @@ impl ToolClassifier {
             "dangerous" => {
                 self.dangerous_tools.insert(key);
             }
+            "unknown" => {
+                self.unknown_tools.insert(key);
+            }
             other => {
-                // 未知级别不应到达（所有调用方传 ToolClass::as_str 结果或已知字面量）；
-                // 兜底 unknown 时显式留痕，避免未来未校验字符串静默 fail-open
-                //（ocr maintainability·low 修复）。
+                // "unknown" 是合法值（ToolClass::Unknown.as_str()，register_from_tools
+                // 每轮都会传入），不在此告警；WARN 只留给真正非法的字符串，
+                // 避免未来未校验字符串静默 fail-open（ocr maintainability·low 修复）。
                 tracing::warn!(target = "boundary", key = %key, level = other,
                     "insert_classification: 未知级别，按 unknown 处理（调用方应传 ToolClass::as_str 结果）");
                 self.unknown_tools.insert(key);
@@ -3040,5 +3043,66 @@ mod tests {
                 r
             );
         }
+    }
+
+    /// 回归锁：`"unknown"` 是 ToolClass::Unknown.as_str() 的合法分类值，
+    /// register_from_tools 每轮都会大量传入，不得触发「未知级别」WARN；
+    /// WARN 只应留给真正非法的字符串（防未来静默 fail-open）。
+    #[test]
+    fn insert_classification_unknown_is_legal_and_only_invalid_level_warns() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        #[derive(Clone, Default)]
+        struct LogCapture(Arc<StdMutex<Vec<u8>>>);
+
+        impl LogCapture {
+            fn text(&self) -> String {
+                String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+            }
+        }
+
+        impl std::io::Write for LogCapture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn capture<F: FnOnce(&mut ToolClassifier)>(body: F) -> (String, ToolClassifier) {
+            let capture = LogCapture::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let mut c = ToolClassifier::new();
+            tracing::subscriber::with_default(subscriber, || body(&mut c));
+            (capture.text(), c)
+        }
+
+        assert_eq!(ToolClass::Unknown.as_str(), "unknown");
+
+        let (logs, c) = capture(|c| {
+            c.insert_classification("some_tool".into(), ToolClass::Unknown.as_str());
+        });
+        assert!(
+            !logs.contains("未知级别") && !logs.contains("insert_classification"),
+            "合法 unknown 分类不应打 WARN: {logs}"
+        );
+        assert!(c.unknown_tools.contains("some_tool"));
+        assert_eq!(c.classify_typed("some_tool"), ToolClass::Unknown);
+
+        let (logs, c) = capture(|c| {
+            c.insert_classification("bogus_tool".into(), "bogus");
+        });
+        assert!(
+            logs.contains("未知级别"),
+            "非法级别仍须打 WARN: {logs}"
+        );
+        assert!(c.unknown_tools.contains("bogus_tool"));
     }
 }
