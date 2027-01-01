@@ -949,6 +949,12 @@ mod worker_revive_tests {
         }
     }
 
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            self._handle.abort();
+        }
+    }
+
     fn stub_options(
         admin_key: &str,
         debounce: usize,
@@ -1082,13 +1088,13 @@ mod worker_revive_tests {
             Some(StubReply {
                 status: 200,
                 body: r#"{"success":true}"#.to_string(),
-                delay: Duration::from_secs(2),
+                delay: Duration::from_secs(3),
             }),
         )
         .await;
         let state = StdMutex::new(WorkerReviveState::default());
         // 桩测试用短超时以便快速触发；生产解析层由 start_timeout_clamp_enforces_60s_minimum 守护 >=60s。
-        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_millis(200));
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(1));
         run_revive(&srv, &state, &options).await;
         run_revive(&srv, &state, &options).await;
         assert_eq!(srv.start_requests().len(), 1);
@@ -1106,5 +1112,218 @@ mod worker_revive_tests {
         let options = stub_options("", 2, Duration::from_secs(60));
         run_revive(&srv, &state, &options).await;
         assert!(srv.start_requests().is_empty());
+    }
+
+    /// 线程局部 tracing 捕获器：不触碰全局默认 subscriber，避免与其它测试的 try_init 冲突。
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<StdMutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 在 with_default 的线程局部 subscriber 下用单线程 runtime 执行异步体并返回日志。
+    /// 所有捕获路径统一守住安全不变量：日志文本不得包含假 admin key。
+    fn captured_logs<F, Fut>(body: F) -> String
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let capture = LogCapture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build single-thread tokio runtime");
+            rt.block_on(body());
+        });
+        let logs = capture.text();
+        assert!(
+            !logs.contains(STUB_ADMIN_KEY),
+            "admin key leaked into logs: {logs}"
+        );
+        logs
+    }
+
+    fn captured_revive(
+        health: Vec<StubReply>,
+        start: Option<StubReply>,
+        admin_key: &str,
+        start_timeout: Duration,
+        rounds: usize,
+    ) -> String {
+        let admin_key = admin_key.to_string();
+        captured_logs(move || async move {
+            let srv = StubServer::spawn(health, start).await;
+            let state = StdMutex::new(WorkerReviveState::default());
+            let options = stub_options(&admin_key, 2, start_timeout);
+            for _ in 0..rounds {
+                run_revive(&srv, &state, &options).await;
+            }
+        })
+    }
+
+    #[test]
+    fn logs_health_and_start_success_without_key_leak() {
+        let healthy = captured_revive(vec![running()], None, STUB_ADMIN_KEY, Duration::from_secs(60), 1);
+        assert!(
+            healthy.contains("agent worker 健康"),
+            "missing healthy log: {healthy}"
+        );
+        assert!(
+            !healthy.contains(STUB_ADMIN_KEY),
+            "admin key leaked into healthy logs: {healthy}"
+        );
+
+        let revived = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, r#"{"success":true}"#)),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            revived.contains("agent worker 不健康"),
+            "missing unhealthy log: {revived}"
+        );
+        assert!(
+            revived.contains("agent worker 拉起成功"),
+            "missing start success log: {revived}"
+        );
+    }
+
+    #[test]
+    fn logs_start_failure_results_cover_success_false_http_parse_and_timeout() {
+        let false_logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(
+                200,
+                r#"{"success":false,"message":"已在运行中"}"#,
+            )),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            false_logs.contains("拉起返回 success=false"),
+            "missing success=false log: {false_logs}"
+        );
+
+        let http_logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(401, r#"{"detail":"invalid key"}"#)),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            http_logs.contains("HTTP 非 200"),
+            "missing HTTP non-200 log: {http_logs}"
+        );
+
+        let parse_logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, "<html>not json</html>")),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            parse_logs.contains("拉起响应解析失败"),
+            "missing parse failure log: {parse_logs}"
+        );
+
+        let timeout_logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply {
+                status: 200,
+                body: r#"{"success":true}"#.to_string(),
+                delay: Duration::from_secs(3),
+            }),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(1),
+            1,
+        );
+        assert!(
+            timeout_logs.contains("拉起请求超时"),
+            "missing timeout log: {timeout_logs}"
+        );
+    }
+
+    #[test]
+    fn logs_start_request_failure() {
+        let logs = captured_logs(|| async {
+            let srv = StubServer::spawn(
+                vec![stopped(), stopped()],
+                Some(StubReply::json(200, r#"{"success":true}"#)),
+            )
+            .await;
+            let dead_start_url = srv.start_url.clone();
+            let health_url = srv.health_url.clone();
+            drop(srv);
+            let state = StdMutex::new(WorkerReviveState::default());
+            let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+            check_and_revive_agent_worker(
+                &reqwest::Client::new(),
+                &state,
+                &options,
+                &health_url,
+                &dead_start_url,
+            )
+            .await;
+        });
+        assert!(
+            logs.contains("拉起请求失败"),
+            "missing request failure log: {logs}"
+        );
+    }
+
+    #[test]
+    fn logs_cooldown_hit() {
+        let logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, r#"{"success":true}"#)),
+            STUB_ADMIN_KEY,
+            Duration::from_secs(60),
+            2,
+        );
+        assert!(
+            logs.contains("拉起冷却中"),
+            "missing cooldown log: {logs}"
+        );
+    }
+
+    #[test]
+    fn logs_empty_admin_key_skips_start_as_error() {
+        let logs = captured_revive(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, r#"{"success":true}"#)),
+            "",
+            Duration::from_secs(60),
+            1,
+        );
+        assert!(
+            logs.lines()
+                .any(|line| line.contains("ERROR") && line.contains("拉起跳过")),
+            "missing ERROR skip log: {logs}"
+        );
     }
 }
