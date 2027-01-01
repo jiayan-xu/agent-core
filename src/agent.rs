@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use crate::approval::ApprovalManager;
+use crate::approval::{ApprovalManager, RecordError, RecordOutcome};
 use crate::audit::{new_trace_id, AuditLogger};
 use crate::boundary::prompt_injection::{PromptInjectionDetector, ThreatLevel};
 use crate::boundary::{self, BlockLevel, ComplianceBoundary, PermissionLevel};
@@ -12108,7 +12108,18 @@ let content = format!(
                 Err(_) => continue,
             };
             if let Some(resp) = ApprovalManager::parse_approval_response(&parsed) {
-                self.approval_manager.record_response(resp).await;
+                match self.approval_manager.record_response(resp).await {
+                    Ok(RecordOutcome::Recorded | RecordOutcome::Duplicate) => {}
+                    Err(RecordError::AlreadyDecided { response }) => {
+                        // 已由别处裁决：忽略后来响应，保持聊天循环继续
+                        tracing::info!(
+                            "[APPROVAL] check_approval_responses 审批项已由 {} 裁决，忽略后来响应 {}",
+                            response.approver_id,
+                            response.approval_id
+                        );
+                    }
+                    Err(RecordError::NotFound | RecordError::HashMismatch) => {}
+                }
             }
         }
     }

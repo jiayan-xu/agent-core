@@ -43,6 +43,7 @@ mod windows_service; // P2 阶段3：SCM 托管（install/uninstall/dispatcher�
 #[cfg(test)]
 mod test_support;
 #[cfg(test)] mod lock_scope_tests;
+#[cfg(test)] mod approval_cas_tests;
 
 use bootstrap::*;
 use config::*;
