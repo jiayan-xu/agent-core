@@ -1025,6 +1025,23 @@ impl ServiceManager {
                     }
                     _ => {}
                 }
+                // 动手前留痕：目标 PID、netstat 原始行（截断到 200 字符）、映像名尽力而为。
+                let netstat_line = Self::find_pid_line_by_port(c.port)
+                    .map(|(_, line)| line.chars().take(200).collect::<String>())
+                    .unwrap_or_default();
+                let image = tokio::task::spawn_blocking(move || Self::tasklist_image_name(pid))
+                    .await
+                    .ok()
+                    .flatten();
+                tracing::warn!(
+                    target: "agent.services",
+                    "[kill] 按端口强杀准备: service={} pid={} port={} image={} netstat={}",
+                    c.name,
+                    pid,
+                    c.port,
+                    image.unwrap_or_else(|| "unknown".to_string()),
+                    netstat_line
+                );
                 // 复用 kill_pid（taskkill /T /F 树杀）：监听者可能带 worker 子进程，
                 // 不带 /T 会把子进程留成孤儿。阻塞操作放 spawn_blocking（三审）。
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1036,11 +1053,27 @@ impl ServiceManager {
                     "服务 {} 无句柄，已按端口 {} 强杀 PID={}",
                     c.name, c.port, pid
                 );
-                for _ in 0..10 {
+                let mut retries = 0usize;
+                let mut closed = false;
+                for i in 0..10 {
+                    retries = i + 1;
                     if !self.port_open(c.port) {
-                        return Ok(format!("{} 已停止（按端口强杀 PID={pid}）", c.name));
+                        closed = true;
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                tracing::warn!(
+                    target: "agent.services",
+                    "[kill] 按端口强杀等待结果: service={} pid={} port={} retries={} port_closed={}",
+                    c.name,
+                    pid,
+                    c.port,
+                    retries,
+                    closed
+                );
+                if closed {
+                    return Ok(format!("{} 已停止（按端口强杀 PID={pid}）", c.name));
                 }
             }
         }
@@ -1050,10 +1083,10 @@ impl ServiceManager {
         ))
     }
 
-    /// 解析 `netstat -ano` 找监听指定端口的 PID。
+    /// 解析 `netstat -ano` 找监听指定端口的 PID，同时返回命中的原始行（供强杀前留痕）。
     ///
     /// 不用 `GetExtendedTcpTable`（要更多 FFI 与 unsafe），netstat 足够且可读性好。
-    fn find_pid_by_port(port: u16) -> Option<u32> {
+    fn find_pid_line_by_port(port: u16) -> Option<(u32, String)> {
         let out = Command::new("netstat").args(["-ano"]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let needle = format!(":{port}");
@@ -1071,10 +1104,36 @@ impl ServiceManager {
                 continue;
             }
             if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
-                return Some(pid);
+                return Some((pid, line.trim().to_string()));
             }
         }
         None
+    }
+
+    fn find_pid_by_port(port: u16) -> Option<u32> {
+        Self::find_pid_line_by_port(port).map(|(pid, _)| pid)
+    }
+
+    /// 尽力而为取目标 PID 的映像名；拿不到就返回 None，不影响强杀流程。
+    fn tasklist_image_name(pid: u32) -> Option<String> {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next()?.trim();
+        // CSV 命中行以引号包住映像名；"INFO: ..." / 本地化无匹配提示都不以引号开头。
+        if !first.starts_with('"') {
+            return None;
+        }
+        let name = first.split(',').next()?.trim_matches('"');
+        if name.is_empty() {
+            return None;
+        }
+        Some(name.to_string())
     }
 
     /// 重启。
