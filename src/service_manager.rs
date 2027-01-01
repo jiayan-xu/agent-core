@@ -1007,7 +1007,9 @@ impl ServiceManager {
                 // netstat 快照可能过期（监听者刚退出/pid 被复用）：/T 树杀的误伤
                 // 半径大，动手前复核一次监听者没变（2026-11-03 二审意见）。
                 // 三种结局分开处理（三审）：监听者退出=stop 已生效，不该误报。
-                match Self::find_pid_by_port(c.port) {
+                // 同时保留这份复核快照的原始行供强杀前留痕，不再多跑一次 netstat。
+                let mut netstat_line = String::new();
+                match Self::find_pid_line_by_port(c.port) {
                     None if !self.port_open(c.port) => {
                         return Ok(format!("{} 已停止（监听者已退出）", c.name));
                     }
@@ -1017,30 +1019,33 @@ impl ServiceManager {
                             c.name, c.port
                         ));
                     }
-                    Some(cur) if cur != pid => {
+                    Some((cur, _)) if cur != pid => {
                         return Err(format!(
                             "{} 端口 {} 的监听者已变化（原 pid={pid}），本轮不强杀",
                             c.name, c.port
                         ));
                     }
-                    _ => {}
+                    Some((_, line)) => netstat_line = line,
                 }
-                // 动手前留痕：目标 PID、netstat 原始行（截断到 200 字符）、映像名尽力而为。
-                let netstat_line = Self::find_pid_line_by_port(c.port)
-                    .map(|(_, line)| line.chars().take(200).collect::<String>())
-                    .unwrap_or_default();
-                let image = tokio::task::spawn_blocking(move || Self::tasklist_image_name(pid))
-                    .await
-                    .ok()
-                    .flatten();
+                // 动手前留痕：目标 PID、复核命中的 netstat 原始行（截断到 200 字符）、映像名尽力而为。
+                // tasklist 仅尽力而为：2 秒超时 / JoinError 都记 unknown，确保本行 warn 不会因它挂住而丢失；
+                // spawn_blocking 里的 tasklist 进程在超时后仍可能在后台活一会儿，可以接受。
+                let image = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || Self::tasklist_image_name(pid)),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
                 tracing::warn!(
                     target: "agent.services",
                     "[kill] 按端口强杀准备: service={} pid={} port={} image={} netstat={}",
                     c.name,
                     pid,
                     c.port,
-                    image.unwrap_or_else(|| "unknown".to_string()),
-                    netstat_line
+                    image.as_deref().unwrap_or("unknown"),
+                    netstat_line.chars().take(200).collect::<String>()
                 );
                 // 复用 kill_pid（taskkill /T /F 树杀）：监听者可能带 worker 子进程，
                 // 不带 /T 会把子进程留成孤儿。阻塞操作放 spawn_blocking（三审）。

@@ -357,7 +357,8 @@ pub(crate) fn init_tracing() {
     }
 
     // 未捕获 panic 也落日志：否则「进程突然消失、日志戛然而止」事后无法定位。
-    // payload 取不到时退到占位文本，避免 hook 自身 panic 造成递归。
+    // payload 取不到时退到占位文本，避免 hook 自身 panic 造成递归；按字符截断与全文件边界口径一致。
+    // init_tracing 只由 main.rs 调一次，无需 hook 幂等守卫。
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -367,6 +368,7 @@ pub(crate) fn init_tracing() {
         } else {
             "<non-string panic payload>".to_string()
         };
+        let payload = payload.chars().take(500).collect::<String>();
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))

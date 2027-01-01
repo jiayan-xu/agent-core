@@ -91,12 +91,13 @@ fn set_status(state: u32, exit_code: u32, wait_hint_ms: u32) {
     };
     let ok = unsafe { SetServiceStatus(h as SERVICE_STATUS_HANDLE, &mut st) };
     if ok == 0 {
+        let last_error = unsafe { GetLastError() };
         tracing::warn!(
             "[service] SetServiceStatus 失败: pid={} state={} exit_code={} last_error={}",
             std::process::id(),
             state,
             exit_code,
-            unsafe { GetLastError() }
+            last_error
         );
     }
 }
@@ -130,10 +131,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         std::ptr::null_mut(),
     );
     if h == 0 {
+        let last_error = GetLastError();
         tracing::error!(
             "[service] RegisterServiceCtrlHandlerExW 失败: pid={} last_error={}",
             std::process::id(),
-            GetLastError()
+            last_error
         );
         return; // 拿不到状态句柄，SCM 会自行判失败
     }
