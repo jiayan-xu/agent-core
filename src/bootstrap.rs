@@ -427,7 +427,12 @@ pub(crate) fn spawn_server(
                             record_dream_health(&patrol_state, "nightly", results, true).await;
                         }
                         // 每轮检查 dashboard agent_worker 健康（端口 8011）
-                        let agent_ok = reqwest::get("http://127.0.0.1:8011/health")
+                        // 健康检查与登录 5s 超时；agent/start 因 dashboard 侧串行锁
+                        // （同锁启停耗时 33~43s）单独 60s 超时
+                        let agent_ok = reqwest::Client::new()
+                            .get("http://127.0.0.1:8011/health")
+                            .timeout(Duration::from_secs(5))
+                            .send()
                             .await
                             .map(|r| r.status().is_success())
                             .unwrap_or(false);
@@ -450,6 +455,7 @@ pub(crate) fn spawn_server(
                                         ("username", dash_user.as_str()),
                                         ("password", dash_pass.as_str()),
                                     ])
+                                    .timeout(Duration::from_secs(5))
                                     .send()
                                     .await
                                 {
@@ -460,11 +466,38 @@ pub(crate) fn spawn_server(
                                         .unwrap_or("")
                                         .to_string();
                                     if !cookie.is_empty() {
-                                        let _ = client
+                                        match client
                                             .post("http://127.0.0.1:8000/api/snmis/agent/start")
                                             .header("Cookie", &cookie)
+                                            .timeout(Duration::from_secs(60))
                                             .send()
-                                            .await;
+                                            .await
+                                        {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                tracing::info!(
+                                                    "dashboard agent worker 重启请求已被接受: status={}",
+                                                    resp.status()
+                                                );
+                                            }
+                                            Ok(resp) => {
+                                                tracing::warn!(
+                                                    "dashboard agent worker 重启请求未成功: status={}",
+                                                    resp.status()
+                                                );
+                                            }
+                                            Err(e) if e.is_timeout() => {
+                                                tracing::warn!(
+                                                    "dashboard agent worker 重启请求超时(60s): {}",
+                                                    e
+                                                );
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "dashboard agent worker 重启请求失败: {}",
+                                                    e
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
