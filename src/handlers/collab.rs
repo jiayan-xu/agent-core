@@ -352,10 +352,10 @@ pub(crate) async fn handle_collab_inbox(
     // 兼容：仍接受 x-admin-key 头（存量客户端/脚本）
     let is_admin_caller = is_admin_caller || is_admin_by_admin_key(&headers, &st).await;
 
-    // 拉取（持有 agent 锁的模式与 handle_chat 一致）
+    // 拉取（锁内只克隆 Arc 立即放锁，模式与 handle_chat 一致）
     let raw = {
-        let agent_guard = st.agent.lock().await;
-        if let Some(ref agent) = *agent_guard {
+        let agent = { st.agent.lock().await.clone() };
+        if let Some(agent) = agent {
             let limit = q.limit.unwrap_or(50).clamp(1, 200) as u32;
             // 2026-11-16：同人别名合并——同一 display_name 的多条注册行（部门规范
             // 漂移 operation/yunxing、登录态 u_xxx 与安装 tag 并存）互为别名。
@@ -399,8 +399,8 @@ pub(crate) async fn handle_collab_inbox(
     // L2 人工审批合并进协作收件箱：ADMIN（x-admin-key）可见本地 ApprovalManager 待批项。
     // 合成 approval_request 信封（不落 memoria）；审批响应走 handle_collab_approval 的 L2 回退分支。
     if is_admin_caller {
-        let agent_guard = st.agent.lock().await;
-        if let Some(ref agent) = *agent_guard {
+        let agent = { st.agent.lock().await.clone() };
+        if let Some(agent) = agent {
             for p in agent.approval_manager.list_pending().await {
                 let created_at_str = {
                     let secs = p.created_at as i64;
@@ -568,8 +568,8 @@ pub(crate) async fn handle_memory_feedback(
         }
     };
 
-    let guard = st.agent.lock().await;
-    let Some(ref agent) = *guard else {
+    let agent = { st.agent.lock().await.clone() };
+    let Some(agent) = agent else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": "agent 尚未就绪"})),
@@ -695,8 +695,8 @@ pub(crate) async fn handle_collab_send(
     let msg_id = format!("col_{}_{}", chrono::Utc::now().timestamp_millis(), etype);
 
     // 4) 投递
-    let agent_guard = st.agent.lock().await;
-    let sent = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let sent = if let Some(agent) = agent {
         if scope == "agent" {
             // 点对点：必须指定收件人
             let to = match &body.to_agent {
@@ -780,7 +780,6 @@ pub(crate) async fn handle_collab_send(
         )
             .into_response();
     };
-    drop(agent_guard);
     axum::Json(sent).into_response()
 }
 
@@ -846,8 +845,8 @@ pub(crate) async fn handle_collab_approval(
     let agent_key = resolve_caller_memoria_key(&st, &agent_id, &headers).await;
 
     // 在调用者收件箱中定位该 approval_request
-    let agent_guard = st.agent.lock().await;
-    let (requester, approval_id, is_local) = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let (requester, approval_id, is_local) = if let Some(ref agent) = agent {
         match agent
             .collab_find_message(&agent_id, &agent_key, &body.id)
             .await
@@ -907,7 +906,7 @@ pub(crate) async fn handle_collab_approval(
     let decision_ok = matches!(body.decision.trim(), "approve" | "yes" | "通过" | "批准");
 
     // 回写 requester 收件箱（先校验 operation_hash，防 A2A 中转偷换）
-    let send_res = if let Some(ref agent) = *agent_guard {
+    let send_res = if let Some(ref agent) = agent {
         // C1c: 取回 pending 的 operation_hash，校验 A2A 响应回显一致（防 LLM 自批 / 偷换）
         // 本地 L2 待批项（is_local=true，受控写触发未走 A2A）跳过 hash 校验：
         // 已过 admin 判定（allowed_ns 含 * 或 x-admin-key），且 PFAiX 前端不发该字段；
@@ -951,13 +950,12 @@ pub(crate) async fn handle_collab_approval(
     } else {
         Err("agent 尚未就绪".to_string())
     };
-    drop(agent_guard);
 
     match send_res {
         Ok(_) => {
             // 记录本地 ApprovalManager（解阻塞本实例等待中的审批）
-            let agent_guard = st.agent.lock().await;
-            if let Some(ref agent) = *agent_guard {
+            let agent = { st.agent.lock().await.clone() };
+            if let Some(agent) = agent {
                 // C1c: 已在上游校验过 operation_hash，此处直接绑定 pending 的 hash（不再强改）
                 let op_hash = agent
                     .approval_manager
@@ -976,7 +974,6 @@ pub(crate) async fn handle_collab_approval(
                     },
                 ).await;
             }
-            drop(agent_guard);
             axum::Json(serde_json::json!({
                 "ok": true,
                 "decision": if decision_ok { "approve" } else { "reject" },
@@ -1020,8 +1017,8 @@ pub(crate) async fn handle_collab_peers(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let agent_guard = st.agent.lock().await;
-    let res = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let res = if let Some(agent) = agent {
         agent.collab_list_peers().await
     } else {
         return (
@@ -1030,7 +1027,6 @@ pub(crate) async fn handle_collab_peers(
         )
             .into_response();
     };
-    drop(agent_guard);
     match res {
         Ok(agents) => {
             let filtered: Vec<_> = agents
@@ -1082,8 +1078,8 @@ pub(crate) async fn handle_collab_profile(
         Ok(a) => a,
         Err(r) => return r,
     };
-    let agent_guard = st.agent.lock().await;
-    let Some(ref agent) = *agent_guard else {
+    let agent = { st.agent.lock().await.clone() };
+    let Some(agent) = agent else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": "agent 尚未就绪"})),
@@ -1208,8 +1204,8 @@ pub(crate) async fn handle_collab_delete(
             .into_response();
     }
     let agent_key = resolve_caller_memoria_key(&st, &agent_id, &headers).await;
-    let agent_guard = st.agent.lock().await;
-    let res = if let Some(ref agent) = *agent_guard {
+    let agent = { st.agent.lock().await.clone() };
+    let res = if let Some(agent) = agent {
         agent
             .collab_delete_message(&agent_id, &agent_key, &body.id)
             .await
@@ -1220,7 +1216,6 @@ pub(crate) async fn handle_collab_delete(
         )
             .into_response();
     };
-    drop(agent_guard);
     match res {
         Ok(outcome) => delete_response(outcome),
         Err(e) => upstream_error_response(&e),

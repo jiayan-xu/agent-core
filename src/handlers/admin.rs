@@ -564,8 +564,8 @@ pub(crate) async fn handle_admin_audit_event(
         event_type,
         detail: body.detail,
     };
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         agent.audit_logger.record_event(event).await;
         Json(serde_json::json!({"status": "recorded"})).into_response()
     } else {
@@ -595,8 +595,8 @@ pub(crate) async fn handle_admin_harness_activate(
         )
             .into_response();
     }
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         let ok = agent.harness.lock().await.activate(req.id);
         Json(serde_json::json!({
             "ok": ok,

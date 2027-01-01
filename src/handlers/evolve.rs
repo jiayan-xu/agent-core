@@ -414,8 +414,8 @@ pub(crate) async fn handle_meta_evolution_run(
     State(st): State<Arc<AppState>>,
     body: Option<Json<serde_json::Value>>,
 ) -> axum::response::Response {
-    let agent_guard = st.agent.lock().await;
-    let Some(ref agent) = *agent_guard else {
+    let agent = { st.agent.lock().await.clone() };
+    let Some(agent) = agent else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "agent 尚未就绪"})),
@@ -445,7 +445,6 @@ pub(crate) async fn handle_meta_evolution_run(
             .into_response();
     }
     let res = agent.run_meta_evolution(&ns).await;
-    drop(agent_guard);
     Json(res).into_response()
 }
 
@@ -453,8 +452,8 @@ pub(crate) async fn handle_meta_evolution_run(
 pub(crate) async fn handle_meta_evolution_status(
     State(st): State<Arc<AppState>>,
 ) -> axum::response::Response {
-    let agent_guard = st.agent.lock().await;
-    let Some(ref agent) = *agent_guard else {
+    let agent = { st.agent.lock().await.clone() };
+    let Some(agent) = agent else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"error": "agent 尚未就绪"})),
@@ -462,7 +461,6 @@ pub(crate) async fn handle_meta_evolution_status(
             .into_response();
     };
     let res = agent.meta_evolution_status().await;
-    drop(agent_guard);
     Json(res).into_response()
 }
 

@@ -317,8 +317,8 @@ pub(crate) async fn hydrate_dream_health_from_memoria(state: &AppState) {
     if !still_never {
         return;
     }
-    let guard = state.agent.lock().await;
-    let Some(agent) = guard.as_ref() else { return };
+    let agent = { state.agent.lock().await.clone() };
+    let Some(agent) = agent else { return };
     let default_ns = format!("agent/{}", agent.config.identity.agent_id);
     let ns_list: Vec<String> = std::env::var("CONSOLIDATE_NAMESPACES")
         .unwrap_or_else(|_| default_ns.clone())
@@ -342,7 +342,6 @@ pub(crate) async fn hydrate_dream_health_from_memoria(state: &AppState) {
             }
         }
     }
-    drop(guard);
     if results.iter().any(|r| r.get("last_run").is_some()) {
         tracing::info!(target: "consciousness", "hydrate /health.dream from memoria dream_state");
         record_dream_health(state, "hydrate", results, false).await;

@@ -131,10 +131,10 @@ pub(crate) async fn handle_approval_pending(
             )
                 .into_response();
         }
-        // 部门注册表快照在 agent 锁外取好（刷新含 MCP 往返）；锁内只做纯过滤
+        // 部门注册表快照在 agent 锁外取好（刷新含 MCP 往返）；锁内只克隆 Arc 立即放锁
         let reg = crate::auth::dept_registry(&st).await;
-        let guard = st.agent.lock().await;
-        let Some(ref agent) = *guard else {
+        let agent = { st.agent.lock().await.clone() };
+        let Some(agent) = agent else {
             return Json(serde_json::json!({"error": "agent not ready"})).into_response();
         };
         let list = agent.approval_manager.list_pending().await;
@@ -149,8 +149,8 @@ pub(crate) async fn handle_approval_pending(
         return Json(serde_json::json!({ "count": filtered.len(), "items": filtered, "scope": "dept" }))
             .into_response();
     }
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         let list = agent.approval_manager.list_pending().await;
         Json(serde_json::json!({ "count": list.len(), "items": list })).into_response()
     } else {
@@ -170,8 +170,8 @@ pub(crate) async fn handle_approval_history(
         Err(r) => return r,
     };
     let _ = agent_id;
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         let list = agent.approval_manager.list_history(100).await;
         Json(serde_json::json!({ "count": list.len(), "items": list })).into_response()
     } else {
@@ -239,10 +239,10 @@ pub(crate) async fn handle_approval_respond(
                 .into_response();
         }
         let reg = crate::auth::dept_registry(&st).await;
-        // 短锁取该项请求人，锁外无 MCP；纯集合判定
+        // 锁内克隆 Arc 立即放锁，锁外取该项请求人做纯集合判定
         let requester_dept_ok = {
-            let guard = st.agent.lock().await;
-            match guard.as_ref() {
+            let agent = { st.agent.lock().await.clone() };
+            match agent {
                 Some(a) => {
                     let p = a.approval_manager.get_pending(&id).await;
                     match p {
@@ -266,8 +266,8 @@ pub(crate) async fn handle_approval_respond(
         // SECFIX 2026-11-21：代码写入类审批（edit_code）只允许 admin 决定，
         // 部门经理不得审批代码改动——防「改权限系统自身源码」被委托审批放行。
         let is_code_write = {
-            let guard = st.agent.lock().await;
-            match guard.as_ref() {
+            let agent = { st.agent.lock().await.clone() };
+            match agent {
                 Some(a) => a
                     .approval_manager
                     .get_pending(&id)
@@ -286,8 +286,8 @@ pub(crate) async fn handle_approval_respond(
         }
         approver_id = caller;
     }
-    let guard = st.agent.lock().await;
-    if let Some(ref agent) = *guard {
+    let agent = { st.agent.lock().await.clone() };
+    if let Some(agent) = agent {
         // 取回 pending，校验 operation_hash 与创建时一致（防 LLM/调用方偷换操作）
         let pending = agent.approval_manager.get_pending(&id).await;
         let expected_hash = match &pending {
