@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::Request;
 use axum::middleware::Next;
@@ -32,6 +32,232 @@ use crate::handlers::meetings::{
 };
 use crate::routes::build_router;
 use crate::state::*;
+
+// agent worker 兜底拉起链（方案 A）：URL 固定回环字面量，避免 SSRF。
+const WORKER_HEALTH_URL: &str = "http://127.0.0.1:8011/health";
+const WORKER_START_URL: &str = "http://127.0.0.1:8000/api/system/start-service/agent";
+
+/// 跨巡检相位共享的拉起冷却状态（锁内只读写 Option<Instant>，绝不跨 await 持锁）。
+#[derive(Default)]
+struct WorkerReviveState {
+    last_attempt: Option<Instant>,
+}
+
+/// 已解析的兜底拉起参数，测试可直接构造，避免并行改全局环境变量。
+struct WorkerReviveOptions {
+    admin_id: String,
+    admin_key: String,
+    health_timeout: Duration,
+    start_timeout: Duration,
+    debounce: usize,
+    cooldown: Duration,
+    probe_interval: Duration,
+}
+
+fn worker_revive_env_secs(name: &str, default: u64) -> Duration {
+    let secs = std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default);
+    Duration::from_secs(secs)
+}
+
+fn start_timeout_from_secs(secs: u64) -> Duration {
+    Duration::from_secs(secs.max(60))
+}
+
+fn worker_revive_options_from_env() -> WorkerReviveOptions {
+    WorkerReviveOptions {
+        admin_id: std::env::var("AGENT_WORKER_ADMIN_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "admin".to_string()),
+        admin_key: env_memoria_admin_key(""),
+        health_timeout: worker_revive_env_secs("AGENT_WORKER_HEALTH_TIMEOUT_SEC", 5),
+        start_timeout: start_timeout_from_secs(
+            worker_revive_env_secs("AGENT_WORKER_START_TIMEOUT_SEC", 90).as_secs(),
+        ),
+        debounce: std::env::var("AGENT_WORKER_DEBOUNCE_MISSES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1),
+        cooldown: worker_revive_env_secs("AGENT_WORKER_RESTART_COOLDOWN_SEC", 1800),
+        probe_interval: Duration::from_secs(10),
+    }
+}
+
+fn worker_healthy(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("status")
+                .and_then(|s| s.as_str())
+                .map(|s| s == "running")
+        })
+        .unwrap_or(false)
+}
+
+fn start_success(body: &str) -> Option<bool> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("success").and_then(|s| s.as_bool()))
+}
+
+fn truncate_log(s: &str, limit: usize) -> String {
+    s.chars().take(limit).collect()
+}
+
+/// 同相位去抖 + 跨相位冷却的 agent worker 兜底拉起。
+/// HTTP 边界（client/URL/options）全部可注入，业务判定由纯函数完成。
+async fn check_and_revive_agent_worker(
+    client: &reqwest::Client,
+    state: &StdMutex<WorkerReviveState>,
+    options: &WorkerReviveOptions,
+    health_url: &str,
+    start_url: &str,
+) {
+    let mut probe_result = String::from("transport_error");
+    let mut healthy = false;
+    for attempt in 0..options.debounce {
+        match client
+            .get(health_url)
+            .timeout(options.health_timeout)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(body) => {
+                    healthy = worker_healthy(&body);
+                    probe_result = if healthy {
+                        "running".to_string()
+                    } else {
+                        format!("unhealthy_body={}", truncate_log(&body, 120))
+                    };
+                }
+                Err(e) => {
+                    probe_result = format!("health_body_error={}", truncate_log(&e.to_string(), 200));
+                }
+            },
+            Ok(resp) => probe_result = format!("health_http={}", resp.status()),
+            Err(e) => {
+                probe_result = if e.is_timeout() {
+                    "health_timeout".to_string()
+                } else {
+                    format!("health_error={}", truncate_log(&e.to_string(), 200))
+                };
+            }
+        }
+        if healthy {
+            break;
+        }
+        if attempt + 1 < options.debounce {
+            tracing::warn!(
+                "agent worker 不健康: reason={} miss={}/{} 待同相位下一次探测 url={}",
+                probe_result,
+                attempt + 1,
+                options.debounce,
+                health_url
+            );
+            tokio::time::sleep(options.probe_interval).await;
+        }
+    }
+
+    if healthy {
+        tracing::info!("agent worker 健康: status=running url={}", health_url);
+        return;
+    }
+    tracing::warn!(
+        "agent worker 不健康: reason={} miss={}/{} url={}",
+        probe_result,
+        options.debounce,
+        options.debounce,
+        health_url
+    );
+
+    // 冷却判断与写入都在锁内瞬时完成，不跨 await 持锁。
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = guard.last_attempt {
+            let elapsed = last.elapsed();
+            if elapsed < options.cooldown {
+                tracing::warn!(
+                    "agent worker 拉起冷却中: remain_sec={} url={}",
+                    (options.cooldown - elapsed).as_secs(),
+                    start_url
+                );
+                return;
+            }
+        }
+        // 发请求前置冷却，失败也进入冷却，避免每轮刷接口。
+        guard.last_attempt = Some(Instant::now());
+    }
+
+    if options.admin_key.is_empty() {
+        tracing::error!(
+            "agent worker 拉起跳过: MEMORIA_ADMIN_KEY 未设置 url={}",
+            start_url
+        );
+        return;
+    }
+
+    let send_result = client
+        .post(start_url)
+        .header("X-Agent-Id", &options.admin_id)
+        .header("X-Agent-Key", &options.admin_key)
+        .timeout(options.start_timeout)
+        .send()
+        .await;
+    match send_result {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.text().await {
+                Ok(body) if status.is_success() => match start_success(&body) {
+                    Some(true) => tracing::info!(
+                        "agent worker 拉起成功: url={} status={} success=true",
+                        start_url,
+                        status
+                    ),
+                    Some(false) => tracing::warn!(
+                        "agent worker 拉起返回 success=false: url={} status={} body={}",
+                        start_url,
+                        status,
+                        truncate_log(&body, 200)
+                    ),
+                    None => tracing::warn!(
+                        "agent worker 拉起响应解析失败: url={} status={} body={}",
+                        start_url,
+                        status,
+                        truncate_log(&body, 200)
+                    ),
+                },
+                Ok(body) => tracing::warn!(
+                    "agent worker 拉起 HTTP 非 200: url={} status={} body={}",
+                    start_url,
+                    status,
+                    truncate_log(&body, 200)
+                ),
+                Err(e) => tracing::warn!(
+                    "agent worker 拉起响应读取失败: url={} status={} err={}",
+                    start_url,
+                    status,
+                    truncate_log(&e.to_string(), 200)
+                ),
+            }
+        }
+        Err(e) if e.is_timeout() => tracing::warn!(
+            "agent worker 拉起请求超时: url={} timeout_sec={} err={}",
+            start_url,
+            options.start_timeout.as_secs(),
+            truncate_log(&e.to_string(), 200)
+        ),
+        Err(e) => tracing::warn!(
+            "agent worker 拉起请求失败: url={} err={}",
+            start_url,
+            truncate_log(&e.to_string(), 200)
+        ),
+    }
+}
 
 pub(crate) fn build_cors_layer(host: &str, port: u16, configured: &[String]) -> CorsLayer {
     // 未配置 cors_origins 时：本地壳（Tauri / vite）任意 Origin 可探测/聊天；
@@ -312,6 +538,7 @@ pub(crate) fn spawn_server(
             // 巡检循环（含失败计数）
             let patrol_state = state.clone();
             tokio::spawn(async move {
+                let worker_revive_state = StdMutex::new(WorkerReviveState::default());
                 let mut timer = interval(Duration::from_secs(1800));
                 timer.tick().await;
                 let mut fail_count = 0u32;
@@ -426,82 +653,16 @@ pub(crate) fn spawn_server(
                             results.push(serde_json::json!({"ns": "system", "maintenance": maint}));
                             record_dream_health(&patrol_state, "nightly", results, true).await;
                         }
-                        // 每轮检查 dashboard agent_worker 健康（端口 8011）
-                        // 健康检查与登录 5s 超时；agent/start 因 dashboard 侧串行锁
-                        // （同锁启停耗时 33~43s）单独 60s 超时
-                        let agent_ok = reqwest::Client::new()
-                            .get("http://127.0.0.1:8011/health")
-                            .timeout(Duration::from_secs(5))
-                            .send()
-                            .await
-                            .map(|r| r.status().is_success())
-                            .unwrap_or(false);
-                        if !agent_ok {
-                            // P0-3 修复：dashboard 凭据移出源码，改读环境变量。
-                            // DASHBOARD_USER 默认 admin；DASHBOARD_PASSWORD 未设置则跳过重启（不泄露/不崩溃）。
-                            let dash_user = std::env::var("DASHBOARD_USER")
-                                .unwrap_or_else(|_| "admin".to_string());
-                            let dash_pass = std::env::var("DASHBOARD_PASSWORD").unwrap_or_default();
-                            if dash_pass.is_empty() {
-                                tracing::warn!(
-                                    "未设置 DASHBOARD_PASSWORD，跳过 dashboard agent worker 重启"
-                                );
-                            } else {
-                                tracing::warn!("Agent worker 无响应，通过 dashboard API 重启");
-                                let client = reqwest::Client::new();
-                                if let Ok(login) = client
-                                    .post("http://127.0.0.1:8000/api/login")
-                                    .form(&[
-                                        ("username", dash_user.as_str()),
-                                        ("password", dash_pass.as_str()),
-                                    ])
-                                    .timeout(Duration::from_secs(5))
-                                    .send()
-                                    .await
-                                {
-                                    let cookie = login
-                                        .headers()
-                                        .get("set-cookie")
-                                        .and_then(|v| v.to_str().ok())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    if !cookie.is_empty() {
-                                        match client
-                                            .post("http://127.0.0.1:8000/api/snmis/agent/start")
-                                            .header("Cookie", &cookie)
-                                            .timeout(Duration::from_secs(60))
-                                            .send()
-                                            .await
-                                        {
-                                            Ok(resp) if resp.status().is_success() => {
-                                                tracing::info!(
-                                                    "dashboard agent worker 重启请求已被接受: status={}",
-                                                    resp.status()
-                                                );
-                                            }
-                                            Ok(resp) => {
-                                                tracing::warn!(
-                                                    "dashboard agent worker 重启请求未成功: status={}",
-                                                    resp.status()
-                                                );
-                                            }
-                                            Err(e) if e.is_timeout() => {
-                                                tracing::warn!(
-                                                    "dashboard agent worker 重启请求超时(60s): {}",
-                                                    e
-                                                );
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    "dashboard agent worker 重启请求失败: {}",
-                                                    e
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        // 每轮检查 dashboard agent_worker 健康并按方案 A 兜底拉起。
+                        // 锁外 await；URL 固定回环字面量，凭据只发往 127.0.0.1:8000。
+                        check_and_revive_agent_worker(
+                            &reqwest::Client::new(),
+                            &worker_revive_state,
+                            &worker_revive_options_from_env(),
+                            WORKER_HEALTH_URL,
+                            WORKER_START_URL,
+                        )
+                        .await;
                     }
                 }
             });
@@ -593,4 +754,357 @@ pub(crate) fn _load_icon() -> Option<tao::window::Icon> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod worker_revive_tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::Router;
+
+    use super::{
+        check_and_revive_agent_worker, start_success, start_timeout_from_secs, worker_healthy,
+        WorkerReviveOptions, WorkerReviveState,
+    };
+
+    const STUB_ADMIN_ID: &str = "admin";
+    const STUB_ADMIN_KEY: &str = "stub-admin-key-not-real";
+
+    #[test]
+    fn worker_healthy_parses_status_field() {
+        assert!(worker_healthy(r#"{"status":"running","pid":123}"#));
+        assert!(!worker_healthy(r#"{"status":"stopped"}"#));
+        assert!(!worker_healthy(""));
+        assert!(!worker_healthy("{not json"));
+        assert!(!worker_healthy(r#"{"pid":123}"#));
+        assert!(!worker_healthy(r#"{"status":123}"#));
+    }
+
+    #[test]
+    fn start_success_parses_boolean_field() {
+        assert_eq!(start_success(r#"{"success":true}"#), Some(true));
+        assert_eq!(
+            start_success(r#"{"success":false,"message":"已在运行中"}"#),
+            Some(false)
+        );
+        assert_eq!(start_success(r#"{"message":"ok"}"#), None);
+        assert_eq!(start_success("{broken"), None);
+        assert_eq!(start_success(r#"{"success":"true"}"#), None);
+    }
+
+    #[test]
+    fn start_timeout_clamp_enforces_60s_minimum() {
+        assert_eq!(start_timeout_from_secs(10), Duration::from_secs(60));
+        assert_eq!(start_timeout_from_secs(60), Duration::from_secs(60));
+        assert_eq!(start_timeout_from_secs(90), Duration::from_secs(90));
+    }
+
+    #[derive(Clone, Debug)]
+    struct StubReply {
+        status: u16,
+        body: String,
+        delay: Duration,
+    }
+
+    impl StubReply {
+        fn json(status: u16, body: &str) -> Self {
+            Self {
+                status,
+                body: body.to_string(),
+                delay: Duration::ZERO,
+            }
+        }
+    }
+
+    impl IntoResponse for StubReply {
+        fn into_response(self) -> Response {
+            let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::OK);
+            (status, self.body).into_response()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct StubStartRequest {
+        method: String,
+        path: String,
+        agent_id: Option<String>,
+        agent_key: Option<String>,
+        has_cookie: bool,
+    }
+
+    #[derive(Clone)]
+    struct StubWorkerController {
+        health: Arc<StdMutex<VecDeque<StubReply>>>,
+        start: Arc<StdMutex<Option<StubReply>>>,
+        health_hits: Arc<AtomicUsize>,
+        start_requests: Arc<StdMutex<Vec<StubStartRequest>>>,
+    }
+
+    async fn stub_health(State(ctrl): State<StubWorkerController>) -> StubReply {
+        ctrl.health_hits.fetch_add(1, Ordering::SeqCst);
+        let reply = {
+            let mut q = ctrl.health.lock().unwrap();
+            if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                q.front().cloned().unwrap_or_else(|| {
+                    StubReply::json(200, r#"{"status":"running"}"#)
+                })
+            }
+        };
+        if !reply.delay.is_zero() {
+            tokio::time::sleep(reply.delay).await;
+        }
+        reply
+    }
+
+    async fn stub_start(
+        State(ctrl): State<StubWorkerController>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> StubReply {
+        ctrl.start_requests.lock().unwrap().push(StubStartRequest {
+            method: method.to_string(),
+            path: uri.path().to_string(),
+            agent_id: headers
+                .get("x-agent-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            agent_key: headers
+                .get("x-agent-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            has_cookie: headers.contains_key("cookie"),
+        });
+        let reply = ctrl.start.lock().unwrap().clone().unwrap_or_else(|| {
+            StubReply::json(200, r#"{"success":true}"#)
+        });
+        if !reply.delay.is_zero() {
+            tokio::time::sleep(reply.delay).await;
+        }
+        reply
+    }
+
+    /// 随机回环端口上的假 8011/8000，供边界注入；Drop 时关闭服务。
+    struct StubServer {
+        health_url: String,
+        start_url: String,
+        ctrl: StubWorkerController,
+        _handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl StubServer {
+        async fn spawn(health: Vec<StubReply>, start: Option<StubReply>) -> Self {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("bind worker revive stub");
+            let addr = listener.local_addr().expect("stub addr");
+            let ctrl = StubWorkerController {
+                health: Arc::new(StdMutex::new(VecDeque::from(health))),
+                start: Arc::new(StdMutex::new(start)),
+                health_hits: Arc::new(AtomicUsize::new(0)),
+                start_requests: Arc::new(StdMutex::new(Vec::new())),
+            };
+            let app = Router::new()
+                .route("/health", get(stub_health))
+                .route("/api/system/start-service/agent", post(stub_start))
+                .with_state(ctrl.clone());
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                health_url: format!("http://{addr}/health"),
+                start_url: format!("http://{addr}/api/system/start-service/agent"),
+                ctrl,
+                _handle: handle,
+            }
+        }
+
+        fn health_hits(&self) -> usize {
+            self.ctrl.health_hits.load(Ordering::SeqCst)
+        }
+
+        fn start_requests(&self) -> Vec<StubStartRequest> {
+            self.ctrl.start_requests.lock().unwrap().clone()
+        }
+
+        fn assert_start_shape(&self) {
+            let reqs = self.start_requests();
+            assert!(!reqs.is_empty(), "expected at least one POST");
+            for r in reqs {
+                assert_eq!(r.method, "POST");
+                assert_eq!(r.path, "/api/system/start-service/agent");
+                assert_eq!(r.agent_id.as_deref(), Some(STUB_ADMIN_ID));
+                assert_eq!(r.agent_key.as_deref(), Some(STUB_ADMIN_KEY));
+                assert!(!r.has_cookie, "must not send Cookie header");
+            }
+        }
+    }
+
+    fn stub_options(
+        admin_key: &str,
+        debounce: usize,
+        start_timeout: Duration,
+    ) -> WorkerReviveOptions {
+        WorkerReviveOptions {
+            admin_id: STUB_ADMIN_ID.to_string(),
+            admin_key: admin_key.to_string(),
+            health_timeout: Duration::from_secs(2),
+            start_timeout,
+            debounce,
+            cooldown: Duration::from_secs(1800),
+            probe_interval: Duration::from_millis(10),
+        }
+    }
+
+    fn stopped() -> StubReply {
+        StubReply::json(200, r#"{"status":"stopped"}"#)
+    }
+
+    fn running() -> StubReply {
+        StubReply::json(200, r#"{"status":"running"}"#)
+    }
+
+    async fn run_revive(
+        srv: &StubServer,
+        state: &StdMutex<WorkerReviveState>,
+        options: &WorkerReviveOptions,
+    ) {
+        let client = reqwest::Client::new();
+        check_and_revive_agent_worker(
+            &client,
+            state,
+            options,
+            &srv.health_url,
+            &srv.start_url,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn healthy_worker_only_probes_once_and_never_starts() {
+        let srv = StubServer::spawn(vec![running()], None).await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.health_hits(), 1);
+        assert!(srv.start_requests().is_empty());
+        assert!(state.lock().unwrap().last_attempt.is_none());
+    }
+
+    #[tokio::test]
+    async fn first_miss_then_healthy_within_same_phase_does_not_start() {
+        let srv = StubServer::spawn(vec![stopped(), running()], None).await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.health_hits(), 2);
+        assert!(srv.start_requests().is_empty());
+        assert!(state.lock().unwrap().last_attempt.is_none());
+    }
+
+    #[tokio::test]
+    async fn two_consecutive_misses_trigger_exactly_one_start_with_expected_shape() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, r#"{"success":true}"#)),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        let before = Instant::now();
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.health_hits(), 2);
+        assert_eq!(srv.start_requests().len(), 1);
+        srv.assert_start_shape();
+        let last = state.lock().unwrap().last_attempt;
+        assert!(last.is_some_and(|t| t >= before));
+    }
+
+    #[tokio::test]
+    async fn start_success_false_enters_cooldown() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(
+                200,
+                r#"{"success":false,"message":"已在运行中"}"#,
+            )),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.start_requests().len(), 1);
+        srv.assert_start_shape();
+    }
+
+    #[tokio::test]
+    async fn start_http_non_200_enters_cooldown() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(401, r#"{"detail":"invalid key"}"#)),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.start_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_response_parse_failure_enters_cooldown() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, "<html>not json</html>")),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.start_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn start_timeout_enters_cooldown() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply {
+                status: 200,
+                body: r#"{"success":true}"#.to_string(),
+                delay: Duration::from_secs(2),
+            }),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        // 桩测试用短超时以便快速触发；生产解析层由 start_timeout_clamp_enforces_60s_minimum 守护 >=60s。
+        let options = stub_options(STUB_ADMIN_KEY, 2, Duration::from_millis(200));
+        run_revive(&srv, &state, &options).await;
+        run_revive(&srv, &state, &options).await;
+        assert_eq!(srv.start_requests().len(), 1);
+        srv.assert_start_shape();
+    }
+
+    #[tokio::test]
+    async fn empty_admin_key_sends_no_start_request() {
+        let srv = StubServer::spawn(
+            vec![stopped(), stopped()],
+            Some(StubReply::json(200, r#"{"success":true}"#)),
+        )
+        .await;
+        let state = StdMutex::new(WorkerReviveState::default());
+        let options = stub_options("", 2, Duration::from_secs(60));
+        run_revive(&srv, &state, &options).await;
+        assert!(srv.start_requests().is_empty());
+    }
 }
