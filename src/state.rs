@@ -420,21 +420,21 @@ impl Consciousness {
     }
 
     async fn tick_once(state: &AppState) {
-        // 取 agent 引用（沿用 A2 模式：持锁跨 await 调用 silent 心跳 + A4）
-        let guard = state.agent.lock().await;
-        let Some(agent) = guard.as_ref() else { return; };
+        // 2027-01-01：锁内只克隆 Arc 立即放锁，慢 await 在锁外以免阻塞 /api/admin/audit。
+        let agent = { state.agent.lock().await.clone() };
+        let Some(agent) = agent else { return; };
 
         // 1) 静默心跳（更新内部状态，不回复用户）—— A2 原始语义
         agent.run_idle_tick().await;
 
         // 2) A4 深化: round-robin consolidation（每 tick 可推进 K 个 namespace）
-        let events = Self::consolidate_round_robin(state, agent).await;
+        let events = Self::consolidate_round_robin(state, &agent).await;
         for ev in events {
             Self::emit_event(state, ev).await;
         }
 
         // 3) 主动预取（深化：默认在线探针；exec 需显式开）
-        if let Some(ev) = Self::guarded_prefetch(agent).await {
+        if let Some(ev) = Self::guarded_prefetch(&agent).await {
             Self::emit_event(state, ev).await;
         }
 

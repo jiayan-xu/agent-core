@@ -441,7 +441,8 @@ pub(crate) async fn handle_v1_chat(
     if let Some(ref c) = *st.consciousness.lock().await {
         c.interrupt();
     }
-    let agent_guard = st.agent.lock().await;
+    // 2027-01-01：锁内只克隆 Arc 立即放锁，LLM 整轮 chat() 在锁外以免阻塞 /api/admin/audit。
+    let agent = { st.agent.lock().await.clone() };
     // PFAiX 强制上下文隔离：每个安装实例 + 每个对话独立 session（提到 if 外，stream 分支共用）。
     // x-user-tag 是壳首次启动生成的随机 install_id；x-conversation-id 是壳内当前对话 id。
     let user_tag = headers
@@ -492,7 +493,7 @@ pub(crate) async fn handle_v1_chat(
     } else {
         Some(folded.history)
     };
-    let reply = if let Some(ref agent) = *agent_guard {
+    let reply = if let Some(agent) = agent {
         // D0-NS：绑定认证调用方（入口 B 服务端构造的 jan 串只作会话键）
         agent.bind_session_caller(
             &session_id,
@@ -534,7 +535,6 @@ pub(crate) async fn handle_v1_chat(
     } else {
         "Agent 未就绪".to_string()
     };
-    drop(agent_guard);
 
     // PFAiX SSE 兼容：stream=true 时返回 text/event-stream
     if req.stream.unwrap_or(false) {
