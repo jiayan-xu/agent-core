@@ -11,7 +11,7 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 
 use agent_core::agent::{CollabDeleteOutcome, DELETE_RETRY_MSG};
-use agent_core::approval::ApprovalResponse;
+use agent_core::approval::{ApprovalResponse, RecordError, RecordOutcome};
 use crate::auth::authenticate;
 use crate::config::org_company;
 use crate::handlers::approval::is_admin_by_admin_key;
@@ -906,6 +906,7 @@ pub(crate) async fn handle_collab_approval(
     let decision_ok = matches!(body.decision.trim(), "approve" | "yes" | "通过" | "批准");
 
     // 回写 requester 收件箱（先校验 operation_hash，防 A2A 中转偷换）
+    let mut duplicate = false;
     let send_res = if let Some(ref agent) = agent {
         // C1c: 取回 pending 的 operation_hash，校验 A2A 响应回显一致（防 LLM 自批 / 偷换）
         // 本地 L2 待批项（is_local=true，受控写触发未走 A2A）跳过 hash 校验：
@@ -930,8 +931,66 @@ pub(crate) async fn handle_collab_approval(
             )
                 .into_response();
         }
+        // 先 CAS 裁决，再回写 requester：已被裁决时不得发 approval_response，
+        // 否则 requester 侧会据该消息执行已由他人裁决/否决的动作。
+        // Duplicate 仍继续投递：裁决已落库但 collab_send_raw 可能因 memoria 重启/MCP 抖动失败，
+        // 请求方重试同一决定时需重发消息；请求方执行成功后会 remove 该审批项，重复投递幂等
+        // （src/agent.rs:12248-12249），仅传输错误保留待批项的场景才需要重发。
+        let record_res = agent
+            .approval_manager
+            .record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: approval_id.clone(),
+                approved: decision_ok,
+                reason: body.reason.clone(),
+                approver_id: agent_id.clone(),
+                operation_hash: expected_hash.clone(),
+            })
+            .await;
+        duplicate = matches!(record_res, Ok(RecordOutcome::Duplicate));
+        match record_res {
+            Ok(RecordOutcome::Recorded) => {}
+            Ok(RecordOutcome::Duplicate) if is_local => {
+                // 本地 L2 待批项无 A2A requester，无消息可重发
+                return axum::Json(serde_json::json!({
+                    "ok": true,
+                    "decision": if decision_ok { "approve" } else { "reject" },
+                    "to": requester,
+                    "duplicate": true,
+                }))
+                .into_response();
+            }
+            Ok(RecordOutcome::Duplicate) => {}
+            Err(RecordError::AlreadyDecided { response }) => {
+                return (
+                    axum::http::StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "error": "该审批项已由他人裁决",
+                        "decided_by": response.approver_id,
+                        "decision": if response.approved { "approved" } else { "rejected" },
+                    })),
+                )
+                    .into_response();
+            }
+            Err(RecordError::NotFound) => {
+                return (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({"error": "审批项不存在或已处理"})),
+                )
+                    .into_response();
+            }
+            Err(RecordError::HashMismatch) => {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": "operation_hash 不匹配，疑似操作被偷换，已拒绝"
+                    })),
+                )
+                    .into_response();
+            }
+        }
         if is_local {
-            // 本地 L2 待批项：无 A2A requester，仅 record_response 解阻塞执行侧
+            // 本地 L2 待批项：无 A2A requester，record_response 已解阻塞执行侧
             Ok(String::new())
         } else {
             // P0-1 修复：A2A 回传 requester 的 approval_response 必须携带 operation_hash，
@@ -953,33 +1012,15 @@ pub(crate) async fn handle_collab_approval(
 
     match send_res {
         Ok(_) => {
-            // 记录本地 ApprovalManager（解阻塞本实例等待中的审批）
-            let agent = { st.agent.lock().await.clone() };
-            if let Some(agent) = agent {
-                // C1c: 已在上游校验过 operation_hash，此处直接绑定 pending 的 hash（不再强改）
-                let op_hash = agent
-                    .approval_manager
-                    .get_pending(&approval_id)
-                    .await
-                    .map(|p| p.operation_hash)
-                    .unwrap_or_default();
-                let _ = agent.approval_manager.record_response(
-                    ApprovalResponse {
-                        r#type: "approval_response".to_string(),
-                        approval_id: approval_id.clone(),
-                        approved: decision_ok,
-                        reason: body.reason.clone(),
-                        approver_id: agent_id.clone(),
-                        operation_hash: op_hash,
-                    },
-                ).await;
-            }
-            axum::Json(serde_json::json!({
+            let mut body = serde_json::json!({
                 "ok": true,
                 "decision": if decision_ok { "approve" } else { "reject" },
                 "to": requester,
-            }))
-            .into_response()
+            });
+            if duplicate {
+                body["duplicate"] = serde_json::json!(true);
+            }
+            axum::Json(body).into_response()
         }
         Err(e) => upstream_error_response_no_retry(&e),
     }

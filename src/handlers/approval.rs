@@ -20,7 +20,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use axum::http::StatusCode;
 
-use agent_core::approval::ApprovalResponse;
+use agent_core::approval::{ApprovalResponse, RecordError, RecordOutcome};
 
 use crate::auth::authenticate;
 use crate::config::env_memoria_admin_key;
@@ -318,9 +318,47 @@ pub(crate) async fn handle_approval_respond(
             approver_id: approver_id.clone(),
             operation_hash: expected_hash.clone(),
         };
-        agent.approval_manager.record_response(resp).await;
-        // 审计：批准 / 拒绝事件
         let decision = if approved { "approved" } else { "rejected" };
+        // CAS：并发/重复裁决时不得重复审计、不得重复恢复执行或发结果通知
+        match agent.approval_manager.record_response(resp).await {
+            Ok(RecordOutcome::Recorded) => {}
+            Ok(RecordOutcome::Duplicate) => {
+                return Json(serde_json::json!({
+                    "ok": true,
+                    "decision": decision,
+                    "duplicate": true,
+                }))
+                .into_response();
+            }
+            Err(RecordError::AlreadyDecided { response }) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "该审批项已由他人裁决",
+                        "decided_by": response.approver_id,
+                        "decision": if response.approved { "approved" } else { "rejected" },
+                    })),
+                )
+                    .into_response();
+            }
+            Err(RecordError::NotFound) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "审批项不存在或已处理"})),
+                )
+                    .into_response();
+            }
+            Err(RecordError::HashMismatch) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "operation_hash 不匹配，疑似操作被偷换，已拒绝"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        // 审计：批准 / 拒绝事件
         let tool_name = pending
             .as_ref()
             .map(|p| p.tool_name.clone())

@@ -76,7 +76,7 @@ pub struct ApprovalRequest {
 }
 
 /// 审批响应（通过 A2A 接收）
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalResponse {
     pub r#type: String, // "approval_response"
     pub approval_id: String,
@@ -85,6 +85,26 @@ pub struct ApprovalResponse {
     pub approver_id: String,
     /// Phase A: 审批人必须回显创建时的操作指纹；与 PendingApproval.operation_hash 不一致即拒绝。
     pub operation_hash: String,
+}
+
+/// `ApprovalManager::record_response` 的成功结果（首个决定生效，后来者不覆盖）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOutcome {
+    /// 首个决定，已记录并生效（C1b 记忆与 SQLite 已更新）
+    Recorded,
+    /// 同一审批人重复提交相同决定：幂等成功，不重复写记忆与 SQLite
+    Duplicate,
+}
+
+/// `ApprovalManager::record_response` 的拒绝原因
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordError {
+    /// 没有对应的 pending 审批项
+    NotFound,
+    /// C1c：`operation_hash` 与创建时的指纹不一致
+    HashMismatch,
+    /// 已被裁决：携带已生效的决定（含 `approver_id` 与 `approved`）
+    AlreadyDecided { response: ApprovalResponse },
 }
 
 /// 审批管理器
@@ -424,69 +444,83 @@ impl ApprovalManager {
         approval_id
     }
 
-    /// 记录收到的审批响应
+    /// 记录收到的审批响应（CAS：首个决定生效，后来者不得覆盖）。
+    ///
+    /// 幂等口径：以 `ApprovalResponse.approver_id` 作「同一审批人」身份，
+    /// `approver_id` 与 `approved` 均相同视为 `Duplicate`（`reason` 不参与决定等价判定）。
     ///
     /// C1c: 兜底校验 `operation_hash` 防偷换（defense-in-depth）。
-    /// C1b: 写入后同步更新审批态记忆（approved 含 op_hash / rejected 短 TTL）。
-    pub async fn record_response(&self, response: ApprovalResponse) {
+    /// C1b: 仅 `Recorded` 时同步更新审批态记忆与 SQLite（锁外慢操作）。
+    pub async fn record_response(
+        &self,
+        response: ApprovalResponse,
+    ) -> Result<RecordOutcome, RecordError> {
         let approved = response.approved;
         let approval_id = response.approval_id.clone();
 
-        // 兜底校验 operation_hash（防偷换/越权写入）
-        let pending_opt = self.get_pending(&approval_id).await;
-        match pending_opt {
-            Some(p) => {
-                if p.operation_hash != response.operation_hash {
-                    tracing::warn!(
-                        "[APPROVAL] record_response hash 不匹配，拒绝 {}",
-                        approval_id
-                    );
-                    return;
-                }
-            }
-            None => {
-                tracing::warn!("[APPROVAL] record_response 找不到 pending {}", approval_id);
-                return;
-            }
-        }
-
+        // 锁序与 list_pending / list_approved_ready 一致：outgoing → responses。
+        // 「是否已决」检查与写入必须在同一次持有 responses 锁期间完成。
+        let outgoing = self.outgoing.lock().await;
         let mut responses = self.responses.lock().await;
-        responses.insert(approval_id.clone(), response.clone());
-        drop(responses);
 
-        // C1b: 更新审批态记忆 + SQLite
-        if let Some(p) = self.get_pending(&approval_id).await {
-            let status = if approved {
-                ApprovalRecordStatus::Approved
+        let Some(p) = outgoing.get(&approval_id) else {
+            tracing::warn!("[APPROVAL] record_response 找不到 pending {}", approval_id);
+            return Err(RecordError::NotFound);
+        };
+        if p.operation_hash != response.operation_hash {
+            tracing::warn!(
+                "[APPROVAL] record_response hash 不匹配，拒绝 {}",
+                approval_id
+            );
+            return Err(RecordError::HashMismatch);
+        }
+        if let Some(existing) = responses.get(&approval_id) {
+            if existing.approver_id == response.approver_id
+                && existing.approved == response.approved
+            {
+                return Ok(RecordOutcome::Duplicate);
+            }
+            return Err(RecordError::AlreadyDecided {
+                response: existing.clone(),
+            });
+        }
+        let pending = p.clone();
+        responses.insert(approval_id, response.clone());
+        drop(responses);
+        drop(outgoing);
+
+        // C1b: 更新审批态记忆 + SQLite（仅首个决定；重复/冲突均不写）
+        let status = if approved {
+            ApprovalRecordStatus::Approved
+        } else {
+            ApprovalRecordStatus::Denied
+        };
+        self.sqlite_upsert(&Self::pending_to_record(
+            &pending,
+            status,
+            Some(now_secs()),
+            Some(&response),
+        ));
+        if let Ok(mut mem) = self.memory.lock() {
+            let now = now_secs();
+            // 移除 pending 标记（已 resolve）
+            mem.remove(&format!("pending:{}@{}", pending.tool_name, pending.requester_id));
+            if approved {
+                mem.insert(
+                    format!(
+                        "approved:{}@{}@{}",
+                        pending.tool_name, pending.requester_id, pending.operation_hash
+                    ),
+                    now + APPROVED_TTL,
+                );
             } else {
-                ApprovalRecordStatus::Denied
-            };
-            self.sqlite_upsert(&Self::pending_to_record(
-                &p,
-                status,
-                Some(now_secs()),
-                Some(&response),
-            ));
-            if let Ok(mut mem) = self.memory.lock() {
-                let now = now_secs();
-                // 移除 pending 标记（已 resolve）
-                mem.remove(&format!("pending:{}@{}", p.tool_name, p.requester_id));
-                if approved {
-                    mem.insert(
-                        format!(
-                            "approved:{}@{}@{}",
-                            p.tool_name, p.requester_id, p.operation_hash
-                        ),
-                        now + APPROVED_TTL,
-                    );
-                } else {
-                    mem.insert(
-                        format!("rejected:{}@{}", p.tool_name, p.requester_id),
-                        now + REJECTED_TTL,
-                    );
-                }
+                mem.insert(
+                    format!("rejected:{}@{}", pending.tool_name, pending.requester_id),
+                    now + REJECTED_TTL,
+                );
             }
         }
+        Ok(RecordOutcome::Recorded)
     }
 
     /// 检查审批是否已完成
@@ -766,8 +800,10 @@ mod tests {
             approver_id: "approver-01".to_string(),
             operation_hash: pending_hash,
         };
-        am.record_response(resp).await;
-
+        assert_eq!(
+            am.record_response(resp).await,
+            Ok(RecordOutcome::Recorded)
+        );
         assert_eq!(am.is_approved(&aid).await, Some(true));
     }
 
@@ -793,8 +829,10 @@ mod tests {
             approver_id: "admin".to_string(),
             operation_hash: pending_hash,
         };
-        am.record_response(resp).await;
-
+        assert_eq!(
+            am.record_response(resp).await,
+            Ok(RecordOutcome::Recorded)
+        );
         assert_eq!(am.is_approved(&aid).await, Some(false));
     }
 
@@ -819,15 +857,18 @@ mod tests {
         // 执行侧视角：list_approved_ready 此时为空（未批准）
         assert_eq!(am.list_approved_ready().await.len(), 0);
 
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "approver-01".to_string(),
-            operation_hash: pending_hash,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "approver-01".to_string(),
+                operation_hash: pending_hash,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
         // 批准后：审批台不再列出（list_pending 排除有 response 的），执行侧就绪
         assert_eq!(am.list_pending().await.len(), 0);
         assert_eq!(am.list_approved_ready().await.len(), 1);
@@ -846,15 +887,18 @@ mod tests {
                 "agent-001",
             )
             .await;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "approver-01".to_string(),
-            operation_hash: "wrong_hash".to_string(),
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "approver-01".to_string(),
+                operation_hash: "wrong_hash".to_string(),
+            })
+            .await,
+            Err(RecordError::HashMismatch)
+        );
         // 错配 → 不标记 approved
         assert_eq!(am.is_approved(&aid).await, None);
         assert_eq!(am.list_approved_ready().await.len(), 0);
@@ -875,15 +919,18 @@ mod tests {
             )
             .await;
         let hash_a = am.get_pending(&aid_a).await.unwrap().operation_hash;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid_a.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "approver-01".to_string(),
-            operation_hash: hash_a,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid_a.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "approver-01".to_string(),
+                operation_hash: hash_a,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
 
         // args=A 已批准
         assert!(is_approved_sync(&am, "delete_record", &serde_json::json!({"id": 1}), "agent-001"));
@@ -905,15 +952,18 @@ mod tests {
             )
             .await;
         let hash = am.get_pending(&aid).await.unwrap().operation_hash;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid.clone(),
-            approved: false,
-            reason: Some("拒绝".to_string()),
-            approver_id: "approver-01".to_string(),
-            operation_hash: hash,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid.clone(),
+                approved: false,
+                reason: Some("拒绝".to_string()),
+                approver_id: "approver-01".to_string(),
+                operation_hash: hash,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
         assert!(is_rejected_sync(&am, "delete_record", "agent-001"));
         assert!(!is_approved_sync(&am, "delete_record", &serde_json::json!({}), "agent-001"));
     }
@@ -1008,15 +1058,19 @@ mod tests {
             )
             .await;
 
+        let op_hash = am.get_pending(&aid).await.unwrap().operation_hash;
         let resp = ApprovalResponse {
             r#type: "approval_response".to_string(),
             approval_id: aid.clone(),
             approved: true,
             reason: None,
             approver_id: "approver-01".to_string(),
-            operation_hash: "op_hash_test".to_string(),
+            operation_hash: op_hash,
         };
-        am.record_response(resp).await;
+        assert_eq!(
+            am.record_response(resp).await,
+            Ok(RecordOutcome::Recorded)
+        );
         am.remove(&aid).await;
         assert_eq!(am.pending_count().await, 0);
     }
@@ -1097,15 +1151,18 @@ mod tests {
             )
             .await;
         let hash = am.get_pending(&aid).await.unwrap().operation_hash;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "approver-01".to_string(),
-            operation_hash: hash,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "approver-01".to_string(),
+                operation_hash: hash,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
 
         // 已批准 → 执行侧就绪
         assert_eq!(am.list_approved_ready().await.len(), 1);
@@ -1161,15 +1218,18 @@ mod tests {
             )
             .await;
         let hash = am.get_pending(&aid).await.unwrap().operation_hash;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "admin".to_string(),
-            operation_hash: hash,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "admin".to_string(),
+                operation_hash: hash,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
         am.remove(&aid).await;
 
         let after = std::fs::metadata(&json_path).unwrap().modified().unwrap();
@@ -1207,15 +1267,18 @@ mod tests {
                 )
                 .await;
             let hash = am.get_pending(&aid).await.unwrap().operation_hash;
-            am.record_response(ApprovalResponse {
-                r#type: "approval_response".to_string(),
-                approval_id: aid.clone(),
-                approved: true,
-                reason: None,
-                approver_id: "dashboard-admin".to_string(),
-                operation_hash: hash,
-            })
-            .await;
+            assert_eq!(
+                am.record_response(ApprovalResponse {
+                    r#type: "approval_response".to_string(),
+                    approval_id: aid.clone(),
+                    approved: true,
+                    reason: None,
+                    approver_id: "dashboard-admin".to_string(),
+                    operation_hash: hash,
+                })
+                .await,
+                Ok(RecordOutcome::Recorded)
+            );
             assert_eq!(am.list_approved_ready_for_session("sess/demo").await.len(), 1);
         }
         // reopen
@@ -1243,15 +1306,18 @@ mod tests {
             )
             .await;
         let hash_a = am.get_pending(&aid_a).await.unwrap().operation_hash;
-        am.record_response(ApprovalResponse {
-            r#type: "approval_response".to_string(),
-            approval_id: aid_a.clone(),
-            approved: true,
-            reason: None,
-            approver_id: "admin".to_string(),
-            operation_hash: hash_a,
-        })
-        .await;
+        assert_eq!(
+            am.record_response(ApprovalResponse {
+                r#type: "approval_response".to_string(),
+                approval_id: aid_a.clone(),
+                approved: true,
+                reason: None,
+                approver_id: "admin".to_string(),
+                operation_hash: hash_a,
+            })
+            .await,
+            Ok(RecordOutcome::Recorded)
+        );
         assert_eq!(am.list_approved_ready_for_session("sess/A").await.len(), 1);
         assert_eq!(am.list_approved_ready_for_session("sess/B").await.len(), 0);
         assert_eq!(am.list_approved_ready().await.len(), 1);
