@@ -988,6 +988,20 @@ pub(crate) async fn handle_collab_approval(
                 )
                     .into_response();
             }
+            Err(RecordError::SqliteWriteFailed { message }) => {
+                // 决定已在内存中回滚：提前返回 500，不进入 collab_send_raw（不发 A2A 消息）
+                tracing::error!(
+                    target: "collab",
+                    approval_id = %approval_id,
+                    err = %message,
+                    "协同审批记录落库失败，返回 500"
+                );
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"error": "审批记录落库失败，请重试"})),
+                )
+                    .into_response();
+            }
         }
         if is_local {
             // 本地 L2 待批项：无 A2A requester，record_response 已解阻塞执行侧

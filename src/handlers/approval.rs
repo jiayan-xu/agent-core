@@ -357,6 +357,20 @@ pub(crate) async fn handle_approval_respond(
                 )
                     .into_response();
             }
+            Err(RecordError::SqliteWriteFailed { message }) => {
+                // 决定已在内存中回滚：不审计、不恢复执行、不发结果通知，由审批人重试
+                tracing::error!(
+                    target: "approval",
+                    approval_id = %id,
+                    err = %message,
+                    "审批记录落库失败，返回 500"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "审批记录落库失败，请重试"})),
+                )
+                    .into_response();
+            }
         }
         // 审计：批准 / 拒绝事件
         let tool_name = pending

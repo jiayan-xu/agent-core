@@ -105,6 +105,8 @@ pub enum RecordError {
     HashMismatch,
     /// 已被裁决：携带已生效的决定（含 `approver_id` 与 `approved`）
     AlreadyDecided { response: ApprovalResponse },
+    /// SQLite 权威库落盘失败：内存决定已回滚，审批人可重试
+    SqliteWriteFailed { message: String },
 }
 
 /// 审批管理器
@@ -329,13 +331,21 @@ impl ApprovalManager {
         }
     }
 
+    /// 落库结果可供调用方判定（typed error，不吞写失败）
+    fn try_sqlite_upsert(&self, rec: &ApprovalRecord) -> Result<(), String> {
+        let Some(ref sq) = self.sqlite else {
+            return Ok(());
+        };
+        let guard = sq
+            .lock()
+            .map_err(|e| format!("lock approval store: {}", e))?;
+        guard.upsert(rec)
+    }
+
+    /// best-effort 落库包装（建单 / legacy 导入沿用，写失败仅告警）
     fn sqlite_upsert(&self, rec: &ApprovalRecord) {
-        if let Some(ref sq) = self.sqlite {
-            if let Ok(guard) = sq.lock() {
-                if let Err(e) = guard.upsert(rec) {
-                    tracing::warn!("[APPROVAL-SQLITE] upsert failed: {}", e);
-                }
-            }
+        if let Err(e) = self.try_sqlite_upsert(rec) {
+            tracing::warn!("[APPROVAL-SQLITE] upsert failed: {}", e);
         }
     }
 
@@ -485,22 +495,41 @@ impl ApprovalManager {
             });
         }
         let pending = p.clone();
-        responses.insert(approval_id, response.clone());
+        responses.insert(approval_id.clone(), response.clone());
         drop(responses);
         drop(outgoing);
 
-        // C1b: 更新审批态记忆 + SQLite（仅首个决定；重复/冲突均不写）
+        // C1b: 更新 SQLite 权威库 + 审批态记忆（仅首个决定；重复/冲突均不写）
+        // SQLite 写失败必须成为类型化错误并回滚刚插入的 responses 条目，
+        // 否则决定只活在内存中，进程重启后权威库仍为 Pending（审批人重试命中 Duplicate 无法补写）。
         let status = if approved {
             ApprovalRecordStatus::Approved
         } else {
             ApprovalRecordStatus::Denied
         };
-        self.sqlite_upsert(&Self::pending_to_record(
+        if let Err(e) = self.try_sqlite_upsert(&Self::pending_to_record(
             &pending,
             status,
             Some(now_secs()),
             Some(&response),
-        ));
+        )) {
+            tracing::warn!(
+                "[APPROVAL-SQLITE] record_response 落库失败，回滚内存决定 {}: {}",
+                approval_id,
+                e
+            );
+            // 只删自己刚插入的决定（比较 approver_id 与 approved），
+            // 避免并发下误删其他审批人已生效的决定。
+            let mut responses = self.responses.lock().await;
+            if responses.get(&approval_id).is_some_and(|r| {
+                r.approver_id == response.approver_id && r.approved == response.approved
+            }) {
+                responses.remove(&approval_id);
+            }
+            return Err(RecordError::SqliteWriteFailed {
+                message: format!("approval persist failed: {}", e),
+            });
+        }
         if let Ok(mut mem) = self.memory.lock() {
             let now = now_secs();
             // 移除 pending 标记（已 resolve）
@@ -1378,6 +1407,76 @@ mod tests {
             hydrated.allowed_ns,
             Some(allowed),
             "allowed_ns 应持久化并在 hydrate 还原"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2-1 回归（先红后绿）：SQLite 落库失败时 record_response 不得返回 Recorded，
+    /// 必须回滚刚插入的 responses 条目、不写 C1b 记忆，故障解除后重试可按首个决定落库。
+    #[tokio::test]
+    async fn test_record_response_sqlite_failure_rolls_back_memory_decision() {
+        let dir = std::env::temp_dir().join(format!(
+            "appr_persist_fail_{}_{}",
+            std::process::id(),
+            now_secs() as u64
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("checkpoints.db").to_string_lossy().to_string();
+        let store = ApprovalStore::open(&db_path).unwrap();
+        let am = ApprovalManager::new_with_sqlite(Some(store), None);
+        let aid = am
+            .create_request(
+                "delete_record",
+                &serde_json::json!({"id": 42}),
+                "删除记录 42",
+                "approver-01",
+                "agent-001",
+            )
+            .await;
+        let hash = am.get_pending(&aid).await.unwrap().operation_hash;
+        let resp = ApprovalResponse {
+            r#type: "approval_response".to_string(),
+            approval_id: aid.clone(),
+            approved: true,
+            reason: None,
+            approver_id: "approver-01".to_string(),
+            operation_hash: hash,
+        };
+
+        // 独立连接持有 EXCLUSIVE 锁 → ApprovalStore 的连接写入确定失败（SQLITE_BUSY）
+        let blocker = rusqlite::Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let first = am.record_response(resp.clone()).await;
+        assert!(
+            matches!(first, Err(RecordError::SqliteWriteFailed { .. })),
+            "SQLite 写失败应返回类型化 SqliteWriteFailed，实际: {:?}",
+            first
+        );
+        assert_eq!(am.check_response(&aid).await, None, "内存决定必须回滚");
+        assert_eq!(am.is_approved(&aid).await, None, "不得留下已批准态");
+        assert!(
+            !is_approved_sync(&am, "delete_record", &serde_json::json!({"id": 42}), "agent-001"),
+            "落库失败不得写 C1b 已批准记忆"
+        );
+
+        blocker.execute_batch("ROLLBACK").unwrap();
+        drop(blocker);
+
+        assert_eq!(
+            am.sqlite_store().unwrap().lock().unwrap().get(&aid).unwrap().status,
+            ApprovalRecordStatus::Pending,
+            "权威库仍为 Pending"
+        );
+        assert_eq!(
+            am.record_response(resp).await,
+            Ok(RecordOutcome::Recorded),
+            "故障解除后审批人重试应成功落库"
+        );
+        assert_eq!(
+            am.sqlite_store().unwrap().lock().unwrap().get(&aid).unwrap().status,
+            ApprovalRecordStatus::Approved,
+            "重试后权威库应落为 Approved"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
