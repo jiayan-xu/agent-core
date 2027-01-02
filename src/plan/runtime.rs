@@ -265,6 +265,7 @@ impl PlanRuntime {
             .iter()
             .map(|r| (r.id.as_str(), r))
             .collect();
+        let mut dingtalk_batch: Vec<&Instance> = Vec::new();
         for inst in &instances {
             let Some(rule) = by_id.get(inst.rule_id.as_str()).copied() else {
                 continue; // 孤儿实例：规则已删除
@@ -288,6 +289,10 @@ impl PlanRuntime {
                     {
                         continue; // 渠道禁用
                     }
+                    if fire_decision(inst, rule, &channel, today).is_some() {
+                        dingtalk_batch.push(inst);
+                    }
+                    continue; // 钉钉整批一次投递，收件箱仍逐实例
                 }
                 let Some(reason) = fire_decision(inst, rule, &channel, today) else {
                     continue;
@@ -295,7 +300,6 @@ impl PlanRuntime {
                 let (ok, detail) = match (channel.as_str(), agent.as_ref()) {
                     ("inbox", Some(a)) => self.deliver_inbox(a, inst, today).await,
                     ("inbox", None) => (false, "agent not ready".into()),
-                    ("dingtalk", _) => self.deliver_dingtalk(inst, today).await,
                     _ => (false, format!("unknown channel: {channel}")),
                 };
                 let fire = Fire {
@@ -318,6 +322,20 @@ impl PlanRuntime {
                         tracing::warn!(target: "agent.plan", instance = %inst.id, "写入 fires 失败: {e}");
                     }
                 }
+            }
+        }
+        if !dingtalk_batch.is_empty() {
+            let url = std::env::var(&self.config.dingtalk.webhook_env).unwrap_or_default();
+            let secret = std::env::var(&self.config.dingtalk.secret_env).unwrap_or_default();
+            let (ok, detail) = self
+                .deliver_dingtalk_batch(url.trim(), secret.trim(), &dingtalk_batch, today, &now_iso)
+                .await;
+            if !ok {
+                tracing::warn!(
+                    target: "agent.plan",
+                    count = dingtalk_batch.len(),
+                    "计划提醒钉钉投递失败: {detail}"
+                );
             }
         }
     }
@@ -404,11 +422,33 @@ impl PlanRuntime {
         (ok_count > 0, detail.join("; "))
     }
 
-    async fn deliver_dingtalk(&self, inst: &Instance, today: NaiveDate) -> (bool, String) {
-        let url = std::env::var(&self.config.dingtalk.webhook_env).unwrap_or_default();
-        let secret = std::env::var(&self.config.dingtalk.secret_env).unwrap_or_default();
-        self.deliver_dingtalk_to(url.trim(), secret.trim(), inst, today)
-            .await
+    /// 一次投递钉钉批次，并给每个实例写同结果的 fire（同日同渠道幂等由 store 兜底）。
+    async fn deliver_dingtalk_batch(
+        &self,
+        url: &str,
+        secret: &str,
+        items: &[&Instance],
+        today: NaiveDate,
+        now_iso: &str,
+    ) -> (bool, String) {
+        if items.is_empty() {
+            return (true, String::new());
+        }
+        let (ok, detail) = self.deliver_dingtalk_to(url, secret, items, today).await;
+        for inst in items {
+            let fire = Fire {
+                channel: "dingtalk".into(),
+                at: now_iso.into(),
+                ok,
+                detail: detail.clone(),
+            };
+            if let Ok(store) = self.store.store() {
+                if let Err(e) = store.record_fire(&inst.id, &fire) {
+                    tracing::warn!(target: "agent.plan", instance = %inst.id, "写入 fires 失败: {e}");
+                }
+            }
+        }
+        (ok, detail)
     }
 
     /// 计划钉钉正文与 `atMobiles` 映射（凭据由调用方从环境变量取，便于假 webhook 测试）。
@@ -416,13 +456,30 @@ impl PlanRuntime {
         &self,
         url: &str,
         secret: &str,
-        inst: &Instance,
+        items: &[&Instance],
         today: NaiveDate,
     ) -> (bool, String) {
+        if items.is_empty() {
+            return (true, String::new());
+        }
         let rules = self.rules_snapshot();
-        let rule = rules.rules.iter().find(|r| r.id == inst.rule_id);
-        let at_mobiles = at_mobiles(&self.config.dingtalk, &[inst]);
-        let (title, text) = build_dingtalk_text(inst, rule, today, &at_mobiles);
+        let by_id: HashMap<&str, &Rule> = rules.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+        let at_mobiles = at_mobiles(&self.config.dingtalk, items);
+        let (title, text) = if items.len() == 1 {
+            let inst = items[0];
+            build_dingtalk_text(
+                inst,
+                by_id.get(inst.rule_id.as_str()).copied(),
+                today,
+                &at_mobiles,
+            )
+        } else {
+            let pairs: Vec<(&Instance, Option<&Rule>)> = items
+                .iter()
+                .map(|i| (*i, by_id.get(i.rule_id.as_str()).copied()))
+                .collect();
+            build_dingtalk_digest(&pairs, today)
+        };
         let text = prepend_at_mentions(text, &at_mobiles);
         match send_markdown(url, secret, &title, &text, &at_mobiles).await {
             Ok(()) => (true, String::new()),
@@ -701,6 +758,50 @@ pub(crate) fn build_dingtalk_text(
         blocks.push(format!("位置：{link}"));
     }
     blocks.push("完成后在 PFAiX「计划」页点掉".into());
+    (title, blocks.join("\n\n"))
+}
+
+/// 同一跳多项钉钉提醒的汇总正文（@ 块由投递方拼在正文开头）。
+pub(crate) fn build_dingtalk_digest(
+    items: &[(&Instance, Option<&Rule>)],
+    today: NaiveDate,
+) -> (String, String) {
+    let mut entries: Vec<(NaiveDate, String, String)> = Vec::new();
+    for (inst, _) in items {
+        if let Some(due) = parse_date(&inst.due_to) {
+            entries.push((due, inst.title.clone(), due_label(due, today)));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let earliest = entries.iter().map(|(d, _, _)| *d).min().unwrap_or(today);
+    let title = format!(
+        "【计划提醒】{} 项｜最近 {} 截止",
+        entries.len(),
+        earliest.format("%m-%d")
+    );
+    let mut blocks = vec![format!(
+        "### 📌 计划提醒｜{} 月 {} 日，{} 项",
+        today.month(),
+        today.day(),
+        entries.len()
+    )];
+    let mut groups: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (due, item_title, label) in &entries {
+        let idx = match (*due - today).num_days() {
+            d if d <= 7 => 0,
+            d if d <= 30 => 1,
+            _ => 2,
+        };
+        groups[idx].push(format!("- **{label}** {item_title}"));
+    }
+    const GROUP_NAMES: [&str; 3] = ["**7 天内**", "**30 天内**", "**更晚**"];
+    for (name, lines) in GROUP_NAMES.iter().zip(&groups) {
+        if !lines.is_empty() {
+            blocks.push((*name).into());
+            blocks.push(lines.join("\n"));
+        }
+    }
+    blocks.push("步骤、依据见 PFAiX「计划」页，完成后在页内点掉".into());
     (title, blocks.join("\n\n"))
 }
 
@@ -1268,8 +1369,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn plan_dingtalk_delivery_maps_at_mobiles_against_fake_webhook() {
+    fn fake_webhook(
+        status: &'static str,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<(String, String)>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -1277,7 +1383,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake webhook");
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel::<(String, String)>();
-        let server = std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -1313,10 +1419,19 @@ mod tests {
             let body = String::from_utf8_lossy(&buf[header_end..header_end + len]).to_string();
             tx.send((head, body)).expect("send captured");
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
                 .expect("respond");
         });
+        (
+            format!("http://127.0.0.1:{port}/hook?access_token=fake"),
+            rx,
+            handle,
+        )
+    }
 
+    #[tokio::test]
+    async fn plan_dingtalk_delivery_maps_at_mobiles_against_fake_webhook() {
+        let (url, rx, server) = fake_webhook("200 OK");
         let mut at = HashMap::new();
         at.insert("徐佳琰".into(), "13800000000".into());
         at.insert("李四".into(), "".into());
@@ -1358,14 +1473,7 @@ mod tests {
             updated_at: String::new(),
         };
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        let (ok, detail) = rt
-            .deliver_dingtalk_to(
-                &format!("http://127.0.0.1:{port}/hook?access_token=fake"),
-                "test-secret",
-                &inst,
-                today,
-            )
-            .await;
+        let (ok, detail) = rt.deliver_dingtalk_to(&url, "test-secret", &[&inst], today).await;
         assert!(ok, "detail={detail}");
         assert_eq!(detail, "");
         server.join().unwrap();
@@ -1392,5 +1500,195 @@ mod tests {
         assert!(!text.contains("负责人："));
         assert_eq!(v["atMobiles"], json!(["13800000000"]));
         assert_eq!(v["at"]["atMobiles"], json!(["13800000000"]));
+    }
+
+    fn digest_inst(id: &str, rule_id: &str, title: &str, due_to: &str, owners: &[&str]) -> Instance {
+        Instance {
+            id: id.into(),
+            rule_id: rule_id.into(),
+            period_key: "2027-01".into(),
+            title: title.into(),
+            owners: owners.iter().map(|s| (*s).into()).collect(),
+            steps: vec![],
+            basis: "大纲".into(),
+            source: "大纲第四节".into(),
+            due_from: "2027-01-01".into(),
+            due_to: due_to.into(),
+            status: Status::Todo,
+            snooze_until: None,
+            done_at: None,
+            done_by: None,
+            note: String::new(),
+            fires: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn digest_two_items_omits_empty_group() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let a = digest_inst("a@2027-01", "a", "完成送检", "2027-01-05", &["徐佳琰"]);
+        let b = digest_inst("b@2027-01", "b", "季度总结", "2027-01-20", &["徐佳琰"]);
+        let (title, text) = build_dingtalk_digest(&[(&a, None), (&b, None)], today);
+        assert_eq!(title, "【计划提醒】2 项｜最近 01-05 截止");
+        assert_eq!(
+            text,
+            concat!(
+                "### 📌 计划提醒｜1 月 1 日，2 项\n\n",
+                "**7 天内**\n\n",
+                "- **01-05（周二）** 完成送检\n\n",
+                "**30 天内**\n\n",
+                "- **01-20（周三）** 季度总结\n\n",
+                "步骤、依据见 PFAiX「计划」页，完成后在页内点掉"
+            )
+        );
+        assert!(!text.contains("更晚"));
+    }
+
+    #[test]
+    fn digest_six_items_groups_and_sorts_by_due_then_title() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let items = [
+            digest_inst(
+                "m_report_draft@2027-01",
+                "m_report_draft",
+                "月度工作报告初稿",
+                "2027-01-10",
+                &["徐佳琰"],
+            ),
+            digest_inst(
+                "m_sample_send@2027-01",
+                "m_sample_send",
+                "月初完成本月取样送检（4–5 个样；拍照、密封、登记）",
+                "2027-01-05",
+                &["徐佳琰"],
+            ),
+            digest_inst(
+                "m_sample_small@2027-01",
+                "m_sample_small",
+                "本月 30 个小样进度核对（入厂日志登记）",
+                "2027-01-28",
+                &["徐佳琰"],
+            ),
+            digest_inst(
+                "q_data@2027-Q1",
+                "q_data",
+                "季度数据梳理",
+                "2027-01-15",
+                &["徐佳琰"],
+            ),
+            digest_inst(
+                "q_destroy_ledger@2027-Q1",
+                "q_destroy_ledger",
+                "外部委托销毁物品季度台账汇总（每笔留存申请单电子版、过磅数据、入坑照片）",
+                "2027-01-15",
+                &["徐佳琰"],
+            ),
+            digest_inst(
+                "q_site_check@2027-Q1",
+                "q_site_check",
+                "季度供应商场地检查（场地、固废质量、装车过程随机抽查）",
+                "2027-01-15",
+                &["徐佳琰"],
+            ),
+        ];
+        let pairs: Vec<(&Instance, Option<&Rule>)> = items.iter().map(|i| (i, None)).collect();
+        let (title, text) = build_dingtalk_digest(&pairs, today);
+        assert_eq!(title, "【计划提醒】6 项｜最近 01-05 截止");
+        assert_eq!(
+            text,
+            concat!(
+                "### 📌 计划提醒｜1 月 1 日，6 项\n\n",
+                "**7 天内**\n\n",
+                "- **01-05（周二）** 月初完成本月取样送检（4–5 个样；拍照、密封、登记）\n\n",
+                "**30 天内**\n\n",
+                "- **01-10（周日）** 月度工作报告初稿\n",
+                "- **01-15（周五）** 外部委托销毁物品季度台账汇总（每笔留存申请单电子版、过磅数据、入坑照片）\n",
+                "- **01-15（周五）** 季度供应商场地检查（场地、固废质量、装车过程随机抽查）\n",
+                "- **01-15（周五）** 季度数据梳理\n",
+                "- **01-28（周四）** 本月 30 个小样进度核对（入厂日志登记）\n\n",
+                "步骤、依据见 PFAiX「计划」页，完成后在页内点掉"
+            )
+        );
+    }
+
+    #[test]
+    fn digest_covers_all_three_groups() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let a = digest_inst("a@2027-01", "a", "本周事项", "2027-01-05", &["徐佳琰"]);
+        let b = digest_inst("b@2027-01", "b", "本月事项", "2027-01-20", &["徐佳琰"]);
+        let c = digest_inst("c@2027-02", "c", "更晚事项", "2027-02-10", &["徐佳琰"]);
+        let (title, text) = build_dingtalk_digest(&[(&a, None), (&b, None), (&c, None)], today);
+        assert_eq!(title, "【计划提醒】3 项｜最近 01-05 截止");
+        assert!(text.contains("**7 天内**\n\n- **01-05（周二）** 本周事项\n\n**30 天内**"));
+        assert!(text.contains("**30 天内**\n\n- **01-20（周三）** 本月事项\n\n**更晚**"));
+        assert!(text.contains("**更晚**\n\n- **02-10（周三）** 更晚事项\n\n步骤、依据"));
+    }
+
+    #[tokio::test]
+    async fn digest_delivery_unions_at_mobiles_and_records_fire_per_instance() {
+        let mut at = HashMap::new();
+        at.insert("徐佳琰".into(), "13800000000".into());
+        at.insert("李四".into(), "13900000000".into());
+        let rt = test_runtime(at);
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let a = digest_inst("a@2027-01", "a", "完成送检", "2027-01-05", &["徐佳琰"]);
+        let b = digest_inst("b@2027-01", "b", "季度总结", "2027-01-20", &["李四", "徐佳琰"]);
+
+        let (url, rx, server) = fake_webhook("200 OK");
+        let (ok, detail) = rt
+            .deliver_dingtalk_batch(
+                &url,
+                "test-secret",
+                &[&a, &b],
+                today,
+                "2027-01-01T08:00:00+08:00",
+            )
+            .await;
+        assert!(ok, "detail={detail}");
+        assert_eq!(detail, "");
+        server.join().unwrap();
+        let (_, body) = rx.recv().unwrap();
+        let v: Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(v["markdown"]["title"], "【计划提醒】2 项｜最近 01-05 截止");
+        let text = v["markdown"]["text"].as_str().unwrap();
+        assert!(text.starts_with("@13800000000 @13900000000\n\n### 📌 计划提醒｜1 月 1 日，2 项\n\n"));
+        assert!(text.contains("完成送检") && text.contains("季度总结"));
+        assert_eq!(
+            v["atMobiles"],
+            json!(["13800000000", "13900000000"])
+        );
+        let store = rt.store.store().expect("memory store");
+        for inst in [&a, &b] {
+            let fires = store.fire_rows(&inst.id).unwrap();
+            assert_eq!(fires.len(), 1, "每个实例各写一条 fire");
+            assert_eq!(fires[0].channel, "dingtalk");
+            assert!(fires[0].ok);
+            assert_eq!(fires[0].detail, "");
+        }
+
+        let rt_fail = test_runtime(HashMap::new());
+        let (url, rx, server) = fake_webhook("500 Internal Server Error");
+        let (ok, detail) = rt_fail
+            .deliver_dingtalk_batch(
+                &url,
+                "test-secret",
+                &[&a, &b],
+                today,
+                "2027-01-01T09:00:00+08:00",
+            )
+            .await;
+        assert!(!ok);
+        assert!(detail.contains("钉钉返回 500"), "detail={detail}");
+        server.join().unwrap();
+        let _ = rx.recv().unwrap();
+        let fail_store = rt_fail.store.store().expect("memory store");
+        for inst in [&a, &b] {
+            let fires = fail_store.fire_rows(&inst.id).unwrap();
+            assert_eq!(fires.len(), 1, "失败时每个实例也各写一条 fire");
+            assert!(!fires[0].ok);
+            assert_eq!(fires[0].detail, detail);
+        }
     }
 }
