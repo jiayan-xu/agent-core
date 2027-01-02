@@ -1546,10 +1546,8 @@ mod tests {
         assert!(!text.contains("更晚"));
     }
 
-    #[test]
-    fn digest_six_items_groups_and_sorts_by_due_then_title() {
-        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
-        let items = [
+    fn six_real_rule_items() -> Vec<Instance> {
+        vec![
             digest_inst(
                 "m_report_draft@2027-01",
                 "m_report_draft",
@@ -1592,7 +1590,13 @@ mod tests {
                 "2027-01-15",
                 &["徐佳琰"],
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn digest_six_items_groups_and_sorts_by_due_then_title() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let items = six_real_rule_items();
         let pairs: Vec<(&Instance, Option<&Rule>)> = items.iter().map(|i| (i, None)).collect();
         let (title, text) = build_dingtalk_digest(&pairs, today);
         assert_eq!(title, "【计划提醒】6 项｜最近 01-05 截止");
@@ -1690,5 +1694,129 @@ mod tests {
             assert!(!fires[0].ok);
             assert_eq!(fires[0].detail, detail);
         }
+    }
+
+    /// 固化 `AppData/Local/Temp/zcode_ho/plan_notify_preview.md` 的四个成品样例。
+    #[test]
+    fn preview_samples_verbatim() {
+        // ① once_reimburse_2027，today=2027-01-02
+        let once_today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let mut once = digest_inst(
+            "once_reimburse_2027@2027-01-05",
+            "once_reimburse_2027",
+            "27 年度监管系统软件服务费报销流程",
+            "2027-01-05",
+            &["徐佳琰"],
+        );
+        once.period_key = "2027-01-05".into();
+        once.due_from = "2027-01-05".into();
+        once.basis = "会议".into();
+        once.source = "12 月部门会议 p:8：明年 1 月开始走报销流程".into();
+        let once_rule = sample_rule(Cycle::Once, "");
+        assert!(at_mobiles(&DingtalkConfig::default(), &[&once]).is_empty());
+        let (title, text) = build_dingtalk_text(&once, Some(&once_rule), once_today, &[]);
+        assert_eq!(
+            title,
+            "【计划提醒】27 年度监管系统软件服务费报销流程｜截止 01-05（周二）"
+        );
+        assert_eq!(
+            text,
+            concat!(
+                "### 📌 27 年度监管系统软件服务费报销流程\n\n",
+                "**截止 01-05（周二）**，还剩 3 天\n\n",
+                "负责人：徐佳琰\n\n",
+                "依据：12 月部门会议 p:8：明年 1 月开始走报销流程\n\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+        let mobiles = vec!["13800000000".into()];
+        let (_, text) = build_dingtalk_text(&once, Some(&once_rule), once_today, &mobiles);
+        assert_eq!(
+            prepend_at_mentions(text, &mobiles),
+            concat!(
+                "@13800000000\n\n",
+                "### 📌 27 年度监管系统软件服务费报销流程\n\n",
+                "**截止 01-05（周二）**，还剩 3 天\n\n",
+                "依据：12 月部门会议 p:8：明年 1 月开始走报销流程\n\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+
+        // ② / ④ m_receipt@2026-12，today=2026-12-31
+        let receipt_today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let mut receipt = digest_inst(
+            "m_receipt@2026-12",
+            "m_receipt",
+            "上月考核回执回收与汇总（更新两张汇总表）",
+            "2026-12-31",
+            &["徐佳琰"],
+        );
+        receipt.period_key = "2026-12".into();
+        receipt.due_from = "2026-12-20".into();
+        receipt.steps = vec![
+            "汇总表发各单位".into(),
+            "收回执".into(),
+            "与财务确认到款".into(),
+            "更新两张汇总表".into(),
+        ];
+        receipt.source = "大纲第三节".into();
+        let receipt_rule = sample_rule(Cycle::Monthly, r"F:\一般固废\外部委托销毁物品台账");
+        let (title, text) =
+            build_dingtalk_text(&receipt, Some(&receipt_rule), receipt_today, &mobiles);
+        assert_eq!(
+            title,
+            "【计划提醒】上月考核回执回收与汇总（更新两张汇总表）｜截止 12-31（周四）"
+        );
+        assert_eq!(
+            prepend_at_mentions(text, &mobiles),
+            concat!(
+                "@13800000000\n\n",
+                "### 📌 上月考核回执回收与汇总（更新两张汇总表） · 每月\n\n",
+                "**截止 12-31（周四）**，就是今天\n\n",
+                "- 汇总表发各单位\n",
+                "- 收回执\n",
+                "- 与财务确认到款\n",
+                "- 更新两张汇总表\n\n",
+                "依据：大纲第三节\n\n",
+                r"位置：F:\一般固废\外部委托销毁物品台账", "\n\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+        assert_eq!(
+            format_instance_body(&receipt, Some(&receipt_rule), receipt_today),
+            concat!(
+                "截止：12-31（周四），就是今天\n",
+                "- 汇总表发各单位\n",
+                "- 收回执\n",
+                "- 与财务确认到款\n",
+                "- 更新两张汇总表\n",
+                "依据：大纲第三节\n",
+                r"位置：F:\一般固废\外部委托销毁物品台账", "\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+
+        // ③ 6 项汇总，today=2027-01-01
+        let digest_today = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let items = six_real_rule_items();
+        let pairs: Vec<(&Instance, Option<&Rule>)> = items.iter().map(|i| (i, None)).collect();
+        let (title, text) = build_dingtalk_digest(&pairs, digest_today);
+        assert_eq!(title, "【计划提醒】6 项｜最近 01-05 截止");
+        assert_eq!(
+            prepend_at_mentions(text, &mobiles),
+            concat!(
+                "@13800000000\n\n",
+                "### 📌 计划提醒｜1 月 1 日，6 项\n\n",
+                "**7 天内**\n\n",
+                "- **01-05（周二）** 月初完成本月取样送检（4–5 个样；拍照、密封、登记）\n\n",
+                "**30 天内**\n\n",
+                "- **01-10（周日）** 月度工作报告初稿\n",
+                "- **01-15（周五）** 外部委托销毁物品季度台账汇总（每笔留存申请单电子版、过磅数据、入坑照片）\n",
+                "- **01-15（周五）** 季度供应商场地检查（场地、固废质量、装车过程随机抽查）\n",
+                "- **01-15（周五）** 季度数据梳理\n",
+                "- **01-28（周四）** 本月 30 个小样进度核对（入厂日志登记）\n\n",
+                "步骤、依据见 PFAiX「计划」页，完成后在页内点掉"
+            )
+        );
     }
 }

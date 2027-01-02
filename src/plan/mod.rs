@@ -623,6 +623,7 @@ pub(crate) fn has_successful_fire(inst: &Instance, channel: &str) -> bool {
 }
 
 /// 触发判定：逐渠道独立；返回 None 表示本跳不触发（含已触发不重发、done/skipped、静默期）。
+/// 补发（Catchup）只兜「提醒日当天漏发」；规则无提醒日时进入窗口补一次，避免永不提醒。
 pub(crate) fn fire_decision(
     inst: &Instance,
     rule: &Rule,
@@ -644,11 +645,18 @@ pub(crate) fn fire_decision(
     }
     let from = parse_date(&inst.due_from)?;
     let to = parse_date(&inst.due_to)?;
-    let on_remind_day = remind_dates(rule, &inst.period_key).contains(&today);
-    if on_remind_day && !(channel == "dingtalk" && today > to) {
+    let dates = remind_dates(rule, &inst.period_key);
+    if dates.contains(&today) && !(channel == "dingtalk" && today > to) {
         return Some(FireReason::Remind);
     }
-    if inst.status == Status::Todo && from <= today && today <= to && !has_successful_fire(inst, channel) {
+    // 提醒日都在未来时不补发；只有提醒日已过（或根本没有提醒日）才兜漏发。
+    let missed_remind_day = dates.iter().any(|r| from <= *r && *r < today);
+    if inst.status == Status::Todo
+        && from <= today
+        && today <= to
+        && !has_successful_fire(inst, channel)
+        && (missed_remind_day || dates.is_empty())
+    {
         return Some(FireReason::Catchup);
     }
     if inst.status == Status::Todo && today > to && channel == "inbox" {
@@ -995,6 +1003,49 @@ mod tests {
         let over_day = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
         assert_eq!(fire_decision(&over, &r, "inbox", over_day), Some(FireReason::Overdue));
         assert_eq!(fire_decision(&over, &r, "dingtalk", over_day), None);
+    }
+
+    #[test]
+    fn fire_decision_catchup_only_for_missed_remind_day_or_no_remind_days() {
+        let mut r = rule("m", Cycle::Monthly);
+        r.due = Due { from: 1, to: 5 };
+        r.remind_days = vec![3, 5];
+        let i = inst("m@2027-01", "m", "2027-01", "2027-01-01", "2027-01-05");
+
+        // 窗口内、提醒日都在未来、从未触发：原来会 Catchup，现在不补。
+        let before = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert_eq!(fire_decision(&i, &r, "inbox", before), None);
+        assert_eq!(fire_decision(&i, &r, "dingtalk", before), None);
+
+        // 提醒日就是今天：仍是 Remind。
+        let on_day = NaiveDate::from_ymd_opt(2027, 1, 3).unwrap();
+        assert_eq!(fire_decision(&i, &r, "inbox", on_day), Some(FireReason::Remind));
+        assert_eq!(fire_decision(&i, &r, "dingtalk", on_day), Some(FireReason::Remind));
+
+        // 提醒日已过（如停机）→ 之后在窗口内补发；已有成功触发则不再补。
+        let after = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+        assert_eq!(fire_decision(&i, &r, "inbox", after), Some(FireReason::Catchup));
+        assert_eq!(fire_decision(&i, &r, "dingtalk", after), Some(FireReason::Catchup));
+        let mut done = i.clone();
+        done.fires.push(Fire {
+            channel: "inbox".into(),
+            at: "2027-01-03T08:00:00+08:00".into(),
+            ok: true,
+            detail: String::new(),
+        });
+        assert_eq!(fire_decision(&done, &r, "inbox", after), None);
+        assert_eq!(
+            fire_decision(&done, &r, "dingtalk", after),
+            Some(FireReason::Catchup)
+        );
+
+        // 规则无提醒日：进入窗口即补发一次，避免永不提醒。
+        let mut no_days = r.clone();
+        no_days.remind_days.clear();
+        assert_eq!(
+            fire_decision(&i, &no_days, "inbox", before),
+            Some(FireReason::Catchup)
+        );
     }
 
     #[test]
