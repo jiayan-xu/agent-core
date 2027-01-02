@@ -15,8 +15,8 @@ use tokio::sync::Semaphore;
 
 use super::store::PlanStore;
 use super::{
-    dingtalk_deferred, effective_channels, fire_decision, parse_date, parse_period,
-    reconcile_instances, validate_config, validate_rule, validate_rules, Cycle, Fire, FireReason,
+    dingtalk_deferred, effective_channels, fire_decision, parse_date, reconcile_instances,
+    validate_config, validate_rule, validate_rules, Cycle, DingtalkConfig, Fire, FireReason,
     Instance, PlanConfig, Rule, RulesFile, Status, DEFAULT_CONFIG_JSON, DEFAULT_RULES_JSON,
 };
 use crate::dingtalk::send_markdown;
@@ -295,7 +295,7 @@ impl PlanRuntime {
                 let (ok, detail) = match (channel.as_str(), agent.as_ref()) {
                     ("inbox", Some(a)) => self.deliver_inbox(a, inst, today).await,
                     ("inbox", None) => (false, "agent not ready".into()),
-                    ("dingtalk", _) => self.deliver_dingtalk(inst).await,
+                    ("dingtalk", _) => self.deliver_dingtalk(inst, today).await,
                     _ => (false, format!("unknown channel: {channel}")),
                 };
                 let fire = Fire {
@@ -336,10 +336,10 @@ impl PlanRuntime {
         if targets.is_empty() {
             return (false, format!("owner not found: {}", missing.join(",")));
         }
-        let subject = format!("【计划提醒】{}", inst.title);
         let rules = self.rules_snapshot();
         let rule = rules.rules.iter().find(|r| r.id == inst.rule_id);
-        let body = format_instance_body(inst, rule, Local::now().date_naive());
+        let subject = reminder_title(inst, &reminder_parts(inst, rule, today));
+        let body = format_instance_body(inst, rule, today);
         let payload = json!({
             "kind": "plan-reminder",
             "instance_id": inst.id,
@@ -404,10 +404,11 @@ impl PlanRuntime {
         (ok_count > 0, detail.join("; "))
     }
 
-    async fn deliver_dingtalk(&self, inst: &Instance) -> (bool, String) {
+    async fn deliver_dingtalk(&self, inst: &Instance, today: NaiveDate) -> (bool, String) {
         let url = std::env::var(&self.config.dingtalk.webhook_env).unwrap_or_default();
         let secret = std::env::var(&self.config.dingtalk.secret_env).unwrap_or_default();
-        self.deliver_dingtalk_to(url.trim(), secret.trim(), inst).await
+        self.deliver_dingtalk_to(url.trim(), secret.trim(), inst, today)
+            .await
     }
 
     /// 计划钉钉正文与 `atMobiles` 映射（凭据由调用方从环境变量取，便于假 webhook 测试）。
@@ -416,27 +417,40 @@ impl PlanRuntime {
         url: &str,
         secret: &str,
         inst: &Instance,
+        today: NaiveDate,
     ) -> (bool, String) {
         let rules = self.rules_snapshot();
         let rule = rules.rules.iter().find(|r| r.id == inst.rule_id);
-        let (title, text) = build_dingtalk_text(inst, rule, Local::now().date_naive());
-        let at_mobiles: Vec<String> = inst
-            .owners
-            .iter()
-            .filter_map(|o| {
-                self.config
-                    .dingtalk
-                    .at
-                    .get(o)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .collect();
+        let at_mobiles = at_mobiles(&self.config.dingtalk, &[inst]);
+        let (title, text) = build_dingtalk_text(inst, rule, today, &at_mobiles);
+        let text = prepend_at_mentions(text, &at_mobiles);
         match send_markdown(url, secret, &title, &text, &at_mobiles).await {
             Ok(()) => (true, String::new()),
             Err(e) => (false, e),
         }
     }
+}
+
+/// 按 owners 顺序取钉钉手机号并去重；空映射不 @。
+fn at_mobiles(config: &DingtalkConfig, instances: &[&Instance]) -> Vec<String> {
+    let mut out = Vec::new();
+    for owner in instances.iter().flat_map(|i| i.owners.iter()) {
+        if let Some(m) = config.at.get(owner).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|x| x == m) {
+                out.push(m.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 钉钉正文须出现「@手机号」才会真正 @ 到人；单独成块以避开单 `\n` 不换行。
+fn prepend_at_mentions(text: String, at_mobiles: &[String]) -> String {
+    let mentions: Vec<String> = at_mobiles.iter().map(|m| format!("@{m}")).collect();
+    if mentions.is_empty() || mentions.iter().all(|m| text.contains(m)) {
+        return text;
+    }
+    format!("{}\n\n{text}", mentions.join(" "))
 }
 
 /// tmp + rename 原子写（配置落盘范式，照 meetings.json）。
@@ -581,28 +595,29 @@ pub(crate) fn caller_display_names(
     out
 }
 
-/// 钉钉与收件箱共用的展示字段；周期/本期/截止/剩余描述只算一次。
+/// 钉钉与收件箱共用的展示字段；截止/剩余描述只算一次。
 struct ReminderParts {
     due: String,
     remaining: String,
-    cycle: &'static str,
-    period: String,
+    cycle: Option<&'static str>,
     basis: String,
     steps: Vec<String>,
     location: Option<String>,
 }
 
-fn display_day(d: NaiveDate) -> String {
-    d.format("%m-%d").to_string()
+fn weekday_cn(d: NaiveDate) -> &'static str {
+    const NAMES: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    NAMES[d.weekday().num_days_from_monday() as usize]
 }
 
-/// 跨年时截止带年份，避免「01-03」看不出年份。
-fn display_due(due_from: Option<NaiveDate>, due_to: Option<NaiveDate>, raw_to: &str) -> String {
-    match (due_from, due_to) {
-        (Some(from), Some(to)) if from.year() == to.year() => display_day(to),
-        (_, Some(to)) => to.format("%Y-%m-%d").to_string(),
-        _ => raw_to.to_string(),
-    }
+/// 同年只写月日，跨年补年份；周几一并放进括号，供钉钉与收件箱共用。
+fn due_label(due: NaiveDate, today: NaiveDate) -> String {
+    let day = if due.year() == today.year() {
+        due.format("%m-%d").to_string()
+    } else {
+        due.format("%Y-%m-%d").to_string()
+    };
+    format!("{day}（{}）", weekday_cn(due))
 }
 
 fn remaining_desc(due_to: NaiveDate, today: NaiveDate) -> String {
@@ -614,50 +629,29 @@ fn remaining_desc(due_to: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-fn cycle_label(rule: Option<&Rule>) -> &'static str {
+fn cycle_suffix(rule: Option<&Rule>) -> Option<&'static str> {
     match rule.map(|r| r.cycle) {
-        Some(Cycle::Weekly) => "每周",
-        Some(Cycle::Monthly) => "每月",
-        Some(Cycle::Quarterly) => "每季度",
-        Some(Cycle::Once) => "临时事项",
-        None => "计划",
-    }
-}
-
-fn period_display(inst: &Instance) -> String {
-    match parse_period(&inst.period_key) {
-        Some((Cycle::Weekly, _, _)) => {
-            let from = parse_date(&inst.due_from)
-                .map(display_day)
-                .unwrap_or_else(|| inst.due_from.clone());
-            let to = parse_date(&inst.due_to)
-                .map(display_day)
-                .unwrap_or_else(|| inst.due_to.clone());
-            format!("{from} ~ {to}")
-        }
-        Some((Cycle::Monthly, y, m)) => format!("{y} 年 {m} 月"),
-        Some((Cycle::Quarterly, y, m)) => format!("{y} 年 Q{}", (m - 1) / 3 + 1),
-        Some((Cycle::Once, _, _)) => parse_date(&inst.period_key)
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| inst.period_key.clone()),
-        None => inst.period_key.clone(),
+        Some(Cycle::Weekly) => Some("每周"),
+        Some(Cycle::Monthly) => Some("每月"),
+        Some(Cycle::Quarterly) => Some("每季度"),
+        Some(Cycle::Once) | None => None,
     }
 }
 
 fn reminder_parts(inst: &Instance, rule: Option<&Rule>, today: NaiveDate) -> ReminderParts {
-    let from = parse_date(&inst.due_from);
     let to = parse_date(&inst.due_to);
-    let mut basis = inst.basis.clone();
-    if !inst.source.is_empty() {
-        basis.push_str(" · ");
-        basis.push_str(&inst.source);
-    }
     ReminderParts {
-        due: display_due(from, to, &inst.due_to),
+        due: to
+            .map(|d| due_label(d, today))
+            .unwrap_or_else(|| inst.due_to.clone()),
         remaining: to.map(|d| remaining_desc(d, today)).unwrap_or_default(),
-        cycle: cycle_label(rule),
-        period: period_display(inst),
-        basis,
+        cycle: cycle_suffix(rule),
+        // source 已是完整依据；basis 只是「大纲/会议」类别词，拼接会重复。
+        basis: if inst.source.trim().is_empty() {
+            inst.basis.clone()
+        } else {
+            inst.source.clone()
+        },
         steps: inst.steps.clone(),
         location: rule
             .map(|r| r.link.trim())
@@ -666,44 +660,47 @@ fn reminder_parts(inst: &Instance, rule: Option<&Rule>, today: NaiveDate) -> Rem
     }
 }
 
-fn due_with_remaining(parts: &ReminderParts) -> String {
-    if parts.remaining.is_empty() {
-        parts.due.clone()
-    } else {
-        format!("{}（{}）", parts.due, parts.remaining)
-    }
+fn reminder_title(inst: &Instance, parts: &ReminderParts) -> String {
+    format!("【计划提醒】{}｜截止 {}", inst.title, parts.due)
 }
 
-/// 钉钉结构化提醒的（通知标题，markdown 正文）。
+/// 钉钉结构化提醒的（通知标题，markdown 正文）；@ 块由投递方拼在正文开头。
 pub(crate) fn build_dingtalk_text(
     inst: &Instance,
     rule: Option<&Rule>,
     today: NaiveDate,
+    at_mobiles: &[String],
 ) -> (String, String) {
     let parts = reminder_parts(inst, rule, today);
-    let title = format!("【计划提醒】{}｜截止 {}", inst.title, parts.due);
+    let title = reminder_title(inst, &parts);
     let mut blocks = Vec::new();
-    blocks.push(format!("### 📌 计划提醒｜{}", inst.title));
-    blocks.push(format!(
-        "**负责人**：{}\n**截止**：{}\n**周期**：{} · 本期 {}",
-        inst.owners.join("、"),
-        due_with_remaining(&parts),
-        parts.cycle,
-        parts.period
-    ));
+    blocks.push(match parts.cycle {
+        Some(cycle) => format!("### 📌 {} · {cycle}", inst.title),
+        None => format!("### 📌 {}", inst.title),
+    });
+    blocks.push(if parts.remaining.is_empty() {
+        format!("**截止 {}**", parts.due)
+    } else {
+        format!("**截止 {}**，{}", parts.due, parts.remaining)
+    });
+    if at_mobiles.is_empty() && !inst.owners.is_empty() {
+        blocks.push(format!("负责人：{}", inst.owners.join("、")));
+    }
     if !parts.steps.is_empty() {
-        let mut step_block = String::from("**要做的事**");
-        for (i, s) in parts.steps.iter().enumerate() {
-            step_block.push_str(&format!("\n{}. {}", i + 1, s));
-        }
-        blocks.push(step_block);
+        blocks.push(
+            parts
+                .steps
+                .iter()
+                .map(|s| format!("- {s}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
     }
-    let mut basis_block = format!("**依据**：{}", parts.basis);
+    blocks.push(format!("依据：{}", parts.basis));
     if let Some(link) = &parts.location {
-        basis_block.push_str(&format!("\n**位置**：{link}"));
+        blocks.push(format!("位置：{link}"));
     }
-    blocks.push(basis_block);
-    blocks.push("完成后到 PFAiX「计划」页点掉，之后不再提醒。".into());
+    blocks.push("完成后在 PFAiX「计划」页点掉".into());
     (title, blocks.join("\n\n"))
 }
 
@@ -715,20 +712,19 @@ pub(crate) fn format_instance_body(
 ) -> String {
     let parts = reminder_parts(inst, rule, today);
     let mut lines = Vec::new();
-    lines.push(format!("负责人：{}", inst.owners.join("、")));
-    lines.push(format!("截止：{}", due_with_remaining(&parts)));
-    lines.push(format!("周期：{} · 本期 {}", parts.cycle, parts.period));
-    if !parts.steps.is_empty() {
-        lines.push("要做的事：".into());
-        for (i, s) in parts.steps.iter().enumerate() {
-            lines.push(format!("{}. {}", i + 1, s));
-        }
+    lines.push(if parts.remaining.is_empty() {
+        format!("截止：{}", parts.due)
+    } else {
+        format!("截止：{}，{}", parts.due, parts.remaining)
+    });
+    for s in &parts.steps {
+        lines.push(format!("- {s}"));
     }
     lines.push(format!("依据：{}", parts.basis));
     if let Some(link) = &parts.location {
         lines.push(format!("位置：{link}"));
     }
-    lines.push("完成后到 PFAiX「计划」页点掉，之后不再提醒。".into());
+    lines.push("完成后在 PFAiX「计划」页点掉".into());
     lines.join("\n")
 }
 
@@ -900,6 +896,45 @@ mod tests {
     }
 
     #[test]
+    fn basis_picks_source_without_category_prefix() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let mut inst = sample_inst("2027-01", "标题", "2027-01-01", "2027-01-05", &[]);
+        let rule = sample_rule(Cycle::Monthly, "");
+
+        inst.basis = "大纲".into();
+        inst.source = "大纲第三节 月度专项".into();
+        assert_eq!(reminder_parts(&inst, Some(&rule), today).basis, "大纲第三节 月度专项");
+
+        inst.source.clear();
+        assert_eq!(reminder_parts(&inst, Some(&rule), today).basis, "大纲");
+
+        inst.basis = "会议".into();
+        inst.source = "12 月部门会议：每月送样 4–5 个".into();
+        assert_eq!(
+            reminder_parts(&inst, Some(&rule), today).basis,
+            "12 月部门会议：每月送样 4–5 个"
+        );
+
+        inst.basis = "上级临时要求".into();
+        inst.source.clear();
+        assert_eq!(reminder_parts(&inst, Some(&rule), today).basis, "上级临时要求");
+    }
+
+    #[test]
+    fn due_label_carries_weekday_and_year_only_across_years() {
+        let d = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        assert_eq!(weekday_cn(d), "周二");
+        assert_eq!(
+            due_label(d, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap()),
+            "01-05（周二）"
+        );
+        assert_eq!(
+            due_label(d, NaiveDate::from_ymd_opt(2026, 12, 30).unwrap()),
+            "2027-01-05（周二）"
+        );
+    }
+
+    #[test]
     fn envelope_and_body_match_plan_shapes() {
         let inst = Instance {
             id: "m@2027-01".into(),
@@ -923,22 +958,29 @@ mod tests {
         };
         let rule = sample_rule(Cycle::Monthly, "");
         let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let (subject, _) = build_dingtalk_text(&inst, Some(&rule), today, &[]);
         let body = format_instance_body(&inst, Some(&rule), today);
-        assert!(body.contains("截止：01-05（还剩 6 天）"));
-        assert!(body.contains("周期：每月 · 本期 2027 年 1 月"));
-        assert!(body.contains("要做的事：\n1. 拍照\n2. 密封"));
-        assert!(body.contains("依据：会议 · 12月会议"));
-        assert!(body.ends_with("完成后到 PFAiX「计划」页点掉，之后不再提醒。"));
+        assert_eq!(subject, "【计划提醒】送检｜截止 2027-01-05（周二）");
+        assert_eq!(
+            body,
+            concat!(
+                "截止：2027-01-05（周二），还剩 6 天\n",
+                "- 拍照\n",
+                "- 密封\n",
+                "依据：12月会议\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
         let env = build_plan_envelope(
             "id1",
-            "【计划提醒】送检",
+            &subject,
             &body,
             "jarvis",
             "jarvis_xu",
             &json!({"kind": "plan-reminder", "instance_id": "m@2027-01"}),
         );
         assert_eq!(env["type"], "notify");
-        assert_eq!(env["subject"], "【计划提醒】送检");
+        assert_eq!(env["subject"], "【计划提醒】送检｜截止 2027-01-05（周二）");
         assert_eq!(env["to_agent"], "jarvis_xu");
         assert_eq!(env["payload"]["kind"], "plan-reminder");
     }
@@ -952,47 +994,42 @@ mod tests {
             "2026-12-20",
             "2026-12-31",
             &[
-                "收集上月考核回执",
-                "核对异常数据",
+                "汇总表发各单位",
+                "收回执",
+                "与财务确认到款",
                 "更新两张汇总表",
-                "回传确认件",
             ],
         );
         let rule = sample_rule(Cycle::Monthly, "");
-        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today);
+        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today, &[]);
         assert_eq!(
             title,
-            "【计划提醒】上月考核回执回收与汇总（更新两张汇总表）｜截止 12-31"
+            "【计划提醒】上月考核回执回收与汇总（更新两张汇总表）｜截止 12-31（周四）"
         );
         assert_eq!(
             text,
             concat!(
-                "### 📌 计划提醒｜上月考核回执回收与汇总（更新两张汇总表）\n\n",
-                "**负责人**：徐佳琰、李四\n",
-                "**截止**：12-31（明天）\n",
-                "**周期**：每月 · 本期 2026 年 12 月\n\n",
-                "**要做的事**\n",
-                "1. 收集上月考核回执\n",
-                "2. 核对异常数据\n",
-                "3. 更新两张汇总表\n",
-                "4. 回传确认件\n\n",
-                "**依据**：大纲 · 大纲第三节\n\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "### 📌 上月考核回执回收与汇总（更新两张汇总表） · 每月\n\n",
+                "**截止 12-31（周四）**，明天\n\n",
+                "负责人：徐佳琰、李四\n\n",
+                "- 汇总表发各单位\n",
+                "- 收回执\n",
+                "- 与财务确认到款\n",
+                "- 更新两张汇总表\n\n",
+                "依据：大纲第三节\n\n",
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
         assert_eq!(
             format_instance_body(&inst, Some(&rule), today),
             concat!(
-                "负责人：徐佳琰、李四\n",
-                "截止：12-31（明天）\n",
-                "周期：每月 · 本期 2026 年 12 月\n",
-                "要做的事：\n",
-                "1. 收集上月考核回执\n",
-                "2. 核对异常数据\n",
-                "3. 更新两张汇总表\n",
-                "4. 回传确认件\n",
-                "依据：大纲 · 大纲第三节\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "截止：12-31（周四），明天\n",
+                "- 汇总表发各单位\n",
+                "- 收回执\n",
+                "- 与财务确认到款\n",
+                "- 更新两张汇总表\n",
+                "依据：大纲第三节\n",
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
     }
@@ -1003,27 +1040,24 @@ mod tests {
         let mut inst = sample_inst("2026-W53", "周例会材料准备", "2026-12-28", "2027-01-03", &[]);
         inst.source.clear();
         let rule = sample_rule(Cycle::Weekly, "");
-        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today);
-        assert_eq!(title, "【计划提醒】周例会材料准备｜截止 2027-01-03");
+        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today, &[]);
+        assert_eq!(title, "【计划提醒】周例会材料准备｜截止 2027-01-03（周日）");
         assert_eq!(
             text,
             concat!(
-                "### 📌 计划提醒｜周例会材料准备\n\n",
-                "**负责人**：徐佳琰、李四\n",
-                "**截止**：2027-01-03（还剩 4 天）\n",
-                "**周期**：每周 · 本期 12-28 ~ 01-03\n\n",
-                "**依据**：大纲\n\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "### 📌 周例会材料准备 · 每周\n\n",
+                "**截止 2027-01-03（周日）**，还剩 4 天\n\n",
+                "负责人：徐佳琰、李四\n\n",
+                "依据：大纲\n\n",
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
         assert_eq!(
             format_instance_body(&inst, Some(&rule), today),
             concat!(
-                "负责人：徐佳琰、李四\n",
-                "截止：2027-01-03（还剩 4 天）\n",
-                "周期：每周 · 本期 12-28 ~ 01-03\n",
+                "截止：2027-01-03（周日），还剩 4 天\n",
                 "依据：大纲\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
     }
@@ -1033,34 +1067,48 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
         let inst = sample_inst(
             "2027-01-05",
-            "年度安全目标签认",
+            "27 年度监管系统软件服务费报销流程",
             "2027-01-05",
             "2027-01-05",
             &[],
         );
         let mut rule = sample_rule(Cycle::Once, "");
-        rule.remind_days = vec![3];
-        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today);
-        assert_eq!(title, "【计划提醒】年度安全目标签认｜截止 01-05");
+        rule.remind_days = vec![-3, 0];
+        let (title, text) = build_dingtalk_text(&inst, Some(&rule), today, &[]);
+        assert_eq!(
+            title,
+            "【计划提醒】27 年度监管系统软件服务费报销流程｜截止 01-05（周二）"
+        );
         assert_eq!(
             text,
             concat!(
-                "### 📌 计划提醒｜年度安全目标签认\n\n",
-                "**负责人**：徐佳琰、李四\n",
-                "**截止**：01-05（还剩 3 天）\n",
-                "**周期**：临时事项 · 本期 2027-01-05\n\n",
-                "**依据**：大纲 · 大纲第三节\n\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "### 📌 27 年度监管系统软件服务费报销流程\n\n",
+                "**截止 01-05（周二）**，还剩 3 天\n\n",
+                "负责人：徐佳琰、李四\n\n",
+                "依据：大纲第三节\n\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+        let with_at = prepend_at_mentions(
+            build_dingtalk_text(&inst, Some(&rule), today, &["13800000000".into()]).1,
+            &["13800000000".into()],
+        );
+        assert_eq!(
+            with_at,
+            concat!(
+                "@13800000000\n\n",
+                "### 📌 27 年度监管系统软件服务费报销流程\n\n",
+                "**截止 01-05（周二）**，还剩 3 天\n\n",
+                "依据：大纲第三节\n\n",
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
         assert_eq!(
             format_instance_body(&inst, Some(&rule), today),
             concat!(
-                "负责人：徐佳琰、李四\n",
-                "截止：01-05（还剩 3 天）\n",
-                "周期：临时事项 · 本期 2027-01-05\n",
-                "依据：大纲 · 大纲第三节\n",
-                "完成后到 PFAiX「计划」页点掉，之后不再提醒。"
+                "截止：01-05（周二），还剩 3 天\n",
+                "依据：大纲第三节\n",
+                "完成后在 PFAiX「计划」页点掉"
             )
         );
     }
@@ -1070,24 +1118,24 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
         let inst = sample_inst("2026-Q4", "季度总结", "2026-12-20", "2026-12-31", &[]);
         let with_link = sample_rule(Cycle::Quarterly, "https://pfaix.example/plan/q4");
-        let (title, text) = build_dingtalk_text(&inst, Some(&with_link), today);
-        assert_eq!(title, "【计划提醒】季度总结｜截止 12-31");
-        assert!(text.contains("**周期**：每季度 · 本期 2026 年 Q4"));
-        assert!(text.contains("**依据**：大纲 · 大纲第三节\n**位置**：https://pfaix.example/plan/q4\n\n完成后"));
+        let (title, text) = build_dingtalk_text(&inst, Some(&with_link), today, &[]);
+        assert_eq!(title, "【计划提醒】季度总结｜截止 12-31（周四）");
+        assert!(text.starts_with("### 📌 季度总结 · 每季度\n\n"));
+        assert!(text.contains("依据：大纲第三节\n\n位置：https://pfaix.example/plan/q4\n\n完成后"));
         let body = format_instance_body(&inst, Some(&with_link), today);
         assert!(body.contains("位置：https://pfaix.example/plan/q4\n完成后"));
 
         let no_link = sample_rule(Cycle::Quarterly, "   ");
-        let (_, text) = build_dingtalk_text(&inst, Some(&no_link), today);
-        assert!(!text.contains("**位置**"));
+        let (_, text) = build_dingtalk_text(&inst, Some(&no_link), today, &[]);
+        assert!(!text.contains("位置："));
         let body = format_instance_body(&inst, Some(&no_link), today);
         assert!(!body.contains("位置："));
 
-        let (_, text) = build_dingtalk_text(&inst, None, today);
-        assert!(text.contains("**周期**：计划 · 本期 2026 年 Q4"));
-        assert!(!text.contains("**位置**"));
+        let (_, text) = build_dingtalk_text(&inst, None, today, &[]);
+        assert_eq!(text.lines().next(), Some("### 📌 季度总结"));
+        assert!(!text.contains("位置："));
         let body = format_instance_body(&inst, None, today);
-        assert!(body.contains("周期：计划 · 本期 2026 年 Q4"));
+        assert!(!body.contains("周期："));
     }
 
     #[test]
@@ -1309,11 +1357,13 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         let (ok, detail) = rt
             .deliver_dingtalk_to(
                 &format!("http://127.0.0.1:{port}/hook?access_token=fake"),
                 "test-secret",
                 &inst,
+                today,
             )
             .await;
         assert!(ok, "detail={detail}");
@@ -1322,13 +1372,25 @@ mod tests {
         let (head, body) = rx.recv().unwrap();
         assert!(head.contains("timestamp=") && head.contains("sign="));
         let v: Value = serde_json::from_str(&body).expect("json body");
-        assert_eq!(v["markdown"]["title"], "【计划提醒】完成送检｜截止 01-05");
+        assert_eq!(
+            v["markdown"]["title"],
+            "【计划提醒】完成送检｜截止 2027-01-05（周二）"
+        );
         let text = v["markdown"]["text"].as_str().unwrap();
-        assert!(text.starts_with("### 📌 计划提醒｜完成送检\n\n"));
-        assert!(text.contains("**负责人**：徐佳琰、李四\n**截止**：01-05（"));
-        assert!(text.contains("**周期**：每月 · 本期 2027 年 1 月"));
-        assert!(text.contains("**要做的事**\n1. 拍照"));
-        assert!(text.contains("**依据**：会议 · 12月会议\n**位置**：https://pfaix.example/plan/m\n\n完成后"));
+        assert_eq!(
+            text,
+            concat!(
+                "@13800000000\n\n",
+                "### 📌 完成送检 · 每月\n\n",
+                "**截止 2027-01-05（周二）**，还剩 5 天\n\n",
+                "- 拍照\n\n",
+                "依据：12月会议\n\n",
+                "位置：https://pfaix.example/plan/m\n\n",
+                "完成后在 PFAiX「计划」页点掉"
+            )
+        );
+        assert!(!text.contains("负责人："));
         assert_eq!(v["atMobiles"], json!(["13800000000"]));
+        assert_eq!(v["at"]["atMobiles"], json!(["13800000000"]));
     }
 }
