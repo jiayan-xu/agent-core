@@ -232,6 +232,29 @@ impl PlanStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn fire_rows(&self, instance_id: &str) -> Result<Vec<Fire>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("lock plan db: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT channel, fired_at, ok, detail FROM fires WHERE instance_id=?1 ORDER BY fired_at",
+            )
+            .map_err(|e| format!("prepare fires: {e}"))?;
+        let rows = stmt
+            .query_map(params![instance_id], |row| {
+                Ok(Fire {
+                    channel: row.get(0)?,
+                    at: row.get(1)?,
+                    ok: row.get::<_, i64>(2)? != 0,
+                    detail: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("query fires: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("fire rows: {e}"))?;
+        Ok(rows)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_successful_fire(
         &self,
         instance_id: &str,
